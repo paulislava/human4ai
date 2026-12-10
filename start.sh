@@ -23,7 +23,6 @@
 # Каких агентов настраивать, спрашивается в консоли; можно задать заранее:
 #   ./start.sh --agents=claude,codex,sokrat        (или --agents=all / --agents=none)
 #
-# Device Flow приложения Human4AI: --connect-yandex
 # Имя для навыка: --voice-agent-name=Смит --voice-agent-address-form=Смиту
 # Полезные флаги: --port=4020 --public-url=https://human4ai.example.com
 #                 --skip-mcp --skip-service --skip-stations --rebuild --help
@@ -40,7 +39,6 @@ SKIP_SERVICE=0
 SKIP_STATIONS=0
 REBUILD=0
 ONLY_AGENTS=0
-CONNECT_YANDEX=0
 PORT=""
 PUBLIC_URL=""
 TELEGRAM_TOKEN=""
@@ -60,7 +58,6 @@ for arg in "$@"; do
     --skip-service) SKIP_SERVICE=1 ;;
     --skip-stations) SKIP_STATIONS=1 ;;
     --only-agents) ONLY_AGENTS=1 ;;
-    --connect-yandex) CONNECT_YANDEX=1 ;;
     --mcp-token=*) MCP_TOKEN_ARG="${arg#*=}" ;;
     --agents=*) AGENTS_ARG="${arg#*=}" ;;
     --rebuild) REBUILD=1 ;;
@@ -132,11 +129,6 @@ ask_if_missing() {
   read -r value < /dev/tty || value=""
   env_set "$key" "$value"
 }
-
-if [ "$CONNECT_YANDEX" = "1" ] && [ "$ONLY_AGENTS" = "1" ]; then
-  warn "Используй --connect-yandex при настройке службы или запусти scripts/yandex-device-flow.py отдельно"
-  exit 1
-fi
 
 # ── 1. Docker ─────────────────────────────────────────────────────
 # В режиме --only-agents служба не наша забота: она уже где-то работает, здесь
@@ -234,44 +226,15 @@ if [ -n "$(env_get VOICE_AGENT_NAME)" ] || [ -n "$VOICE_AGENT_ADDRESS_FORM_ARG" 
 fi
 
 
-connect_yandex() {
-  local oauth_file="${XDG_CONFIG_HOME:-$HOME/.config}/human4ai/yandex-oauth.json"
-  local client_id="${YANDEX_OAUTH_CLIENT_ID:-$(env_get YANDEX_OAUTH_CLIENT_ID)}"
-  local scope="${YANDEX_OAUTH_SCOPE:-$(env_get YANDEX_OAUTH_SCOPE)}"
-  local station token pending
-  station="${YANDEX_OAUTH_STATION:-$(env_get VOICE_STATION)}"
-  pending="${oauth_file%.json}.pending.json"
-  local args=(--output "$pending" --open)
-  [ -z "$scope" ] || args+=(--scope "$scope")
-  [ -z "$station" ] || args+=(--station "$station")
-  if ! YANDEX_OAUTH_CLIENT_ID="$client_id" python3 "$ROOT/scripts/yandex-device-flow.py" "${args[@]}"; then
-    warn "Подключение Яндекса не завершено, действующая настройка сохранена"
-    return 1
+if [ -z "$(env_get VOICE_YANDEX_TOKEN)" ] && [ "$INTERACTIVE" = "1" ]; then
+  say "Токен Яндекс.Музыки для озвучки на колонке"
+  printf '    Вставь уже полученный access token (Enter — пропустить): '
+  read -rs pasted < /dev/tty || pasted=""
+  printf '\n'
+  if [ -n "$pasted" ]; then
+    env_set VOICE_YANDEX_TOKEN "$pasted"
   fi
-  local check_args=(--check "$pending")
-  [ -z "$station" ] || check_args+=(--station "$station")
-  if python3 "$ROOT/scripts/yandex-device-flow.py" "${check_args[@]}"; then
-    token="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["access_token"])' "$pending")"
-    env_set VOICE_YANDEX_TOKEN "$token"
-    mv "$pending" "$oauth_file"
-    info "Токен для озвучки сохранён в .env"
-  else
-    if [ ! -e "$oauth_file" ]; then
-      mv "$pending" "$oauth_file"
-    else
-      info "Новые токены для проверки сохранены в $pending"
-    fi
-    warn "Действующая настройка озвучки сохранена"
-  fi
-}
-
-if [ "$CONNECT_YANDEX" = "0" ] && [ -z "$(env_get VOICE_YANDEX_TOKEN)" ] && [ "$INTERACTIVE" = "1" ]; then
-  printf '    Подключить Яндекс через код в браузере? [y/N] '
-  read -r reply < /dev/tty || reply=""
-  case "$reply" in y|Y|д|Д|да|Да) CONNECT_YANDEX=1 ;; esac
-fi
-if [ "$CONNECT_YANDEX" = "1" ]; then
-  connect_yandex
+  unset pasted
 fi
 fi
 
@@ -304,7 +267,7 @@ if [ "$ONLY_AGENTS" = "0" ] && [ "$SKIP_STATIONS" = "0" ] && [ -n "$(env_get VOI
         "https://quasar.yandex.net/glagol/token?device_id=$dev&platform=$platform" || echo 000)"
       case "$code" in
         200) info "токен Яндекса годится (glagol отвечает 200)" ;;
-        401|403) warn "токен Яндекса не подходит ($code): нужен скоуп «Умный дом», см. docs/ALICE.md" ;;
+        401|403) warn "токен Яндекса не подходит ($code): требуется доступ к Glagol, см. docs/ALICE.md" ;;
         *) warn "проверить токен Яндекса не удалось (HTTP $code) — возможно, нет сети" ;;
       esac
     fi
