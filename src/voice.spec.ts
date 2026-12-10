@@ -296,28 +296,181 @@ describe('вебхук навыка Алисы', () => {
     expect(setup.store.get(ask.id)!.status).toBe('pending');
   });
 
-  it('«повтори» читает варианты с настроенным именем без вопроса и контекста', async () => {
+  it('«повтори» читает вопрос и варианты с настроенным именем', async () => {
     const previous = config.voice.recipientName;
     config.voice.recipientName = ' Анна ';
     try {
       const setup = makeSetup();
       const ask = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Что выбрать?', context: 'Контекст', options: ['персик', 'яблоко'] });
       const res = await callJson(makeApp(setup), 'POST', `/alice/${SECRET}`, utterance('повтори'));
-      expect(res.body.response.text).toBe('Анна, вариант 1: персик, вариант 2: яблоко');
+      expect(res.body.response.text).toBe('Анна, Что выбрать? Вариант 1: персик, вариант 2: яблоко');
       expect(setup.store.get(ask.id)!.status).toBe('pending');
     } finally {
       config.voice.recipientName = previous;
     }
   });
 
-  it('«сколько вопросов» считает очередь', async () => {
+  it('«повтори» сохраняет оба варианта при длинном тексте вопроса', async () => {
+    const setup = makeSetup();
+    const question = 'Длинный вопрос ' + 'текст '.repeat(141) + '?';
+    const options = ['персик '.repeat(15).trim(), 'яблоко '.repeat(15).trim()];
+    const ask = setup.service.create({ client: 'alpha', channel: 'voice', question, options });
+
+    const result = await callJson(makeApp(setup), 'POST', `/alice/${SECRET}`, utterance('повтори'));
+    expect(result.body.response.text.length).toBeLessThanOrEqual(1024);
+    expect(result.body.response.text).toContain('Длинный вопрос');
+    expect(result.body.response.text).toContain('Вариант 1: ' + options[0]);
+    expect(result.body.response.text).toContain('вариант 2: ' + options[1]);
+    expect(setup.store.get(ask.id)?.status).toBe('pending');
+  });
+
+  it('«какие вопросы» перечисляет голосовую очередь, не списывая её', async () => {
     const setup = makeSetup();
     const app = makeApp(setup);
-    setup.service.create({ client: 'alpha', channel: 'voice', question: 'раз?' });
-    setup.service.create({ client: 'beta', channel: 'voice', question: 'два?' });
+    const first = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Первый?' });
+    setup.service.create({ client: 'alpha', channel: 'telegram', question: 'Телеграмный?' });
+    const second = setup.service.create({ client: 'beta', channel: 'voice', question: 'Второй?' });
 
-    const res = await callJson(app, 'POST', `/alice/${SECRET}`, utterance('ответь коду сколько вопросов'));
-    expect(res.body.response.text).toContain('В очереди 2');
+    const result = await callJson(app, 'POST', `/alice/${SECRET}`, utterance('какие вопросы'));
+    expect(result.body.response.text).toMatch(/Первый\?.*Второй\?/);
+    expect(result.body.response.text).not.toContain('Телеграмный?');
+    expect(setup.store.voicePending().map(({ id }) => id)).toEqual([first.id, second.id]);
+  });
+
+  it('«сколько вопросов» предлагает прочитать очередь, а «да» читает её только в следующей реплике', async () => {
+    const setup = makeSetup();
+    const app = makeApp(setup);
+    const head = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Первый?' });
+    setup.service.create({ client: 'beta', channel: 'voice', question: 'Второй?' });
+
+    const count = await callJson(app, 'POST', `/alice/${SECRET}`, utterance('сколько вопросов', { message_id: 1 }));
+    expect(count.body.response.text).toBe('В очереди 2. Прочитать вопросы?');
+
+    const listing = await callJson(app, 'POST', `/alice/${SECRET}`, {
+      ...utterance('да', { message_id: 2 }), state: { session: count.body.session_state },
+    });
+    expect(listing.body.response.text).toMatch(/Первый\?.*Второй\?/);
+    expect(setup.store.get(head.id)?.status).toBe('pending');
+
+    await callJson(app, 'POST', `/alice/${SECRET}`, {
+      ...utterance('да', { message_id: 3 }), state: { session: count.body.session_state },
+    });
+    expect(setup.store.get(head.id)?.answer).toBe('да');
+  });
+
+  it('«нет» сразу после предложения прочитать очередь оставляет вопрос открытым', async () => {
+    const setup = makeSetup();
+    const app = makeApp(setup);
+    const head = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Первый?' });
+    const count = await callJson(app, 'POST', `/alice/${SECRET}`, utterance('сколько вопросов', { message_id: 1 }));
+
+    await callJson(app, 'POST', `/alice/${SECRET}`, {
+      ...utterance('нет', { message_id: 2 }), state: { session: count.body.session_state },
+    });
+    expect(setup.store.get(head.id)?.status).toBe('pending');
+  });
+
+  it.each(['два', 'второй вариант', '2 вариант'])('«%s» выбирает второй вариант', async (answer) => {
+    const setup = makeSetup();
+    const ask = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Что выбрать?', options: ['персик', 'яблоко'] });
+
+    await callJson(makeApp(setup), 'POST', `/alice/${SECRET}`, utterance(answer));
+    expect(setup.store.get(ask.id)?.answer).toBe('яблоко');
+  });
+
+  it('без вариантов «два» остаётся текстовым ответом', async () => {
+    const setup = makeSetup();
+    const ask = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Какой текст?' });
+
+    await callJson(makeApp(setup), 'POST', `/alice/${SECRET}`, utterance('два'));
+    expect(setup.store.get(ask.id)?.answer).toBe('два');
+  });
+
+  it('срезает настроенное имя навыка «Ответь Смиту» и сохраняет FIFO', async () => {
+    const previous = config.voice.agentAddressForm;
+    config.voice.agentAddressForm = 'Смиту';
+    try {
+      const setup = makeSetup();
+      const app = makeApp(setup);
+      const first = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Первый?' });
+      const second = setup.service.create({ client: 'Смит', channel: 'voice', question: 'Второй?' });
+
+      const open = await callJson(app, 'POST', `/alice/${SECRET}`, utterance('ответь Смиту'));
+      expect(open.body.response.text).toContain('Первый?');
+      expect(setup.store.get(first.id)?.status).toBe('pending');
+
+      const list = await callJson(app, 'POST', `/alice/${SECRET}`, utterance('Алиса, ответь Смиту, какие вопросы'));
+      expect(list.body.response.text).toMatch(/Первый\?.*Второй\?/);
+
+      await callJson(app, 'POST', `/alice/${SECRET}`, utterance('ответь Смиту: да'));
+      expect(setup.store.get(first.id)?.answer).toBe('да');
+      expect(setup.store.get(second.id)?.status).toBe('pending');
+
+      await callJson(app, 'POST', `/alice/${SECRET}`, utterance('ответь Смитушке'));
+      expect(setup.store.get(second.id)?.answer).toBe('ответь Смитушке');
+    } finally {
+      config.voice.agentAddressForm = previous;
+    }
+  });
+
+  it('длинная очередь читается частями по запросу и укладывается в лимит Алисы', async () => {
+    const setup = makeSetup();
+    const app = makeApp(setup);
+    const padding = 'длинное описание '.repeat(25);
+    for (const marker of ['Один', 'Два', 'Три']) {
+      setup.service.create({ client: 'alpha', channel: 'voice', question: `${marker} ${padding}?` });
+    }
+
+    const first = await callJson(app, 'POST', `/alice/${SECRET}`, utterance('какие вопросы', { message_id: 1 }));
+    expect(first.body.response.text.length).toBeLessThanOrEqual(1024);
+    expect(first.body.response.text).toMatch(/Один.*Продолжить список\?/);
+    expect(first.body.response.text).not.toContain('Три');
+
+    const second = await callJson(app, 'POST', `/alice/${SECRET}`, {
+      ...utterance('да', { message_id: 2 }), state: { session: first.body.session_state },
+    });
+    expect(second.body.response.text).toContain('Три');
+    expect(second.body.response.text.length).toBeLessThanOrEqual(1024);
+    expect(setup.store.voicePending()).toHaveLength(3);
+  });
+
+  it('длинный первый вопрос читается без разрыва суррогатной пары и с продолжением', async () => {
+    const setup = makeSetup();
+    const app = makeApp(setup);
+    setup.service.create({ client: 'alpha', channel: 'voice', question: 'а'.repeat(899) + '😀' + 'я'.repeat(400) });
+    setup.service.create({ client: 'alpha', channel: 'voice', question: 'Следующий ' + 'текст '.repeat(30) });
+
+    const first = await callJson(app, 'POST', `/alice/${SECRET}`, utterance('какие вопросы', { message_id: 1 }));
+    expect(first.status).toBe(200);
+    expect(first.body.response.text.length).toBeLessThanOrEqual(1024);
+    expect(first.body.response.text).not.toMatch(/[\uD800-\uDFFF]/u);
+    expect(first.body.response.text).toContain('Продолжить список?');
+
+    const next = await callJson(app, 'POST', `/alice/${SECRET}`, {
+      ...utterance('да', { message_id: 2 }), state: { session: first.body.session_state },
+    });
+    expect(next.body.response.text).toContain('Следующий');
+    expect(next.body.session_state).toEqual({});
+  });
+
+  it('продолжает список после озвученной позиции, закрытой в другом канале', async () => {
+    const setup = makeSetup();
+    const app = makeApp(setup);
+    const padding = 'длинное описание '.repeat(25);
+    const first = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Начальный ' + padding });
+    const cursor = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Закрытый ' + padding });
+    const next = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Оставшийся ' + padding });
+
+    const listing = await callJson(app, 'POST', `/alice/${SECRET}`, utterance('какие вопросы', { message_id: 1 }));
+    expect(listing.body.response.text).toMatch(/Начальный.*Закрытый.*Продолжить список\?/);
+
+    setup.store.update(cursor.id, { status: 'answered', answer: 'Да' });
+    const suffix = await callJson(app, 'POST', `/alice/${SECRET}`, {
+      ...utterance('да', { message_id: 2 }), state: { session: listing.body.session_state },
+    });
+    expect(suffix.body.response.text).toContain('Оставшийся');
+    expect(suffix.body.response.text).not.toContain('Начальный');
+    expect(setup.store.voicePending().map(({ id }) => id)).toEqual([first.id, next.id]);
   });
 
   it('на пустой очереди сообщает, что отвечать некому', async () => {
@@ -454,7 +607,7 @@ describe('MCP', () => {
       auth,
     );
 
-    expect(res.body.result.structuredContent).toEqual({ ok: true, station: 'кабинет' });
+    expect(res.body.result.structuredContent).toMatchObject({ ok: true, station: 'кабинет' });
     expect(said).toEqual([{ text: 'сборка готова', station: 'кабинет' }]);
     // Уведомление не должно попадать в очередь вопросов.
     expect(setup.store.voicePending()).toHaveLength(0);

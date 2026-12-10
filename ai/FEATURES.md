@@ -1,5 +1,12 @@
 # Функционал
 
+## Разговоры в Telegram, Алиса и OCR
+
+[Контракт вопросов, голосовых команд и npm-клиента](features/dialogue-and-image-client.md)
+описывает повторное использование тем Telegram, ответы в памяти,
+настройку формы имени агента и API распознавания текста.
+
+
 ## Swagger и ожидание CI
 
 [OpenAPI](../docs/openapi.yaml) описывает HTTP API, MCP, вебхуки и WebSocket

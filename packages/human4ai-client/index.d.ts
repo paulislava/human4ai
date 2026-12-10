@@ -1,0 +1,51 @@
+export type AskKind = 'text' | 'secret' | 'code';
+export type AskChannel = 'telegram' | 'voice';
+export type AskStatus = 'pending' | 'answered' | 'timeout' | 'taken' | 'skipped' | 'failed';
+
+export interface Human4aiOptions {
+  token: string;
+  baseUrl?: string;
+  requestTimeoutMs?: number;
+  fetch?: typeof globalThis.fetch;
+}
+
+export interface AskInput {
+  question: string;
+  kind?: AskKind;
+  channel?: AskChannel;
+  threadId?: string;
+  context?: string;
+  link?: string;
+  options?: string[];
+  station?: string;
+  timeoutMs?: number;
+}
+
+export interface AskResult {
+  id: string;
+  status: AskStatus;
+  answer: string | null;
+}
+
+export interface OcrInput {
+  image: string | Uint8Array | ArrayBuffer;
+}
+
+export interface OcrResult {
+  text: string;
+}
+
+export declare class Human4aiError extends Error {
+  readonly status: number;
+  readonly body: unknown;
+  constructor(message: string, status: number, body?: unknown);
+}
+
+export declare class Human4aiClient {
+  constructor(options: Human4aiOptions);
+  ask(input: AskInput): Promise<AskResult>;
+  ocr(input: OcrInput): Promise<OcrResult>;
+}
+
+export { Human4aiClient as Human4ai };
+export default Human4aiClient;

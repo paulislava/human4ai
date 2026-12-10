@@ -37,12 +37,37 @@ export class VoiceService {
     context?: string | null;
     options?: string[];
     queueLength?: number;
+    includeQuestionWithOptions?: boolean;
+    maxLength?: number;
   }): string {
     const recipient = clean(config.voice.recipientName) || 'Павел';
-    const content = input.options?.length
-      ? input.options.map((option, index) => `вариант ${index + 1}: ${clean(option)}`).join(', ')
-      : clean(input.question);
-    return `${recipient}, ${content}`;
+    const question = clean(input.question);
+    if (!input.options?.length) return `${recipient}, ${question}`;
+
+    const choices = input.options.map(clean);
+    const labels = choices.map((_, index) => {
+      const label = input.includeQuestionWithOptions && index === 0 ? 'Вариант' : 'вариант';
+      return `${label} ${index + 1}: `;
+    });
+    const list = (values: string[]) => values.map((value, index) => labels[index] + value).join(', ');
+    if (!input.includeQuestionWithOptions) return `${recipient}, ${list(choices)}`;
+
+    const start = `${recipient}, `;
+    const repeat = (text: string, values: string[]) =>
+      `${start}${text}${/[.!?…]$/.test(text) ? '' : '.'} ${list(values)}`;
+    const full = repeat(question, choices);
+    const limit = input.maxLength;
+    if (limit === undefined || full.length <= limit) return full;
+
+    const textBudget = limit - start.length - labels.join(', ').length - '. '.length;
+    if (textBudget <= choices.length) return truncateForSpeech(full, limit);
+
+    // Сначала оставляем место каждому номеру и варианту. Остаток отдаём вопросу.
+    const questionReserve = Math.min(question.length, Math.floor(textBudget / (choices.length + 1)));
+    const choiceLimit = Math.floor((textBudget - questionReserve) / choices.length);
+    const boundedChoices = choices.map((choice) => truncateForSpeech(choice, choiceLimit));
+    const questionLimit = textBudget - boundedChoices.reduce((sum, choice) => sum + choice.length, 0);
+    return repeat(truncateForSpeech(question, questionLimit), boundedChoices);
   }
 
   /**
@@ -95,5 +120,10 @@ export function clean(text: string): string {
     .replace(/\n{2,}/g, '\n')
     .trim();
 
-  return stripped.length > 900 ? `${stripped.slice(0, 900).trimEnd()}…` : stripped;
+  return truncateForSpeech(stripped, 900);
+}
+
+export function truncateForSpeech(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  return `${text.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, '').trimEnd()}…`;
 }

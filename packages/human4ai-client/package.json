@@ -1,0 +1,33 @@
+{
+  "name": "@paulislava/human4ai-client",
+  "version": "1.0.0",
+  "description": "Клиент Human4AI для вопросов человеку и распознавания текста на изображениях",
+  "type": "commonjs",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./index.d.mts",
+        "default": "./index.mjs"
+      },
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "files": ["index.js", "index.d.ts", "index.mjs", "index.d.mts", "README.md"],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test client.test.cjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/paulislava/human4ai.git",
+    "directory": "packages/human4ai-client"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

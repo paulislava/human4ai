@@ -23,6 +23,7 @@
 # Каких агентов настраивать, спрашивается в консоли; можно задать заранее:
 #   ./start.sh --agents=claude,codex,sokrat        (или --agents=all / --agents=none)
 #
+# Имя для навыка: --voice-agent-name=Смит --voice-agent-address-form=Смиту
 # Полезные флаги: --port=4020 --public-url=https://human4ai.example.com
 #                 --skip-mcp --skip-service --skip-stations --rebuild --help
 
@@ -43,6 +44,8 @@ PUBLIC_URL=""
 TELEGRAM_TOKEN=""
 CHAT_ID=""
 YANDEX_TOKEN=""
+VOICE_AGENT_NAME_ARG=""
+VOICE_AGENT_ADDRESS_FORM_ARG=""
 MCP_TOKEN_ARG=""
 AGENTS_ARG=""
 
@@ -63,7 +66,9 @@ for arg in "$@"; do
     --telegram-token=*) TELEGRAM_TOKEN="${arg#*=}" ;;
     --chat-id=*) CHAT_ID="${arg#*=}" ;;
     --yandex-token=*) YANDEX_TOKEN="${arg#*=}" ;;
-    --help|-h) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --voice-agent-name=*) VOICE_AGENT_NAME_ARG="${arg#*=}" ;;
+    --voice-agent-address-form=*) VOICE_AGENT_ADDRESS_FORM_ARG="${arg#*=}" ;;
+    --help|-h) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Неизвестный аргумент: $arg (см. --help)"; exit 1 ;;
   esac
 done
@@ -200,6 +205,26 @@ if [ -z "$(env_get TELEGRAM_CHAT_ID)" ] && [ -n "$(env_get TELEGRAM_CAPTCHA_BOT_
 fi
 
 [ -n "$YANDEX_TOKEN" ] && env_set VOICE_YANDEX_TOKEN "$YANDEX_TOKEN"
+
+configure_voice_name() {
+  local key="$1" value="$2" prompt="$3"
+  if [ -z "$value" ] && [ -z "$(env_get "$key")" ] && [ "$INTERACTIVE" = "1" ]; then
+    printf '    %s: ' "$prompt"
+    read -r value < /dev/tty || value=""
+  fi
+  [ -z "$value" ] && return 0
+  case "$value" in
+    *$'\n'*|*$'\r'*|*'#'*) warn "Недопустимое значение $key"; return 1 ;;
+  esac
+  env_set "$key" "$value"
+}
+
+configure_voice_name VOICE_AGENT_NAME "$VOICE_AGENT_NAME_ARG" "Имя агента, например Смит (Enter — пропустить)"
+if [ -n "$(env_get VOICE_AGENT_NAME)" ] || [ -n "$VOICE_AGENT_ADDRESS_FORM_ARG" ]; then
+  configure_voice_name VOICE_AGENT_ADDRESS_FORM "$VOICE_AGENT_ADDRESS_FORM_ARG" \
+    "Форма имени во фразе «Ответь …», например Смиту (Enter — использовать имя)"
+fi
+
 
 # Открыть ссылку в браузере той ОС, где запущено.
 open_url() {

@@ -63,3 +63,31 @@ systemctl --user status human4ai-client.service
 
 Для работы после выхода из SSH у пользователя должен быть включён linger:
 `loginctl show-user "$USER" -p Linger` возвращает `Linger=yes`.
+
+## OpenWrt
+
+Голосовой мост можно запустить на роутере с Node.js 20 или новее и достаточным
+объёмом RAM и диска. Роутеру нужны исходящий WSS к Human4AI и доступ по LAN
+к выбранной Яндекс-Станции. Входящий порт на роутере не нужен.
+
+Подготовьте runtime как для Linux. Скопируйте `dist/`, `node_modules/` и
+`client/runtime-package.json` под именем `package.json` в
+`/opt/human4ai-client` на роутере. Задайте отдельный токен моста в
+`HUMAN4AI_VOICE_CLIENT_TOKEN`, токен Яндекса в `VOICE_YANDEX_TOKEN` и адреса
+колонок в `VOICE_STATIONS`. Можно получить список колонок через
+`node scripts/find-stations.mjs --env` на машине в той же LAN.
+
+Файлы программы должны принадлежать root. Файл `/opt/human4ai-client/.env`
+должен быть доступен только отдельному пользователю `human4ai`. Команда
+`useradd` входит в пакет `shadow-useradd` на поддерживаемых системах.
+
+```sh
+id human4ai >/dev/null 2>&1 || useradd -r -M -s /bin/false human4ai
+chown human4ai /opt/human4ai-client/.env
+chmod 600 /opt/human4ai-client/.env
+cp human4ai-client.openwrt /etc/init.d/human4ai-client
+chmod 755 /etc/init.d/human4ai-client
+/etc/init.d/human4ai-client enable
+/etc/init.d/human4ai-client start
+/etc/init.d/human4ai-client status
+```

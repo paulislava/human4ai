@@ -2,8 +2,10 @@ import crypto from 'node:crypto';
 import { NextFunction, Request, Response, Router } from 'express';
 import { Ask, AskChannel, AskService, AskStore } from './asks';
 import { config } from './config';
+import { parseAskThreadId } from './ask-thread';
 import { GitHubWaiter, isGitHubActionsUrl } from './github';
 import { GITLAB_WAIT_MAX_MS, GitLabWaiter } from './gitlab';
+import { sendVoiceNotice } from './voice/notice';
 import { VoiceService } from './voice/voice.service';
 
 /**
@@ -69,6 +71,12 @@ const TOOLS = [
           type: 'string',
           description: 'Кто спрашивает (звучит в вопросе): проект, задача.',
         },
+        thread_id: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: 'Стабильный идентификатор разговора клиента для повторного использования темы Telegram.',
+        },
         station: { type: 'string', description: 'Колонка: номер, имя или device_id.' },
         wait: {
           type: 'number',
@@ -123,7 +131,7 @@ const TOOLS = [
       'Произнести текст на Яндекс-Станции — это уведомление, а не вопрос: ответа ' +
       'не ждём и в очередь ничего не кладём. Годится, чтобы сообщить о готовности ' +
       'долгой работы, о падении сборки или просто позвать. Нужен ответ — это ' +
-      'ask_user. Текст произносится вслух: короткая разговорная фраза без markdown, ' +
+      'ask_user. При настройке Telegram уведомление дублируется. Текст произносится вслух: короткая разговорная фраза без markdown, ' +
       'путей и кода.',
     inputSchema: {
       type: 'object',
@@ -134,6 +142,10 @@ const TOOLS = [
           description:
             'Колонка: номер, имя (например «кабинет») или device_id. ' +
             'По умолчанию — закреплённая колонка службы.',
+        },
+        also_telegram: {
+          type: 'boolean',
+          description: 'Переопределить настройку дублирования в Telegram для этого уведомления.',
         },
       },
       required: ['text'],
@@ -204,8 +216,9 @@ function result(ask: Ask | null, id?: string) {
 
   switch (ask.status) {
     case 'answered':
-    case 'taken':
       return { status: 'answered', id: ask.id, answer: ask.answer };
+    case 'taken':
+      return { status: 'taken', id: ask.id };
     case 'skipped':
       return {
         status: 'skipped',
@@ -279,6 +292,7 @@ export function createMcpRouter(
           secret: secretLink(link.token, link.expiresAt),
         };
       }
+      return result(asks.store.get(id), id);
     }
 
     return result(ask, id);
@@ -308,6 +322,7 @@ export function createMcpRouter(
 
         const ask = asks.service.create({
           client: 'claude-code',
+          threadId: parseAskThreadId(args.thread_id),
           channel,
           kind,
           question,
@@ -344,12 +359,11 @@ export function createMcpRouter(
         if (!text) throw new Error('text обязателен');
 
         const station = typeof args.station === 'string' ? args.station : null;
-        const { ok, detail } = await voice.speak(text, station);
-        // Не смогли произнести — это ошибка инструмента: молча «успешно» отвечать
-        // нельзя, иначе сессия решит, что человека предупредили.
-        if (!ok) throw new Error(`колонка не произнесла: ${detail}`);
+        const alsoTelegram = typeof args.also_telegram === 'boolean' ? args.also_telegram : undefined;
+        const { ok, detail, telegram } = await sendVoiceNotice(voice, text, station, alsoTelegram);
+        if (!ok && telegram !== 'sent') throw new Error(`колонка не произнесла: ${detail}. Telegram: ${telegram}`);
 
-        return { ok: true, station: detail };
+        return ok ? { ok, station: detail, telegram } : { ok, station: null, detail, telegram };
       }
 
       case 'wait_ci': {
@@ -475,6 +489,7 @@ export function createMcpRouter(
   }
 
   router.post('/mcp', authenticate, async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const body = req.body;
     const controller = new AbortController();
     req.once('aborted', () => controller.abort());

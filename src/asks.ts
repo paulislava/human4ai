@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { config } from './config';
-import { REACTIONS, TelegramClient } from './telegram';
+import { isUnavailableTelegramTopic, REACTIONS, TelegramClient } from './telegram';
 import { VoiceService } from './voice/voice.service';
 
 /**
@@ -20,6 +20,8 @@ export type AskChannel = 'telegram' | 'voice';
 export interface Ask {
   id: string;
   client: string;
+  /** Непрозрачный идентификатор сессии клиента. */
+  threadId?: string | null;
   channel: AskChannel;
   kind: AskKind;
   /** Что именно спрашиваем: «токен от BotFather», «код со страницы входа». */
@@ -36,23 +38,16 @@ export interface Ask {
   /** id опроса, если вопрос отправлен с вариантами. */
   telegramPollId: string | null;
   telegramReplyMessageId: number | null;
+  telegramReplyDeletedAt: number | null;
   /**
    * Пост-заголовок треда: обычное сообщение, которое можно править. Именно оно
    * превращается в «✅ Ответ принят» — само приглашение с `force_reply`
    * Telegram редактировать не даёт.
    */
   telegramAnchorMessageId: number | null;
-  /** Топик форума под этот вопрос (только в группе с топиками). */
+  /** Тема Telegram, если чат поддерживает темы. */
   telegramThreadId: number | null;
-  /**
-   * Одноразовый токен, по которому секрет забирается отдельным запросом.
-   * Нужен, чтобы значение не попадало в ответ MCP: контекст модели — не место
-   * для секретов, там оно осело бы в истории сессии.
-   */
-  secretToken: string | null;
-  /** До какого момента ссылка действительна. */
-  secretExpiresAt: number | null;
-  /** Когда вопрос «закрыли» в переписке: правка текста, отметка, удаление секрета. */
+  /** Когда вопрос отметили принятым в переписке. */
   finalizedAt: number | null;
   /** Колонка для голосового вопроса: номер, имя или device_id. */
   station: string | null;
@@ -65,6 +60,7 @@ export interface Ask {
 interface AskRow {
   id: string;
   client: string;
+  thread_id: string | null;
   channel: AskChannel | null;
   kind: AskKind;
   question: string;
@@ -76,10 +72,9 @@ interface AskRow {
   telegram_message_id: number | null;
   telegram_poll_id: string | null;
   telegram_reply_message_id: number | null;
+  telegram_reply_deleted_at: number | null;
   telegram_anchor_message_id: number | null;
   telegram_thread_id: number | null;
-  secret_token: string | null;
-  secret_expires_at: number | null;
   finalized_at: number | null;
   station: string | null;
   spoken_at: number | null;
@@ -87,14 +82,18 @@ interface AskRow {
   expires_at: number;
 }
 
-/**
- * Вопросы человеку: секрет, одноразовый код или что угодно ещё.
- *
- * Для секретов и кодов действует отдельное правило: ответ нигде не логируется и
- * стирается из базы сразу после того, как клиент его забрал — значение живёт
- * ровно столько, сколько нужно, чтобы доехать до клиента.
- */
+interface SecretAnswer {
+  value: string;
+  expiresAt: number;
+  token?: string;
+  timer?: NodeJS.Timeout;
+}
+
+/** Обычные ответы хранятся в SQLite, секреты и коды — только в памяти. */
 export class AskStore {
+  private readonly secretAnswers = new Map<string, SecretAnswer>();
+  private readonly secretTokens = new Map<string, string>();
+
   constructor(private readonly db: Database.Database) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS asks (
@@ -117,17 +116,28 @@ export class AskStore {
       CREATE INDEX IF NOT EXISTS idx_asks_status ON asks (status);
       CREATE INDEX IF NOT EXISTS idx_asks_tg_message ON asks (telegram_message_id);
       CREATE INDEX IF NOT EXISTS idx_asks_tg_poll ON asks (telegram_poll_id);
+
+      CREATE TABLE IF NOT EXISTS ask_telegram_topics (
+        scope TEXT NOT NULL,
+        client TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        telegram_thread_id INTEGER NOT NULL,
+        PRIMARY KEY (scope, client, thread_id)
+      );
     `);
 
     // Голосовой канал добавлен позже: у базы, созданной прежней версией, этих
     // колонок нет. Пустой channel читается как 'telegram' (см. toAsk).
     for (const [column, definition] of [
       ['channel', 'TEXT'],
+      ['thread_id', 'TEXT'],
       ['station', 'TEXT'],
       ['spoken_at', 'INTEGER'],
       ['finalized_at', 'INTEGER'],
       ['telegram_anchor_message_id', 'INTEGER'],
       ['telegram_thread_id', 'INTEGER'],
+      ['telegram_reply_deleted_at', 'INTEGER'],
+      // Старые поля сохраняются для миграции. Новые значения в них не пишутся.
       ['secret_token', 'TEXT'],
       ['secret_expires_at', 'INTEGER'],
     ]) {
@@ -139,29 +149,104 @@ export class AskStore {
       if (!exists) this.db.exec(`ALTER TABLE asks ADD COLUMN ${column} ${definition}`);
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_asks_channel ON asks (channel, status)');
-    this.db.exec('CREATE INDEX IF NOT EXISTS idx_asks_secret_token ON asks (secret_token)');
+    this.purgeLegacySecrets();
+  }
+
+  private purgeLegacySecrets(): void {
+    const legacyValues = this.db.prepare(`
+      SELECT 1 FROM asks
+      WHERE (kind IN ('secret', 'code') AND answer IS NOT NULL)
+         OR secret_token IS NOT NULL OR secret_expires_at IS NOT NULL
+      LIMIT 1
+    `).get();
+    const legacyIndex = this.db.prepare(`
+      SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'idx_asks_secret_token'
+    `).get();
+
+    this.db.pragma('secure_delete = ON');
+    if (legacyValues || legacyIndex) {
+      // Маркер остаётся до успешного VACUUM и очистки старых страниц WAL.
+      this.db.exec('CREATE INDEX IF NOT EXISTS idx_asks_secret_token ON asks (secret_token)');
+    }
+
+    this.db.transaction(() => {
+      this.db.exec(`
+        UPDATE asks
+        SET status = 'timeout', answer = NULL
+        WHERE kind IN ('secret', 'code') AND status = 'answered';
+
+        UPDATE asks SET answer = NULL
+        WHERE kind IN ('secret', 'code') AND answer IS NOT NULL;
+
+        UPDATE asks SET secret_token = NULL, secret_expires_at = NULL
+        WHERE secret_token IS NOT NULL OR secret_expires_at IS NOT NULL;
+      `);
+    })();
+
+    if (!legacyValues && !legacyIndex) return;
+
+    // До VACUUM старые значения могут оставаться на свободных страницах.
+    this.db.exec('VACUUM');
+    const checkpoint = this.db.pragma('wal_checkpoint(TRUNCATE)') as Array<{ busy: number }>;
+    if (checkpoint[0]?.busy) throw new Error('Не удалось очистить WAL базы вопросов');
+    this.db.exec('DROP INDEX idx_asks_secret_token');
+  }
+
+  getTelegramTopic(scope: string, client: string, threadId: string): number | null {
+    const row = this.db.prepare(`
+      SELECT telegram_thread_id FROM ask_telegram_topics
+      WHERE scope = ? AND client = ? AND thread_id = ?
+    `).get(scope, client, threadId) as { telegram_thread_id: number } | undefined;
+    return row?.telegram_thread_id ?? null;
+  }
+
+  rememberTelegramTopic(scope: string, client: string, threadId: string, topicId: number): void {
+    this.db.prepare(`
+      INSERT INTO ask_telegram_topics (scope, client, thread_id, telegram_thread_id)
+      VALUES (?, ?, ?, ?)
+    `).run(scope, client, threadId, topicId);
+  }
+
+  forgetTelegramTopic(scope: string, client: string, threadId: string, topicId: number): void {
+    this.db.prepare(`
+      DELETE FROM ask_telegram_topics
+      WHERE scope = ? AND client = ? AND thread_id = ? AND telegram_thread_id = ?
+    `).run(scope, client, threadId, topicId);
+  }
+
+  markTelegramReplyDeleted(id: string, messageId: number): void {
+    this.db.prepare(`
+      UPDATE asks SET telegram_reply_deleted_at = ?
+      WHERE id = ? AND telegram_reply_message_id = ?
+    `).run(Date.now(), id, messageId);
   }
 
   create(ask: Ask): void {
     this.db
       .prepare(
-        `INSERT INTO asks (id, client, channel, kind, question, context, link, options,
+        `INSERT INTO asks (id, client, thread_id, channel, kind, question, context, link, options,
                            status, answer, telegram_message_id, telegram_poll_id,
                            telegram_reply_message_id, telegram_anchor_message_id,
-                           telegram_thread_id, secret_token, secret_expires_at,
+                           telegram_thread_id,
                            finalized_at, station, spoken_at,
                            created_at, expires_at)
-         VALUES (@id, @client, @channel, @kind, @question, @context, @link, @options,
+         VALUES (@id, @client, @threadId, @channel, @kind, @question, @context, @link, @options,
                  @status, @answer, @telegramMessageId, @telegramPollId,
                  @telegramReplyMessageId, @telegramAnchorMessageId,
-                 @telegramThreadId, @secretToken, @secretExpiresAt,
+                 @telegramThreadId,
                  @finalizedAt, @station, @spokenAt,
                  @createdAt, @expiresAt)`,
       )
-      .run({ ...ask, options: JSON.stringify(ask.options) });
+      .run({
+        ...ask,
+        threadId: ask.threadId ?? null,
+        answer: ask.kind === 'text' ? ask.answer : null,
+        options: JSON.stringify(ask.options),
+      });
   }
 
   get(id: string): Ask | null {
+    this.getSecretAnswer(id);
     const row = this.db.prepare('SELECT * FROM asks WHERE id = ?').get(id) as
       | AskRow
       | undefined;
@@ -199,15 +284,16 @@ export class AskStore {
     return row ? toAsk(row) : null;
   }
 
-  /** Вся голосовая очередь по порядку — для «сколько вопросов» и статуса. */
-  voicePending(now = Date.now()): Ask[] {
+  /** Активная голосовая очередь в порядке регистрации. Закрытый вопрос можно использовать как позицию. */
+  voicePending(now = Date.now(), afterQuestionId?: string): Ask[] {
     const rows = this.db
       .prepare(
         `SELECT * FROM asks
-          WHERE channel = 'voice' AND status = 'pending' AND expires_at > ?
+          WHERE channel = 'voice' AND status = 'pending' AND expires_at > @now
+            AND (@afterQuestionId IS NULL OR rowid > (SELECT rowid FROM asks WHERE id = @afterQuestionId))
           ORDER BY rowid`,
       )
-      .all(now) as AskRow[];
+      .all({ now, afterQuestionId: afterQuestionId ?? null }) as AskRow[];
     return rows.map(toAsk);
   }
 
@@ -218,10 +304,9 @@ export class AskStore {
       telegramMessageId: 'telegram_message_id',
       telegramPollId: 'telegram_poll_id',
       telegramReplyMessageId: 'telegram_reply_message_id',
+      telegramReplyDeletedAt: 'telegram_reply_deleted_at',
       telegramAnchorMessageId: 'telegram_anchor_message_id',
       telegramThreadId: 'telegram_thread_id',
-      secretToken: 'secret_token',
-      secretExpiresAt: 'secret_expires_at',
       finalizedAt: 'finalized_at',
       station: 'station',
       spokenAt: 'spoken_at',
@@ -233,79 +318,91 @@ export class AskStore {
 
     for (const [key, value] of Object.entries(patch)) {
       const column = columns[key];
-      if (column) {
-        sets.push(`${column} = @${key}`);
-        values[key] = value ?? null;
-      }
+      if (!column) continue;
+      const parameter = key === 'answer' ? "CASE WHEN kind = 'text' THEN @answer END" : `@${key}`;
+      sets.push(`${column} = ${parameter}`);
+      values[key] = value ?? null;
     }
 
     if (sets.length === 0) return;
     this.db.prepare(`UPDATE asks SET ${sets.join(', ')} WHERE id = @id`).run(values);
+    if (patch.status && patch.status !== 'answered') this.clearSecretAnswer(id);
   }
 
-  /**
-   * Выдать одноразовый токен на секрет. Значение остаётся в базе до того, как
-   * его забрали по ссылке (или до истечения срока), но в ответ клиенту не идёт.
-   */
-  issueSecretToken(id: string, ttlMs: number): { token: string; expiresAt: number } | null {
-    const ask = this.get(id);
-    if (!ask || ask.status !== 'answered' || ask.answer === null) return null;
-
-    // Действующий токен переиспользуем: повторный wait_answer не должен плодить
-    // новые ссылки на один и тот же секрет.
-    if (ask.secretToken && ask.secretExpiresAt && ask.secretExpiresAt > Date.now()) {
-      return { token: ask.secretToken, expiresAt: ask.secretExpiresAt };
-    }
-
-    const token = randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '');
-    const expiresAt = Date.now() + ttlMs;
-    this.update(id, { secretToken: token, secretExpiresAt: expiresAt });
-    return { token, expiresAt };
-  }
-
-  /**
-   * Забрать секрет по токену — один раз. После выдачи значение и токен стираются:
-   * ссылка не должна работать дважды, а секрету незачем лежать на диске.
-   */
-  consumeSecret(token: string): string | null {
-    const row = this.db
-      .prepare('SELECT * FROM asks WHERE secret_token = ?')
-      .get(token) as AskRow | undefined;
-    if (!row) return null;
-
-    const ask = toAsk(row);
-    if (!ask.secretExpiresAt || ask.secretExpiresAt < Date.now() || ask.answer === null) {
-      this.update(ask.id, { secretToken: null, secretExpiresAt: null, answer: null });
-      return null;
-    }
-
-    this.update(ask.id, {
-      status: 'taken',
-      answer: null,
-      secretToken: null,
-      secretExpiresAt: null,
-    });
-    return ask.answer;
-  }
-
-  /**
-   * Отдаёт ответ клиенту.
-   *
-   * Секрет и код стираются сразу после выдачи: незачем держать их на диске
-   * после того, как они доехали до клиента, повторное чтение вернёт `taken`
-   * без значения. Обычный вопрос (`text`) так не стирается — его ответ можно
-   * прочитать сколько угодно раз.
-   */
-  takeAnswer(id: string): Ask | null {
-    const ask = this.get(id);
-    if (!ask) return null;
-    if (ask.status !== 'answered') return ask;
+  recordAnswer(ask: Ask, answer: string, replyMessageId: number | null): boolean {
+    const now = Date.now();
+    const changed = this.db.prepare(`
+      UPDATE asks SET status = 'answered', answer = ?, telegram_reply_message_id = ?
+      WHERE id = ? AND status = 'pending' AND expires_at > ?
+    `).run(ask.kind === 'text' ? answer : null, replyMessageId, ask.id, now);
+    if (changed.changes !== 1) return false;
 
     if (ask.kind !== 'text') {
-      this.update(id, { status: 'taken', answer: null });
+      const secret = { value: answer, expiresAt: ask.expiresAt };
+      this.secretAnswers.set(ask.id, secret);
+      this.scheduleSecretExpiry(ask.id, secret);
     }
+    return true;
+  }
 
-    return ask;
+  /** Повторное чтение до истечения срока возвращает ту же одноразовую ссылку. */
+  issueSecretToken(id: string, ttlMs: number): { token: string; expiresAt: number } | null {
+    const secret = this.getSecretAnswer(id);
+    if (!secret) return null;
+    if (!secret.token) {
+      if (ttlMs <= 0) return null;
+      secret.token = randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '');
+      secret.expiresAt = Math.min(secret.expiresAt, Date.now() + ttlMs);
+      this.secretTokens.set(secret.token, id);
+      this.scheduleSecretExpiry(id, secret);
+    }
+    return { token: secret.token, expiresAt: secret.expiresAt };
+  }
+
+  /** Отдать значение ровно один раз независимо от транспорта. */
+  consumeSecret(token: string): string | null {
+    const id = this.secretTokens.get(token);
+    if (!id) return null;
+    const secret = this.getSecretAnswer(id);
+    if (!secret) return null;
+
+    this.update(id, { status: 'taken' });
+    return secret.value;
+  }
+
+  takeAnswer(id: string): Ask | null {
+    const ask = this.get(id);
+    if (!ask || ask.status !== 'answered' || ask.kind === 'text') return ask;
+
+    const secret = this.getSecretAnswer(id);
+    if (!secret) return this.get(id);
+    this.update(id, { status: 'taken' });
+    return { ...ask, answer: secret.value };
+  }
+
+  private getSecretAnswer(id: string): SecretAnswer | undefined {
+    const secret = this.secretAnswers.get(id);
+    if (secret && secret.expiresAt <= Date.now()) {
+      this.update(id, { status: 'timeout' });
+      return undefined;
+    }
+    return secret;
+  }
+
+  private scheduleSecretExpiry(id: string, secret: SecretAnswer): void {
+    clearTimeout(secret.timer);
+    secret.timer = setTimeout(() => {
+      if (this.getSecretAnswer(id) === secret) this.scheduleSecretExpiry(id, secret);
+    }, Math.min(2_147_483_647, Math.max(0, secret.expiresAt - Date.now())));
+    secret.timer.unref();
+  }
+
+  private clearSecretAnswer(id: string): void {
+    const secret = this.secretAnswers.get(id);
+    if (!secret) return;
+    clearTimeout(secret.timer);
+    if (secret.token) this.secretTokens.delete(secret.token);
+    this.secretAnswers.delete(id);
   }
 }
 
@@ -313,6 +410,7 @@ function toAsk(row: AskRow): Ask {
   return {
     id: row.id,
     client: row.client,
+    threadId: row.thread_id,
     // Записи, созданные до появления голосового канала, — телеграмные.
     channel: row.channel ?? 'telegram',
     kind: row.kind,
@@ -325,10 +423,9 @@ function toAsk(row: AskRow): Ask {
     telegramMessageId: row.telegram_message_id,
     telegramPollId: row.telegram_poll_id,
     telegramReplyMessageId: row.telegram_reply_message_id,
+    telegramReplyDeletedAt: row.telegram_reply_deleted_at,
     telegramAnchorMessageId: row.telegram_anchor_message_id,
     telegramThreadId: row.telegram_thread_id,
-    secretToken: row.secret_token,
-    secretExpiresAt: row.secret_expires_at,
     finalizedAt: row.finalized_at,
     station: row.station,
     spokenAt: row.spoken_at,
@@ -339,6 +436,7 @@ function toAsk(row: AskRow): Ask {
 
 export interface CreateAskInput {
   client: string;
+  threadId?: string;
   question: string;
   channel?: AskChannel;
   kind?: AskKind;
@@ -361,10 +459,10 @@ export interface CreateAskInput {
  */
 export class AskService {
   /** id вопроса → как разбудить ожидающий вызов. */
-  private readonly waiting = new Map<
-    string,
-    { resolve: (answer: string | null) => void; timer: NodeJS.Timeout }
-  >();
+  private readonly waiting = new Map<string, { resolve: () => void; timer: NodeJS.Timeout }>();
+  private readonly creatingTopics = new Map<string, Promise<number | null>>();
+  private readonly deletingReplies = new Map<number, Promise<boolean>>();
+  private readonly running = new Map<string, Promise<Ask>>();
 
   constructor(
     private readonly store: AskStore,
@@ -385,9 +483,10 @@ export class AskService {
     const ask: Ask = {
       id: `ask_${randomUUID().replace(/-/g, '').slice(0, 20)}`,
       client: input.client,
+      threadId: input.threadId || null,
       channel: input.channel ?? 'telegram',
       // По умолчанию это обычный вопрос: секретная семантика (одноразовая
-      // выдача, стирание с диска) включается явным kind.
+      // выдача, хранение только в памяти) включается явным kind.
       kind: input.kind ?? 'text',
       question: input.question,
       context: input.context ?? null,
@@ -398,10 +497,9 @@ export class AskService {
       telegramMessageId: null,
       telegramPollId: null,
       telegramReplyMessageId: null,
+      telegramReplyDeletedAt: null,
       telegramAnchorMessageId: null,
       telegramThreadId: null,
-      secretToken: null,
-      secretExpiresAt: null,
       finalizedAt: null,
       station: input.station ?? null,
       spokenAt: null,
@@ -418,45 +516,39 @@ export class AskService {
   }
 
   /** Отправляет вопрос и ждёт ответ до истечения срока. */
-  async run(askId: string): Promise<Ask> {
+  run(askId: string): Promise<Ask> {
+    const active = this.running.get(askId);
+    if (active) return active;
+
+    const running = this.runQuestion(askId).finally(() => this.running.delete(askId));
+    this.running.set(askId, running);
+    return running;
+  }
+
+  private async runQuestion(askId: string): Promise<Ask> {
     const ask = this.store.get(askId);
     if (!ask) throw new Error(`Вопрос ${askId} не найден`);
 
-    const remaining = ask.expiresAt - Date.now();
-    if (remaining <= 0) {
+    if (ask.status !== 'pending') return ask;
+
+    if (ask.expiresAt <= Date.now()) {
       this.store.update(askId, { status: 'timeout' });
       return this.store.get(askId)!;
     }
 
-    if (ask.channel === 'voice') return this.runVoice(ask, remaining);
+    if (ask.channel === 'voice') return this.runVoice(ask);
 
     try {
       await this.sendToTelegram(ask);
     } catch (error) {
-      const message = (error as Error).message || 'Telegram delivery failed';
-      this.store.update(askId, { status: 'failed', answer: message });
+      if (this.store.get(askId)?.status === 'pending') {
+        const message = (error as Error).message || 'Telegram delivery failed';
+        this.store.update(askId, { status: 'failed', answer: message });
+      }
       throw error;
     }
 
-    const answer = await new Promise<string | null>((resolve) => {
-      const timer = setTimeout(() => {
-        this.waiting.delete(askId);
-        resolve(null);
-      }, remaining);
-      // Ждать ответ — не повод держать event loop: у сервера есть свои handle'ы,
-      // а в тестах и скриптах такой таймер (у голоса — сутки) вешал процесс.
-      timer.unref?.();
-
-      this.waiting.set(askId, { resolve, timer });
-    });
-
-    if (answer === null) {
-      this.store.update(askId, { status: 'timeout' });
-    } else {
-      this.store.update(askId, { status: 'answered', answer });
-    }
-
-    return this.store.get(askId)!;
+    return this.waitForReply(askId);
   }
 
   /**
@@ -466,7 +558,7 @@ export class AskService {
    * подряд. Остальные прозвучат, когда до них дойдёт ход (после ответа,
    * пропуска или истечения предыдущего).
    */
-  private async runVoice(ask: Ask, remaining: number): Promise<Ask> {
+  private async runVoice(ask: Ask): Promise<Ask> {
     this.speakHead();
 
     // Дубль в Telegram: колонку можно не услышать, телефон почти всегда рядом.
@@ -480,24 +572,36 @@ export class AskService {
       }
     }
 
-    const answer = await new Promise<string | null>((resolve) => {
-      const timer = setTimeout(() => {
-        this.waiting.delete(ask.id);
-        resolve(null);
-      }, remaining);
-      timer.unref?.();
+    return this.waitForReply(ask.id);
+  }
 
-      this.waiting.set(ask.id, { resolve, timer });
-    });
+  private async waitForReply(id: string): Promise<Ask> {
+    const ask = this.store.get(id)!;
+    // Реплай может прийти ещё до регистрации ожидания, например на заголовок.
+    if (ask.status !== 'pending') return ask;
 
-    // Ответ и пропуск проставляют статус сами, синхронно — иначе следующий
-    // ответ успел бы прийти на тот же вопрос, пока этот ход ещё «просыпается».
-    const current = this.store.get(ask.id)!;
-    if (current.status !== 'pending') return current;
+    const remaining = ask.expiresAt - Date.now();
+    if (remaining > 0) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => this.wakeWaiter(id), remaining);
+        timer.unref();
+        this.waiting.set(id, { resolve, timer });
+      });
+    }
 
-    this.store.update(ask.id, { status: 'timeout' });
-    this.speakHead();
-    return this.store.get(ask.id)!;
+    const current = this.store.get(id)!;
+    if (current.status !== 'pending' || current.expiresAt > Date.now()) return current;
+    this.store.update(id, { status: 'timeout' });
+    if (current.channel === 'voice') this.speakHead();
+    return this.store.get(id)!;
+  }
+
+  private wakeWaiter(id: string): void {
+    const pending = this.waiting.get(id);
+    if (!pending) return;
+    this.waiting.delete(id);
+    clearTimeout(pending.timer);
+    pending.resolve();
   }
 
   /**
@@ -511,16 +615,22 @@ export class AskService {
    *      опрос с вариантами. Реплай принимается на заголовок и приглашение.
    */
   private async sendToTelegram(ask: Ask): Promise<void> {
-    // В группе с топиками каждый вопрос получает свою ветку — в личке Telegram
-    // веток не даёт, там тредом работает цепочка реплаев под заголовком.
-    const threadId = await this.telegram.createTopic(this.buildTopicName(ask));
-    if (threadId) this.store.update(ask.id, { telegramThreadId: threadId });
+    let threadId = await this.telegramTopic(ask);
+    if (this.store.get(ask.id)?.status !== 'pending') return;
 
-    const anchorId = await this.telegram.sendQuestion({
-      text: this.buildText(ask),
-      threadId: threadId ?? undefined,
-    });
-    this.store.update(ask.id, { telegramAnchorMessageId: anchorId });
+    const text = this.buildText(ask);
+    let anchorId: number;
+    try {
+      anchorId = await this.telegram.sendQuestion({ text, threadId: threadId ?? undefined });
+    } catch (error) {
+      if (!ask.threadId || threadId === null || !isUnavailableTelegramTopic(error)) throw error;
+      // Telegram явно отклонил отправку. После сетевой ошибки результат
+      // неизвестен, поэтому повторять отправку по другому адресу нельзя.
+      threadId = await this.telegramTopic(ask, threadId);
+      if (this.store.get(ask.id)?.status !== 'pending') return;
+      anchorId = await this.telegram.sendQuestion({ text, threadId: threadId ?? undefined });
+    }
+    this.store.update(ask.id, { telegramAnchorMessageId: anchorId, telegramThreadId: threadId });
 
     // Варианты отправляем опросом — ответ одним тапом. Секрет и код в опрос
     // не превратить, да и незачем: их набирают руками.
@@ -545,6 +655,36 @@ export class AskService {
       threadId: threadId ?? undefined,
     });
     this.store.update(ask.id, { telegramMessageId: promptId });
+  }
+
+  private async telegramTopic(ask: Ask, unavailableId?: number): Promise<number | null> {
+    const name = this.buildTopicName(ask);
+    if (!ask.threadId) return this.telegram.createTopic(name);
+
+    // Публичный ID бота остаётся прежним при замене токена.
+    const botId = config.telegram.botToken.split(':', 1)[0];
+    const scope = JSON.stringify([botId, config.telegram.chatId.trim().toLowerCase()]);
+    const threadId = ask.threadId;
+    const existing = this.store.getTelegramTopic(scope, ask.client, threadId);
+    if (existing !== null) {
+      if (existing !== unavailableId) return existing;
+      this.store.forgetTelegramTopic(scope, ask.client, threadId, existing);
+    }
+
+    const key = JSON.stringify([scope, ask.client, threadId]);
+    const pending = this.creatingTopics.get(key);
+    if (pending) return pending;
+
+    const creation = this.telegram.createTopic(name).then((id) => {
+      if (id !== null) this.store.rememberTelegramTopic(scope, ask.client, threadId, id);
+      return id;
+    });
+    this.creatingTopics.set(key, creation);
+    try {
+      return await creation;
+    } finally {
+      this.creatingTopics.delete(key);
+    }
   }
 
   /** Проговорить первый вопрос очереди, если он ещё не звучал. */
@@ -598,27 +738,22 @@ export class AskService {
    * Статус ставим синхронно, до пробуждения ожидающего хода: иначе следующий
    * ответ успел бы прийти на тот же вопрос.
    */
-  private deliver(ask: Ask, text: string, how: string): Ask | null {
-    const current = this.store.get(ask.id);
-    if (!current || current.status !== 'pending') return null;
+  private deliver(
+    ask: Ask,
+    text: string,
+    how: string,
+    replyMessageId = ask.telegramReplyMessageId,
+  ): Ask | null {
+    const answer = this.resolveOption(ask, text.trim());
+    if (!this.store.recordAnswer(ask, answer, replyMessageId)) return null;
+    this.wakeWaiter(ask.id);
 
-    const answer = this.resolveOption(current, text.trim());
-    this.store.update(current.id, { status: 'answered', answer });
-
-    const pending = this.waiting.get(current.id);
-    if (pending) {
-      clearTimeout(pending.timer);
-      this.waiting.delete(current.id);
-      pending.resolve(answer);
+    if (how === 'голосом' && ask.telegramMessageId) {
+      void this.telegram.setReaction(ask.telegramMessageId, REACTIONS.taken);
     }
 
-    if (how === 'голосом' && current.telegramMessageId) {
-      void this.telegram.setReaction(current.telegramMessageId, REACTIONS.taken);
-    }
-
-    // Секрет в лог не пишем — ни значение, ни его длину.
-    console.log(`[ask] ${current.id}: ответ получен ${how} (${current.kind})`);
-    return this.store.get(current.id);
+    console.log(`[ask] ${ask.id}: ответ получен ${how} (${ask.kind})`);
+    return this.store.get(ask.id);
   }
 
   /** «Пропусти»: снимаем голову очереди, клиент уходит в терминальный фолбэк. */
@@ -628,12 +763,7 @@ export class AskService {
 
     this.store.update(head.id, { status: 'skipped' });
 
-    const pending = this.waiting.get(head.id);
-    if (pending) {
-      clearTimeout(pending.timer);
-      this.waiting.delete(head.id);
-      pending.resolve(null);
-    }
+    this.wakeWaiter(head.id);
 
     console.log(`[ask] ${head.id}: пропущен голосом`);
     return this.store.get(head.id);
@@ -646,12 +776,7 @@ export class AskService {
 
     this.store.update(askId, { status: 'timeout' });
 
-    const pending = this.waiting.get(askId);
-    if (pending) {
-      clearTimeout(pending.timer);
-      this.waiting.delete(askId);
-      pending.resolve(null);
-    }
+    this.wakeWaiter(askId);
 
     if (ask.channel === 'voice') this.speakHead();
     return this.store.get(askId);
@@ -665,14 +790,14 @@ export class AskService {
     const ask = this.store.byTelegramMessage(replyToMessageId);
     if (!ask) return false;
 
-    if (replyMessageId !== undefined) {
-      this.store.update(ask.id, { telegramReplyMessageId: replyMessageId });
+    const closed = this.deliver(ask, text, 'реплаем', replyMessageId);
+    if (replyMessageId !== undefined && ask.kind !== 'text') {
+      // Удаляем также поздние ответы и повторные сообщения. Для принятого
+      // ответа запоминаем только подтверждение удаления конкретного сообщения.
+      void this.deleteSecretReply(ask.id, replyMessageId);
+    } else if (closed && replyMessageId !== undefined) {
       void this.telegram.setReaction(replyMessageId, REACTIONS.taken);
     }
-
-    // Вопрос мог быть уже закрыт голосом: реплай всё равно «наш» (сообщение
-    // разобрано), но ответ второй раз не применяем.
-    const closed = this.deliver(ask, text, 'реплаем');
     if (!closed && ask.channel === 'voice') {
       console.log(`[ask] ${ask.id}: реплай пришёл на уже закрытый вопрос`);
     }
@@ -695,15 +820,13 @@ export class AskService {
     const answer = ask.options[optionIds[0]];
     if (answer === undefined) return true;
 
-    if (ask.telegramMessageId) {
-      this.store.update(ask.id, { telegramReplyMessageId: ask.telegramMessageId });
-      void this.telegram.setReaction(ask.telegramMessageId, REACTIONS.taken);
-    }
-
     // Сохраняем ответ синхронно через общий путь deliver. Это важно, если
     // poll_answer прилетел между отправкой опроса и регистрацией waiting:
     // раньше такой быстрый выбор терялся и MCP продолжал видеть pending.
-    this.deliver(ask, answer, 'в опросе');
+    const closed = this.deliver(ask, answer, 'в опросе', ask.telegramMessageId);
+    if (closed && ask.telegramMessageId) {
+      void this.telegram.setReaction(ask.telegramMessageId, REACTIONS.taken);
+    }
     return true;
   }
 
@@ -712,8 +835,7 @@ export class AskService {
    *
    * Ровно в этот момент — когда значение реально доехало до клиента, а не когда
    * Павел его написал — на реплае появляется отметка «принято», текст вопроса
-   * заменяется на «✅ Ответ принят», а ответ на секрет удаляется из чата: он и в
-   * базе не остаётся, незачем оставлять его в переписке.
+   * заменяется на «✅ Ответ принят». Ответ с секретом удаляется при получении.
    *
    * Приборка идёт один раз (`finalizedAt`): клиент может читать ответ на обычный
    * вопрос сколько угодно, но правку сообщений это повторять не должно.
@@ -750,17 +872,35 @@ export class AskService {
     return link;
   }
 
+  private deleteSecretReply(askId: string, messageId: number): Promise<boolean> {
+    const pending = this.deletingReplies.get(messageId);
+    if (pending) return pending;
+
+    const deletion = this.telegram.deleteMessage(messageId)
+      .then((deleted) => {
+        if (deleted) this.store.markTelegramReplyDeleted(askId, messageId);
+        return deleted;
+      })
+      .finally(() => this.deletingReplies.delete(messageId));
+    this.deletingReplies.set(messageId, deletion);
+    return deletion;
+  }
+
   /** Правка сообщений в Telegram: не часть протокола, ошибки не важны. */
   private async finalizeInChat(ask: Ask): Promise<void> {
     if (!this.telegram.isConfigured()) return;
 
-    const secret = ask.kind !== 'text';
-
-    // Секрет в переписке не оставляем: сообщение Павла — это само значение.
-    if (secret && ask.telegramReplyMessageId) {
-      await this.telegram.deleteMessage(ask.telegramReplyMessageId);
-    } else if (ask.telegramReplyMessageId) {
-      await this.telegram.setReaction(ask.telegramReplyMessageId, REACTIONS.accepted);
+    let secretReplyDeleted: boolean | undefined;
+    if (ask.telegramReplyMessageId) {
+      if (ask.kind === 'text') {
+        await this.telegram.setReaction(ask.telegramReplyMessageId, REACTIONS.accepted);
+      } else {
+        const messageId = ask.telegramReplyMessageId;
+        const pending = this.deletingReplies.get(messageId);
+        secretReplyDeleted = ask.telegramReplyDeletedAt !== null
+          || (await pending) === true
+          || await this.deleteSecretReply(ask.id, messageId);
+      }
     }
 
     // Правим заголовок треда: он обычный, поэтому редактируется. Приглашение
@@ -769,17 +909,16 @@ export class AskService {
     if (ask.telegramAnchorMessageId) {
       await this.telegram.editMessageText(
         ask.telegramAnchorMessageId,
-        this.buildTakenText(ask),
+        this.buildTakenText(ask, secretReplyDeleted),
       );
-      // Отметка на своём сообщении: у секрета ответ Павла удалён, и без неё в
-      // списке тем не было бы видно, что вопрос закрыт.
+      // Отметка на сообщении бота видна в списке тем после закрытия вопроса.
       await this.telegram.setReaction(ask.telegramAnchorMessageId, REACTIONS.done);
     }
     if (ask.telegramMessageId && !ask.telegramPollId) {
       await this.telegram.deleteMessage(ask.telegramMessageId);
     }
-    // Отвеченный вопрос закрываем: иначе список веток растёт без конца.
-    if (ask.telegramThreadId) {
+    // Общая тема остаётся открытой для следующих вопросов сессии.
+    if (ask.telegramThreadId && !ask.threadId) {
       await this.telegram.closeTopic(ask.telegramThreadId);
     }
   }
@@ -792,11 +931,12 @@ export class AskService {
   }
 
   /** Во что превращается вопрос после выдачи ответа клиенту. */
-  private buildTakenText(ask: Ask): string {
+  private buildTakenText(ask: Ask, secretReplyDeleted?: boolean): string {
     const lines = ['✅ Ответ принят', '', ask.question];
 
     if (ask.context) lines.push('', `Кто просил: ${ask.context}`);
-    if (ask.kind !== 'text') lines.push('', 'Ваш ответ удалён из чата — это был секрет.');
+    if (secretReplyDeleted === true) lines.push('', 'Ваш ответ удалён из чата — это был секрет.');
+    if (secretReplyDeleted === false) lines.push('', 'Telegram не подтвердил удаление ответа.');
     if (ask.channel === 'voice') lines.push('', 'Вопрос закрыт.');
 
     return lines.join('\n');
@@ -804,17 +944,35 @@ export class AskService {
 
   /** Клиент сообщил, что значение не подошло: спрашиваем заново. */
   async retry(askId: string): Promise<Ask> {
-    const ask = this.store.get(askId);
+    let ask = this.store.get(askId);
     if (!ask) throw new Error(`Вопрос ${askId} не найден`);
 
-    if (ask.telegramReplyMessageId) {
+    const active = this.running.get(askId);
+    if (active) {
+      if (ask.status === 'pending') return ask;
+      // Ответ на заголовок может прийти раньше окончания отправки приглашения.
+      // Дождёмся старой отправки, прежде чем менять ID текущей попытки.
+      await active.catch(() => undefined);
+      ask = this.store.get(askId)!;
+      if (this.running.has(askId)) return ask;
+    }
+
+    if (ask.kind === 'text' && ask.telegramReplyMessageId) {
       void this.telegram.setReaction(ask.telegramReplyMessageId, REACTIONS.rejected);
     }
+    this.wakeWaiter(askId);
 
     this.store.update(askId, {
       status: 'pending',
       answer: null,
       telegramPollId: null,
+      telegramMessageId: null,
+      telegramAnchorMessageId: null,
+      telegramReplyMessageId: null,
+      telegramReplyDeletedAt: null,
+      telegramThreadId: null,
+      finalizedAt: null,
+      spokenAt: null,
       // Срок продлеваем: иначе повтор упирался бы в остаток от первой попытки.
       expiresAt: Date.now() + this.defaultTimeoutMs,
     });
@@ -825,7 +983,7 @@ export class AskService {
   /** Клиент подтвердил, что значение подошло. */
   confirm(askId: string): void {
     const ask = this.store.get(askId);
-    if (ask?.telegramReplyMessageId) {
+    if (ask?.kind === 'text' && ask.telegramReplyMessageId) {
       void this.telegram.setReaction(ask.telegramReplyMessageId, REACTIONS.accepted);
     }
   }

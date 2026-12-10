@@ -251,3 +251,77 @@ describe('TelegramClient transport', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 });
+
+describe('Telegram topic creation', () => {
+  beforeEach(() => {
+    jest.resetAllMocks();
+    config.telegram.proxy = { ...directProxy };
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('keeps topic creation available after a temporary transport failure', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const client = new TelegramClient();
+    post
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce({ data: { result: { message_thread_id: 110 } } });
+
+    await expect(client.createTopic('First')).resolves.toBeNull();
+    await expect(client.createTopic('Second')).resolves.toBe(110);
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses a private topic and sends its message_thread_id in requests', async () => {
+    const previousChat = config.telegram.chatId;
+    config.telegram.chatId = '1234567';
+    try {
+      post
+        .mockResolvedValueOnce({ data: { result: { message_thread_id: 110 } } })
+        .mockResolvedValueOnce({ data: { result: { message_id: 111 } } })
+        .mockResolvedValueOnce({ data: { result: { message_id: 112, poll: { id: 'poll-1' } } } });
+      const client = new TelegramClient();
+
+      const topic = await client.createTopic('Conversation');
+      await client.sendQuestion({ text: 'Question', threadId: topic! });
+      await client.sendPoll({ question: 'Options', options: ['Yes', 'No'], threadId: topic!, replyToMessageId: 111 });
+
+      expect(post.mock.calls.map(([url]) => new URL(url).pathname.split('/').at(-1)))
+        .toEqual(['createForumTopic', 'sendMessage', 'sendPoll']);
+      expect(post.mock.calls[0][1]).toMatchObject({ chat_id: '1234567', name: 'Conversation' });
+      expect(post.mock.calls[1][1]).toMatchObject({ message_thread_id: 110 });
+      expect(post.mock.calls[2][1]).toMatchObject({ message_thread_id: 110, reply_parameters: { message_id: 111 } });
+    } finally {
+      config.telegram.chatId = previousChat;
+    }
+  });
+});
+
+describe('Telegram deletion acknowledgement', () => {
+  beforeEach(() => {
+    jest.resetAllMocks();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('acknowledges deletion and an already absent message, and reports uncertain errors', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const client = new TelegramClient();
+    (axios.isAxiosError as unknown as jest.Mock).mockImplementation((value) => value?.isAxiosError === true);
+    post
+      .mockResolvedValueOnce({ data: { ok: true, result: true } })
+      .mockRejectedValueOnce(Object.assign(new Error('Bad request'), {
+        isAxiosError: true,
+        response: { status: 400, data: { description: 'Bad Request: message to delete not found' } },
+      }))
+      .mockRejectedValueOnce(new Error('Response lost'));
+
+    await expect(client.deleteMessage(11)).resolves.toBe(true);
+    await expect(client.deleteMessage(11)).resolves.toBe(true);
+    await expect(client.deleteMessage(13)).resolves.toBe(false);
+  });
+});

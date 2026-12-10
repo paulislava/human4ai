@@ -39,6 +39,16 @@ function requestOptions<T extends object>(options: T): T {
   } as T;
 }
 
+export function isUnavailableTelegramTopic(error: unknown): boolean {
+  return telegramBadRequest(error, /message thread not found|topic[ _](?:closed|deleted)/i);
+}
+
+function telegramBadRequest(error: unknown, description: RegExp): boolean {
+  if (!axios.isAxiosError(error) || error.response?.status !== 400) return false;
+  const message = error.response.data?.description;
+  return typeof message === 'string' && description.test(message);
+}
+
 export interface IncomingPollAnswer {
   pollId: string;
   /** Индексы выбранных вариантов; пустой массив — выбор отозвали. */
@@ -83,10 +93,9 @@ export class TelegramClient {
   private polling = false;
   private pollingGeneration = 0;
   private pollController: AbortController | null = null;
-  /** Кэш «чат — супергруппа-форум»: тип чата не меняется. */
+  /** Кэш «чат — супергруппа-форум». */
   private forum: boolean | null = null;
-  /** Темы в этом чате недоступны — не дёргаем createForumTopic на каждый вопрос. */
-  private topicsUnsupported = false;
+  private topicsUnsupportedUntil = 0;
 
   isConfigured(): boolean {
     return Boolean(config.telegram.botToken && config.telegram.chatId);
@@ -339,24 +348,21 @@ export class TelegramClient {
     }
   }
 
-  /**
-   * Удаляет сообщение. Нужно для секретов: ответ Павла — это само значение, и
-   * после выдачи клиенту ему незачем оставаться в переписке.
-   *
-   * Ошибку глотаем: Telegram не даёт удалять сообщения старше 48 часов, а
-   * задача из-за этого проваливаться не должна.
-   */
-  async deleteMessage(messageId: number): Promise<void> {
-    if (!this.isConfigured()) return;
+  /** True, если Telegram подтвердил удаление или сообщение уже отсутствует. */
+  async deleteMessage(messageId: number): Promise<boolean> {
+    if (!this.isConfigured()) return false;
 
     try {
-      await axios.post(
+      const response = await axios.post(
         `${this.apiUrl()}/deleteMessage`,
         { chat_id: config.telegram.chatId, message_id: messageId },
         requestOptions({ timeout: 15_000 }),
       );
+      return response.data?.ok === true && response.data?.result === true;
     } catch (error) {
-      console.error('Telegram deleteMessage:', (error as Error).message);
+      if (telegramBadRequest(error, /message to delete not found/i)) return true;
+      console.error('Telegram deleteMessage: удаление не подтверждено');
+      return false;
     }
   }
 
@@ -402,7 +408,7 @@ export class TelegramClient {
       this.forum = Boolean(response.data?.result?.is_forum);
     } catch (error) {
       console.error('Telegram getChat:', (error as Error).message);
-      this.forum = false;
+      return false;
     }
 
     return this.forum;
@@ -417,7 +423,7 @@ export class TelegramClient {
    * отказ, чем угадывать по признакам.
    */
   async createTopic(name: string): Promise<number | null> {
-    if (!this.isConfigured() || this.topicsUnsupported) return null;
+    if (!this.isConfigured() || this.topicsUnsupportedUntil > Date.now()) return null;
 
     try {
       const response = await axios.post(
@@ -428,15 +434,16 @@ export class TelegramClient {
       );
 
       const threadId = response.data?.result?.message_thread_id;
-      if (typeof threadId === 'number') return threadId;
-
-      this.topicsUnsupported = true;
-      return null;
+      return Number.isSafeInteger(threadId) && threadId > 0 ? threadId : null;
     } catch (error) {
-      // Темы в этом чате не поддерживаются или боту не разрешены — больше не
-      // пробуем, работаем цепочкой реплаев.
-      this.topicsUnsupported = true;
-      console.error('Telegram createForumTopic:', (error as Error).message);
+      // Обычная личка, группа без тем или отсутствие прав. Через несколько
+      // минут проверим снова: настройки чата и бота могут измениться.
+      const status = axios.isAxiosError(error) ? error.response?.status : undefined;
+      if (status === 400 || status === 403) {
+        this.topicsUnsupportedUntil = Date.now() + 5 * 60_000;
+      } else {
+        console.error('Telegram createForumTopic: временная ошибка');
+      }
       return null;
     }
   }

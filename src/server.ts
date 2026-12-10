@@ -1,12 +1,15 @@
 import express, { NextFunction, Request, Response } from 'express';
 import { config } from './config';
 import { TaskStore } from './db';
+import { parseAskThreadId } from './ask-thread';
 import { AskChannel, AskService, AskStore } from './asks';
 import { CaptchaOrchestrator } from './orchestrator';
 import { createAliceRouter } from './alice';
 import { createMcpRouter } from './mcp';
+import { createOcrRouter } from './ocr';
 import { createGitLabWebhookRouter, GitLabWaitService, GitLabWaiter } from './gitlab';
 import { GitHubWaitService } from './github';
+import { sendVoiceNotice } from './voice/notice';
 import { VoiceService } from './voice/voice.service';
 
 declare module 'express-serve-static-core' {
@@ -35,6 +38,8 @@ export function createServer(
       fetch,
       store.db,
     );
+
+  app.use('/api/ocr', authenticate, createOcrRouter());
 
   // Картинки капчи в base64 — стандартного лимита в 100kb не хватает.
   app.use(express.json({ limit: '10mb' }));
@@ -67,10 +72,12 @@ export function createServer(
 
   /** Проверка озвучки: произнести фразу на колонке. */
   app.post('/api/voice/say', authenticate, async (req: Request, res: Response) => {
-    const { text, station } = req.body ?? {};
-    const result = await voice.speak(
+    const { text, station, also_telegram: alsoTelegram } = req.body ?? {};
+    const result = await sendVoiceNotice(
+      voice,
       typeof text === 'string' && text.trim() ? text : 'Проверка связи',
       typeof station === 'string' ? station : null,
+      typeof alsoTelegram === 'boolean' ? alsoTelegram : undefined,
     );
     res.json(result);
   });
@@ -125,7 +132,13 @@ export function createServer(
    *
    * Отдаём текстом, без JSON-обёртки: удобно сразу в файл или в команду.
    */
+  app.head('/api/secret/:token', (_req, res) => {
+    res.setHeader('Allow', 'GET');
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(405).end();
+  });
   app.get('/api/secret/:token', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const value = asks.store.consumeSecret(String(req.params.token));
     if (value === null) {
       // Один ответ на всё: истёк, уже забрали, не существует. Разница наружу не
@@ -134,8 +147,6 @@ export function createServer(
       return;
     }
 
-    // Ни в логи, ни в кэши: значение видит только тот, кто пришёл по ссылке.
-    res.setHeader('Cache-Control', 'no-store');
     res.type('text/plain; charset=utf-8').send(value);
   });
 
@@ -210,7 +221,10 @@ export function createServer(
   // Разница в том, что ответ — секрет, поэтому он не логируется и стирается из
   // базы сразу после того, как клиент его забрал.
 
-  app.use('/api/ask', authenticate);
+  app.use('/api/ask', authenticate, (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
 
   /** Синхронно: ждём ответ и отдаём его. */
   app.post('/api/ask/solve', async (req: Request, res: Response) => {
@@ -328,6 +342,7 @@ function parseAskInput(req: Request, res: Response) {
     link,
     options,
     timeout_ms: timeoutMs,
+    thread_id: rawThreadId,
   } = req.body ?? {};
 
   if (typeof question !== 'string' || question.trim().length === 0) {
@@ -362,8 +377,17 @@ function parseAskInput(req: Request, res: Response) {
     return null;
   }
 
+  let threadId: string | undefined;
+  try {
+    threadId = parseAskThreadId(rawThreadId);
+  } catch (error) {
+    res.status(400).json({ error: (error as Error).message });
+    return null;
+  }
+
   return {
     question: question.trim(),
+    threadId,
     kind: kind as 'secret' | 'code' | 'text' | undefined,
     channel: channel as AskChannel | undefined,
     station: typeof station === 'string' ? station : null,

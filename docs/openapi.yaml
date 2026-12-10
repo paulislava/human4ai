@@ -93,6 +93,77 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/ocr:
+    post:
+      tags:
+        - Изображения
+      operationId: readImageText
+      summary: Прочитать текст с обычного изображения
+      description: Авторизованные запросы отправляют изображение в OpenAI Responses API.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [image]
+              properties:
+                image:
+                  type: string
+                  description: PNG, JPEG или WebP размером до 4 МиБ в base64 или data URL.
+      responses:
+        '200':
+          description: Текст на изображении. Пустая строка означает отсутствие текста.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [text]
+                properties:
+                  text:
+                    type: string
+        '400':
+          description: Некорректное изображение или JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Неверный X-Token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: Тело JSON превышает 6 МиБ.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Изображение содержит проверку доступа.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: Ошибка OpenAI или некорректный результат.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Интеграция OpenAI не настроена.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: Истекло время ожидания OpenAI.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/ask:
     post:
       tags:
@@ -215,8 +286,8 @@ paths:
           schema:
             type: string
       description: >-
-        Текстовый ответ доступен для повторного чтения. Ответ типа secret или code удаляется из SQLite при
-        первом получении и далее возвращается как null.
+        Текстовый ответ доступен для повторного чтения. Ответ типа secret или code хранится в памяти
+        до первого получения, окончания срока или перезапуска службы.
       responses:
         '200':
           description: Запрос обработан.
@@ -357,6 +428,26 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
   '/api/secret/{token}':
+    head:
+      tags:
+        - Вопросы
+      operationId: rejectSecretPreview
+      summary: Отклонить предпросмотр одноразовой ссылки без чтения секрета
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '405':
+          description: Используйте GET. Токен не израсходован.
+          headers:
+            Allow:
+              schema:
+                type: string
+                enum: [GET]
     get:
       tags:
         - Вопросы
@@ -652,6 +743,9 @@ paths:
                   default: Проверка связи
                 station:
                   type: string
+                also_telegram:
+                  type: boolean
+                  description: Переопределяет настройку дублирования уведомления в Telegram.
       description: 'Поле station принимает номер, имя или device_id. При ошибке озвучки ответ содержит ok: false.'
       responses:
         '200':
@@ -663,11 +757,15 @@ paths:
                 required:
                   - ok
                   - detail
+                  - telegram
                 properties:
                   ok:
                     type: boolean
                   detail:
                     type: string
+                  telegram:
+                    type: string
+                    enum: [sent, failed, disabled, unavailable]
         '401':
           description: Неверный X-Token.
           content:
@@ -1114,6 +1212,11 @@ components:
             - telegram
             - voice
           default: telegram
+        thread_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Стабильный идентификатор разговора, по которому клиент повторно использует тему Telegram.
         station:
           type: string
         context:

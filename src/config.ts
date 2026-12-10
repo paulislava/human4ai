@@ -47,6 +47,12 @@ export const config = {
     shimToken: process.env.CLAUDE_SHIM_TOKEN ?? '',
   },
 
+  ocr: {
+    apiKey: process.env.OPENAI_API_KEY?.trim() ?? '',
+    model: process.env.OPENAI_MODEL?.trim() ?? '',
+    timeoutMs: parseOcrTimeout(process.env.OPENAI_OCR_TIMEOUT_MS),
+  },
+
   telegram: {
     /** Отдельный бот только под капчи, чтобы не смешивать с существующими. */
     botToken: process.env.TELEGRAM_CAPTCHA_BOT_TOKEN ?? '',
@@ -81,6 +87,8 @@ export const config = {
     station: process.env.VOICE_STATION ?? '',
     /** Имя получателя голосовых вопросов. */
     recipientName: process.env.VOICE_RECIPIENT_NAME ?? 'Павел',
+    /** Имя агента во фразе «Ответь …» внутри уже открытого навыка. */
+    agentAddressForm: process.env.VOICE_AGENT_ADDRESS_FORM?.trim() || process.env.VOICE_AGENT_NAME?.trim() || '',
     /** Подписи колонок: «device_id:имя, device_id:имя». */
     stationNames: process.env.VOICE_STATION_NAMES ?? '',
     /** Статический список станций: «device_id:host:port:platform:имя, …». */
@@ -94,7 +102,7 @@ export const config = {
      */
     ttlMs: Number(process.env.VOICE_TTL_MS ?? 24 * 60 * 60 * 1000),
     /**
-     * Голосовой вопрос дублировать в Telegram. По умолчанию да: колонку легко
+     * Голосовые вопросы и уведомления дублировать в Telegram. По умолчанию да: колонку легко
      * не услышать, а телефон обычно рядом — отвечает тот канал, который быстрее.
      */
     alsoTelegram: (process.env.VOICE_ALSO_TELEGRAM ?? '1') !== '0',
@@ -141,6 +149,11 @@ export const config = {
    */
   publicUrl: (process.env.PUBLIC_URL ?? '').replace(/\/+$/, ''),
 };
+
+function parseOcrTimeout(raw: string | undefined): number {
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 1 && value <= 120_000 ? value : 30_000;
+}
 
 export interface ProxyConfig {
   url: string;
