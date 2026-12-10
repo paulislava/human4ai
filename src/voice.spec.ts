@@ -506,12 +506,13 @@ describe('MCP', () => {
       '/mcp',
       rpc('tools/call', {
         name: 'ask_user',
-        arguments: { question: 'мержить?', context: 'NoSmoke', wait: 0, timeout: 5 },
+        arguments: { question: 'мержить?', client: ' Codex ', context: 'NoSmoke', wait: 0, timeout: 5 },
       }),
       auth,
     );
     const data = asked.body.result.structuredContent;
     expect(data.status).toBe('pending');
+    expect(setup.store.get(data.id)).toMatchObject({ client: 'Codex', context: 'Codex — NoSmoke' });
 
     await callJson(app, 'POST', `/alice/${SECRET}`, utterance('ответь коду да'));
 
