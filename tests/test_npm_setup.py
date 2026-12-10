@@ -10,6 +10,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class NpmSetupTests(unittest.TestCase):
     def test_upgrade_stages_new_package_and_stops_verified_old_daemon(self):
+        result, trace = self.run_setup(use_checkout=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(trace, ['npm install archive', 'new --status', 'new --stop', 'codex mcp add'])
+
+    def test_clean_install_uses_package_from_current_checkout(self):
+        result, trace = self.run_setup(use_checkout=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(trace, ['npm ci', 'npm pack', 'npm install archive', 'new --status', 'new --stop', 'codex mcp add'])
+
+    def run_setup(self, *, use_checkout):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             state = root / 'state'
@@ -21,12 +31,38 @@ class NpmSetupTests(unittest.TestCase):
             for path in (tools, cli, script.parent, old.parent):
                 path.mkdir(parents=True)
             shutil.copyfile(ROOT / 'scripts/setup-npm-mcp.sh', script)
+            (root / 'src').mkdir()
+            package = root / 'packages/human4ai-mcp'
+            package.mkdir(parents=True)
+            for name in ('package.json', 'package-lock.json', 'tsconfig.json'):
+                (root / name).write_text('{}')
+            for name in ('package.json', 'tsconfig.json', 'bin.js', 'daemon.js', 'README.md'):
+                (package / name).write_text('fixture')
+            (root / 'src/index.ts').write_text('fixture checkout')
+            archive = root / 'manual.tgz'
+            archive.touch()
             (cli / 'install-cli.sh').write_text('exit 0\n')
             old.write_text('#!/bin/sh\nprintf "old %s\\n" "$*" >> "$TRACE"\n')
             old.chmod(0o700)
             for tool, body in {
                 'node': 'exit 0',
-                'npm': '''printf 'npm install\n' >> "$TRACE"
+                'npm': '''case "$1" in
+  ci)
+    [ -f "$3/src/index.ts" ] || exit 5
+    printf 'npm ci\n' >> "$TRACE"
+    exit 0 ;;
+  pack)
+    [ "$2" = "--silent" ] || exit 8
+    [ -f "$5/bin.js" ] || exit 6
+    touch "$4/human4ai-fixture.tgz"
+    printf 'npm pack\n' >> "$TRACE"
+    printf 'human4ai-fixture.tgz\n'
+    exit 0 ;;
+esac
+case "$6" in
+  /*.tgz) [ -f "$6" ] || exit 7; printf 'npm install archive\n' >> "$TRACE" ;;
+  *) printf 'npm install registry\n' >> "$TRACE" ;;
+esac
 mkdir -p "$3/node_modules/.bin"
 cat > "$3/node_modules/.bin/human4ai-mcp" <<'BIN'
 #!/bin/sh
@@ -38,11 +74,12 @@ chmod 700 "$3/node_modules/.bin/human4ai-mcp"''',
                 path = tools / tool
                 path.write_text('#!/bin/sh\n' + body + '\n')
                 path.chmod(0o700)
+            args = ['bash', str(script)]
+            if not use_checkout:
+                args.append(f'--package={archive}')
             result = subprocess.run(
-                ['bash', str(script)], text=True, capture_output=True, timeout=10,
+                args, text=True, capture_output=True, timeout=10,
                 env={**os.environ, 'PATH': str(tools) + ':' + os.environ['PATH'],
                      'HUMAN4AI_HOME': str(state), 'TRACE': str(trace)},
             )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(trace.read_text().splitlines(),
-                             ['npm install', 'new --status', 'new --stop', 'codex mcp add'])
+            return result, trace.read_text().splitlines() if trace.exists() else []

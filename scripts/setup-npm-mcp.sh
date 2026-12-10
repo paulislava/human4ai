@@ -8,7 +8,7 @@ channels=""
 chat_id=""
 agent_name=""
 address_form=""
-package_spec="@paulislava/human4ai-mcp"
+package_spec=""
 
 for arg in "$@"; do
   case "$arg" in
@@ -29,7 +29,7 @@ case "$channels" in
   *) printf '%s\n' 'Укажите telegram, yandex или оба канала через запятую.' >&2; exit 1 ;;
 esac
 case "$package_spec" in
-  @paulislava/human4ai-mcp) ;;
+  ""|@paulislava/human4ai-mcp) ;;
   /*.tgz)
     if [ ! -f "$package_spec" ]; then
       printf '%s\n' 'Локальный npm-архив не найден.' >&2
@@ -85,6 +85,24 @@ if [ -s "$runtime/current" ]; then
 fi
 mkdir -p "$runtime"
 release="$(mktemp -d "$runtime/release.XXXXXX")"
+
+pack_checkout() (
+  build="$(mktemp -d "$runtime/.build.XXXXXX")"
+  trap 'rm -rf -- "$build"' EXIT
+  package="$build/packages/human4ai-mcp"
+  mkdir -p "$package"
+  cp "$root/package.json" "$root/package-lock.json" "$root/tsconfig.json" "$build/"
+  cp -R "$root/src" "$build/src"
+  cp "$root/packages/human4ai-mcp/"{package.json,tsconfig.json,bin.js,daemon.js,README.md} "$package/"
+  npm ci --prefix "$build" --include=dev --ignore-scripts --no-audit --no-fund >&2
+  archive="$(npm pack --silent --pack-destination "$release" "$package")"
+  test -f "$release/$archive"
+  printf '%s/%s\n' "$release" "$archive"
+)
+
+if [ -z "$package_spec" ]; then
+  package_spec="$(pack_checkout)"
+fi
 npm install --prefix "$release" --no-fund --no-audit "$package_spec"
 binary="$release/node_modules/.bin/human4ai-mcp"
 if [ ! -x "$binary" ]; then
