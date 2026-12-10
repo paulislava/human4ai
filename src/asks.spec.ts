@@ -283,13 +283,13 @@ describe('AskService: вопрос опросом', () => {
   });
 
   it('варианты уходят опросом, а выбор возвращается ответом', async () => {
+    const createTopic = jest.fn(async (_name: string) => 42);
     const polls: Array<{ question: string; options: string[] }> = [];
     const reactions: Array<{ messageId: number; emoji: string | null }> = [];
     const store = new AskStore(new Database(':memory:'));
     const telegram = {
       isConfigured: () => true,
-      // По умолчанию чат не форум: топиков нет, тред — цепочка реплаев.
-      createTopic: async () => null,
+      createTopic,
       closeTopic: async () => undefined,
       sendQuestion: async () => 1,
       sendPoll: async (params: { question: string; options: string[] }) => {
@@ -303,7 +303,7 @@ describe('AskService: вопрос опросом', () => {
     const service = new AskService(store, telegram, 5_000);
 
     const ask = service.create({
-      client: 'test',
+      client: 'Codex',
       kind: 'text',
       question: 'Куда деплоить?',
       context: 'проверка',
@@ -314,7 +314,8 @@ describe('AskService: вопрос опросом', () => {
     await new Promise((resolve) => setTimeout(resolve, 10));
 
     expect(polls).toHaveLength(1);
-    expect(polls[0].question).toBe('Куда деплоить? (проверка)');
+    expect(polls[0].question).toBe('Куда деплоить?');
+    expect(createTopic).toHaveBeenCalledWith('❓ Codex — проверка: Куда деплоить?');
     expect(service.handlePollAnswer('poll-1', [1])).toBe(true);
 
     const finished = await running;
@@ -548,7 +549,7 @@ describe('темы Telegram', () => {
     await flush();
 
     // Имя ветки: сразу видно, кто спрашивает и о чём.
-    expect(setup.threads).toEqual(['❓ NoSmoke: Мержить MR 42?']);
+    expect(setup.threads).toEqual(['❓ test — NoSmoke: Мержить MR 42?']);
     // И заголовок, и приглашение ответить — внутри этой ветки.
     expect(setup.sent.map((m) => m.threadId)).toEqual([470739, 470739]);
     expect(setup.store.get(ask.id)!.telegramThreadId).toBe(470739);

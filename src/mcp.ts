@@ -340,7 +340,7 @@ export function createMcpRouter(
           channel,
           kind,
           question,
-          context: client ? [client, context?.trim()].filter(Boolean).join(' — ') : context,
+          context,
           options: Array.isArray(args.options) ? (args.options as string[]) : undefined,
           station: typeof args.station === 'string' ? args.station : null,
           timeoutMs: typeof args.timeout === 'number' ? args.timeout * 1000 : undefined,
