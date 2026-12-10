@@ -1,7 +1,7 @@
 # Подключить MCP human4ai к агентам
 
 Сервер даёт четыре инструмента: `ask_user` (спросить человека — голосом на
-колонке или реплаем в Telegram), `wait_answer`, `cancel_ask`, `queue_status`.
+колонке или реплаем в Telegram), `wait_answer`, `cancel_ask`, `alice_say`, `wait_ci`, `queue_status`.
 
 Проще всего — одной командой из репозитория:
 
@@ -70,7 +70,7 @@ curl -s "$MCP_URL" -H "Authorization: Bearer $TOKEN" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | head -c 200
 ```
 
-Ждём список из `ask_user`, `wait_answer`, `cancel_ask`, `queue_status`.
+Ждём список из `ask_user`, `wait_answer`, `cancel_ask`, `alice_say`, `wait_ci`, `queue_status`.
 `401` → не тот токен; пусто/таймаут → служба не поднята или адрес недоступен
 (проверь `curl $URL/api/health`).
 
@@ -84,6 +84,44 @@ FIFO — ответ уходит той сессии, которая спрос�
 
 Секреты (`kind: "secret"`) голосом не спрашиваются — только в Telegram; ответ
 выдаётся один раз, стирается из базы и удаляется из чата.
+
+## Ожидание CI
+
+Передайте в `wait_ci` поле `url` со ссылкой на GitLab pipeline/job
+или GitHub Actions run/job. Примеры:
+
+- `https://gitlab.example/team/project/-/pipelines/123`
+- `https://github.com/owner/repo/actions/runs/123/job/456`
+
+Для GitLab также можно передать `project` и одно из полей `pipeline_id`, `job_id`.
+Один MCP-вызов ждёт до 600 секунд. Поле `timeout_seconds` задаёт меньший предел.
+Результат содержит `waitStatus`, последний `status` и нормализованный `outcome`.
+Для GitHub Actions результат также содержит оригинальный `conclusion`.
+Разрыв MCP-соединения останавливает ожидание.
+
+### Настройка GitLab
+
+Укажите HTTPS-адрес инстанса в `GITLAB_BASE_URL`. Для опроса API задайте
+`GITLAB_API_TOKEN` со scope `read_api`.
+Для вебхуков задайте `GITLAB_WEBHOOK_TOKEN` и включите события Pipeline и Job
+на `POST /api/gitlab/webhook`. Служба проверяет заголовок `X-GitLab-Token`.
+Опрос API и вебхуки можно включать независимо.
+
+### Настройка GitHub Actions
+
+Публичные репозитории github.com доступны через GitHub API без токена в пределах
+анонимной квоты. Для приватных репозиториев задайте `GITHUB_CI_API_TOKEN`
+с правом чтения Actions. Для GitHub Enterprise Server задайте
+`GITHUB_CI_BASE_URL` с HTTPS-адресом инстанса. Токен отправляется только API
+выбранного инстанса.
+
+### Фоновый CLI
+
+`human4ai-ci-track start --url <URL>` запускает отдельный локальный процесс.
+Он использует настроенный `glab` или `gh` и сохраняет результат. Команда
+`human4ai-ci-status <ID>` читает результат или ждёт его, пока трекер работает.
+`--job-name` выбирает job по точному имени, а `--on-success` запускает
+заранее указанную команду после подтверждённого успеха.
 
 ## Правила
 

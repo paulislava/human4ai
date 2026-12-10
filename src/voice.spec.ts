@@ -6,6 +6,7 @@ import { VoiceService } from './voice/voice.service';
 import { createAliceRouter } from './alice';
 import { createMcpRouter } from './mcp';
 import { config } from './config';
+import { GitLabWaiter } from './gitlab';
 
 /** Колонки в тестах нет: запоминаем, что «прозвучало». */
 function fakeVoice() {
@@ -62,11 +63,11 @@ function makeSetup(timeoutMs = 5_000) {
 }
 
 /** Мини-сервер только с голосовыми роутерами — без капчи и её зависимостей. */
-function makeApp(setup: ReturnType<typeof makeSetup>) {
+function makeApp(setup: ReturnType<typeof makeSetup>, gitlab?: GitLabWaiter) {
   const app = express();
   app.use(express.json());
   app.use(createAliceRouter(setup.asks));
-  app.use(createMcpRouter(setup.asks, setup.voice));
+  app.use(createMcpRouter(setup.asks, setup.voice, gitlab));
   return app;
 }
 
@@ -361,10 +362,77 @@ describe('MCP', () => {
       'wait_answer',
       'cancel_ask',
       'alice_say',
+      'wait_ci',
       'queue_status',
     ]);
     const askUser = res.body.result.tools.find((tool: { name: string }) => tool.name === 'ask_user');
     expect(askUser.description).not.toMatch(/ответь коду|запусти навык/i);
+  });
+
+  it('wait_ci остаётся одним долгим MCP-вызовом', async () => {
+    const wait = jest.fn(async () => ({
+      waitStatus: 'completed' as const,
+      source: 'webhook' as const,
+      kind: 'pipeline' as const,
+      id: 321,
+      project: 'team/service',
+      status: 'success',
+      outcome: 'success' as const,
+      url: 'https://gitlab.example/team/service/-/pipelines/321',
+    }));
+    const gitlab: GitLabWaiter = { isConfigured: () => true, wait };
+
+    const res = await callJson(
+      makeApp(makeSetup(), gitlab),
+      'POST',
+      '/mcp',
+      rpc('tools/call', {
+        name: 'wait_ci',
+        arguments: {
+          url: 'https://gitlab.example/team/service/-/pipelines/321',
+        },
+      }),
+      auth,
+    );
+
+    expect(wait).toHaveBeenCalledTimes(1);
+    expect(wait).toHaveBeenCalledWith(
+      { url: 'https://gitlab.example/team/service/-/pipelines/321' },
+      600_000,
+      expect.any(AbortSignal),
+    );
+    expect(res.body.result.structuredContent).toMatchObject({
+      waitStatus: 'completed',
+      status: 'success',
+    });
+  });
+
+  it('wait_ci направляет ссылку GitHub Actions в сервис GitHub', async () => {
+    const setup = makeSetup();
+    const app = express();
+    const url = 'https://github.com/team/service/actions/runs/321';
+    const wait = jest.fn(async () => ({
+      waitStatus: 'completed' as const,
+      source: 'polling' as const,
+      kind: 'run' as const,
+      id: 321,
+      runId: 321,
+      project: 'team/service',
+      status: 'completed',
+      conclusion: 'success',
+      outcome: 'success' as const,
+      url,
+    }));
+    app.use(express.json());
+    app.use(createMcpRouter(setup.asks, setup.voice, undefined, { wait }));
+
+    const res = await callJson(app, 'POST', '/mcp', rpc('tools/call', {
+      name: 'wait_ci',
+      arguments: { url, timeout_seconds: 12 },
+    }), auth);
+
+    expect(wait).toHaveBeenCalledWith(url, 12_000, expect.any(AbortSignal));
+    expect(res.body.result.structuredContent).toMatchObject({ outcome: 'success' });
   });
 
   it('alice_say произносит текст на колонке', async () => {

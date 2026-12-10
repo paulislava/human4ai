@@ -7,7 +7,7 @@ jest.mock('axios');
 jest.mock('./config', () => ({
   config: {
     telegram: {
-      botToken: 'test-bot', chatId: 'test-chat',
+      botToken: 'test-bot', chatId: '-100123',
       proxy: { url: '', protocol: 'http', host: '', port: 0, authHeader: null, origin: '' },
     },
   },
@@ -80,7 +80,7 @@ describe('TelegramClient transport', () => {
     }));
     get.mockResolvedValueOnce({ data: { result: [{
       update_id: 10,
-      message: { message_id: 12, reply_to_message: { message_id: 11 }, text: ' answer ' },
+      message: { chat: { id: -100123 }, message_id: 12, reply_to_message: { chat: { id: -100123 }, message_id: 11 }, text: ' answer ' },
     }] } });
     const client = new TelegramClient();
     const onReply = jest.fn(() => client.stopPolling());
@@ -97,6 +97,27 @@ describe('TelegramClient transport', () => {
       expect(get).toHaveBeenCalledTimes(2);
       expect(onReply).toHaveBeenCalledWith({ replyToMessageId: 11, messageId: 12, text: 'answer' });
       expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      client.stopPolling();
+    }
+  });
+
+  it('dispatches replies only from the configured Telegram chat', async () => {
+    const client = new TelegramClient();
+    const onReply = jest.fn();
+    get.mockResolvedValueOnce({ data: { result: [
+      { update_id: 10, message: { chat: { id: -100456 }, message_id: 12, reply_to_message: { message_id: 11 }, text: 'foreign' } },
+      { update_id: 11, message: { chat: { id: -100123 }, message_id: 12, reply_to_message: { message_id: 11 }, text: 'expected' } },
+    ] } });
+    get.mockImplementationOnce(async () => {
+      client.stopPolling();
+      return { data: { result: [] } };
+    });
+    client.startPolling(onReply);
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(onReply).toHaveBeenCalledTimes(1);
+      expect(onReply).toHaveBeenCalledWith({ replyToMessageId: 11, messageId: 12, text: 'expected' });
     } finally {
       client.stopPolling();
     }
@@ -172,7 +193,7 @@ describe('TelegramClient transport', () => {
     try {
       replies[0]({ data: { result: [{
         update_id: 10,
-        message: { message_id: 12, reply_to_message: { message_id: 11 }, text: 'old' },
+        message: { chat: { id: -100123 }, message_id: 12, reply_to_message: { chat: { id: -100123 }, message_id: 11 }, text: 'old' },
       }] } });
       queueMicrotask(() => {
         client.stopPolling();
@@ -186,7 +207,7 @@ describe('TelegramClient transport', () => {
       expect(get.mock.calls[2][1].params.offset).toBe(0);
       replies[2]({ data: { result: [{
         update_id: 20,
-        message: { message_id: 22, reply_to_message: { message_id: 21 }, text: 'new' },
+        message: { chat: { id: -100123 }, message_id: 22, reply_to_message: { chat: { id: -100123 }, message_id: 21 }, text: 'new' },
       }] } });
       await jest.advanceTimersByTimeAsync(0);
       expect(newCallback).toHaveBeenCalledWith({ replyToMessageId: 21, messageId: 22, text: 'new' });
@@ -214,7 +235,7 @@ describe('TelegramClient transport', () => {
     try {
       replies[0]({ data: { result: [10, 30].map((id) => ({
         update_id: id,
-        message: { message_id: id + 2, reply_to_message: { message_id: id + 1 }, text: `reply ${id}` },
+        message: { chat: { id: -100123 }, message_id: id + 2, reply_to_message: { chat: { id: -100123 }, message_id: id + 1 }, text: `reply ${id}` },
       })) } });
       await jest.advanceTimersByTimeAsync(0);
       expect(oldCallback).toHaveBeenCalledTimes(1);

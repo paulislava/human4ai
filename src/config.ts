@@ -112,6 +112,24 @@ export const config = {
     secretLinkTtlMs: Number(process.env.SECRET_LINK_TTL_MS ?? 30 * 60 * 1000),
   },
 
+  /** GitLab CI: webhook будит ожидание, API polling служит независимым fallback. */
+  gitlab: {
+    /** Корень инстанса, например https://gitlab.example. */
+    baseUrl: (process.env.GITLAB_BASE_URL ?? '').replace(/\/+$/, ''),
+    /** Достаточно project access token / PAT со scope read_api. */
+    apiToken: process.env.GITLAB_API_TOKEN ?? '',
+    /** Секрет заголовка X-Gitlab-Token для /api/gitlab/webhook. */
+    webhookToken: process.env.GITLAB_WEBHOOK_TOKEN ?? '',
+    /** Частота опроса остаётся внутри human4ai и не расходует ходы модели. */
+    pollIntervalMs: Number(process.env.GITLAB_POLL_INTERVAL_MS ?? 5_000),
+  },
+
+  github: {
+    baseUrl: process.env.GITHUB_CI_BASE_URL ?? '',
+    apiToken: process.env.GITHUB_CI_API_TOKEN ?? '',
+    pollIntervalMs: Number(process.env.GITHUB_CI_POLL_INTERVAL_MS ?? 12_000),
+  },
+
   /** Исходящие локальные клиенты: «token:client-id,token:client-id». */
   bridge: {
     tokens: parseClientTokens(process.env.VOICE_CLIENT_TOKENS ?? ''),

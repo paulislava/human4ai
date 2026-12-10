@@ -256,6 +256,14 @@ export class TelegramClient {
             }
 
             const message = update.message;
+            const chat = message?.chat;
+            const chatId = config.telegram.chatId.trim().toLowerCase();
+            const matchesChat = chat && (
+              String(chat.id) === chatId ||
+              (chat.username && `@${String(chat.username).toLowerCase()}` === chatId)
+            );
+            if (!matchesChat) continue;
+
             const replyTo = message?.reply_to_message?.message_id;
             const text: string | undefined = message?.text;
 

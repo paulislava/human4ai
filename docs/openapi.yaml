@@ -1,0 +1,1207 @@
+openapi: 3.0.3
+info:
+  title: Human4AI API
+  version: 1.0.0
+  description: 'HTTP API службы вопросов, распознавания изображений и голосового управления.'
+servers:
+  - url: 'http://localhost:3200'
+    description: Локальный сервер
+security:
+  - ClientToken: []
+paths:
+  /api/health:
+    get:
+      tags:
+        - Служба
+      operationId: getHealth
+      summary: Проверить доступность процесса и конфигурацию
+      security: []
+      description: Флаги показывают доступность по конфигурации. Они не подтверждают доставку в Telegram или на колонку.
+      responses:
+        '200':
+          description: Запрос обработан.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - status
+                  - solvers
+                  - asks
+                  - voice
+                  - voiceQueue
+                  - mcp
+                  - gitlab
+                properties:
+                  status:
+                    type: string
+                    enum:
+                      - ok
+                  solvers:
+                    type: array
+                    items:
+                      type: string
+                  asks:
+                    type: boolean
+                  voice:
+                    type: boolean
+                  voiceQueue:
+                    type: integer
+                  mcp:
+                    type: boolean
+                  gitlab:
+                    type: boolean
+  /api/stats:
+    get:
+      tags:
+        - Служба
+      operationId: getStats
+      summary: Получить счётчики попыток решателей
+      responses:
+        '200':
+          description: Запрос обработан.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - solvers
+                properties:
+                  solvers:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        - solver
+                        - outcome
+                        - count
+                      properties:
+                        solver:
+                          type: string
+                        outcome:
+                          type: string
+                          enum:
+                            - solved
+                            - failed
+                            - rejected
+                            - timeout
+                        count:
+                          type: integer
+        '401':
+          description: Неверный X-Token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/ask:
+    post:
+      tags:
+        - Вопросы
+      operationId: createAsk
+      summary: Создать вопрос и вернуть ID
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AskInput'
+      responses:
+        '202':
+          description: Запрос принят.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - id
+                  - status
+                properties:
+                  id:
+                    type: string
+                  status:
+                    type: string
+                    enum:
+                      - pending
+                      - answered
+                      - timeout
+                      - taken
+                      - skipped
+                      - failed
+        '400':
+          description: Некорректное тело запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Неверный X-Token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Выбранный канал недоступен.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/ask/solve:
+    post:
+      tags:
+        - Вопросы
+      operationId: solveAsk
+      summary: Создать вопрос и дождаться ответа
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AskInput'
+      responses:
+        '200':
+          description: Запрос обработан.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - id
+                  - status
+                  - answer
+                properties:
+                  id:
+                    type: string
+                  status:
+                    type: string
+                    enum:
+                      - pending
+                      - answered
+                      - timeout
+                      - taken
+                      - skipped
+                      - failed
+                  answer:
+                    type: string
+                    nullable: true
+        '400':
+          description: Некорректное тело запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Неверный X-Token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Выбранный канал недоступен.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  '/api/ask/{id}':
+    get:
+      tags:
+        - Вопросы
+      operationId: getAsk
+      summary: Получить статус и ответ
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Идентификатор вопроса или задачи.
+          schema:
+            type: string
+      description: >-
+        Текстовый ответ доступен для повторного чтения. Ответ типа secret или code удаляется из SQLite при
+        первом получении и далее возвращается как null.
+      responses:
+        '200':
+          description: Запрос обработан.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - id
+                  - status
+                  - answer
+                properties:
+                  id:
+                    type: string
+                  status:
+                    type: string
+                    enum:
+                      - pending
+                      - answered
+                      - timeout
+                      - taken
+                      - skipped
+                      - failed
+                  answer:
+                    type: string
+                    nullable: true
+        '401':
+          description: Неверный X-Token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Запись с таким ID отсутствует.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  '/api/ask/{id}/retry':
+    post:
+      tags:
+        - Вопросы
+      operationId: retryAsk
+      summary: Задать вопрос повторно и дождаться результата
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Идентификатор вопроса или задачи.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Запрос обработан.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - id
+                  - status
+                  - answer
+                properties:
+                  id:
+                    type: string
+                  status:
+                    type: string
+                    enum:
+                      - pending
+                      - answered
+                      - timeout
+                      - taken
+                      - skipped
+                      - failed
+                  answer:
+                    type: string
+                    nullable: true
+        '401':
+          description: Неверный X-Token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Запись с таким ID отсутствует.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  '/api/ask/{id}/confirm':
+    post:
+      tags:
+        - Вопросы
+      operationId: confirmAsk
+      summary: 'Подтвердить, что ответ подошёл'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Идентификатор вопроса или задачи.
+          schema:
+            type: string
+      description: >-
+        Если есть сообщение с ответом в Telegram, служба асинхронно ставит реакцию. Ответ API сообщает статус
+        вопроса.
+      responses:
+        '200':
+          description: Запрос обработан.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - id
+                  - status
+                properties:
+                  id:
+                    type: string
+                  status:
+                    type: string
+                    enum:
+                      - pending
+                      - answered
+                      - timeout
+                      - taken
+                      - skipped
+                      - failed
+        '401':
+          description: Неверный X-Token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Запись с таким ID отсутствует.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  '/api/secret/{token}':
+    get:
+      tags:
+        - Вопросы
+      operationId: consumeSecret
+      summary: Получить секрет по одноразовой ссылке
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          description: 'Одноразовый токен из ссылки, выданной MCP. Срок действия по умолчанию — 30 минут.'
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Секрет израсходован.
+          content:
+            text/plain:
+              schema:
+                type: string
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                  - no-store
+        '404':
+          description: 'Ссылка отсутствует, уже использована или истекла.'
+          content:
+            text/plain:
+              schema:
+                type: string
+  /api/captcha:
+    post:
+      tags:
+        - Капча
+      operationId: createCaptcha
+      summary: Поставить изображение в обработку
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaptchaInput'
+      responses:
+        '202':
+          description: Запрос принят.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - id
+                  - status
+                properties:
+                  id:
+                    type: string
+                  status:
+                    type: string
+                    enum:
+                      - pending
+                      - solved
+                      - timeout
+                      - failed
+        '400':
+          description: Некорректное тело запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Неверный X-Token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/captcha/solve:
+    post:
+      tags:
+        - Капча
+      operationId: solveCaptcha
+      summary: Дождаться результата распознавания
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaptchaInput'
+      responses:
+        '200':
+          description: Запрос обработан.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - id
+                  - status
+                  - answer
+                  - answeredBy
+                properties:
+                  id:
+                    type: string
+                  status:
+                    type: string
+                    enum:
+                      - pending
+                      - solved
+                      - timeout
+                      - failed
+                  answer:
+                    type: string
+                    nullable: true
+                  answeredBy:
+                    type: string
+                    nullable: true
+        '400':
+          description: Некорректное тело запроса.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Неверный X-Token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  '/api/captcha/{id}':
+    get:
+      tags:
+        - Капча
+      operationId: getCaptcha
+      summary: Получить статус и результат распознавания
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Идентификатор вопроса или задачи.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Запрос обработан.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - id
+                  - status
+                  - answer
+                  - answeredBy
+                properties:
+                  id:
+                    type: string
+                  status:
+                    type: string
+                    enum:
+                      - pending
+                      - solved
+                      - timeout
+                      - failed
+                  answer:
+                    type: string
+                    nullable: true
+                  answeredBy:
+                    type: string
+                    nullable: true
+        '401':
+          description: Неверный X-Token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Запись с таким ID отсутствует.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  '/api/captcha/{id}/reject':
+    post:
+      tags:
+        - Капча
+      operationId: rejectCaptcha
+      summary: Отклонить результат и перейти к следующему решателю
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Идентификатор вопроса или задачи.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Запрос обработан.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - id
+                  - status
+                  - answer
+                  - answeredBy
+                properties:
+                  id:
+                    type: string
+                  status:
+                    type: string
+                    enum:
+                      - pending
+                      - solved
+                      - timeout
+                      - failed
+                  answer:
+                    type: string
+                    nullable: true
+                  answeredBy:
+                    type: string
+                    nullable: true
+        '401':
+          description: Неверный X-Token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Запись с таким ID отсутствует.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/voice/stations:
+    get:
+      tags:
+        - Голос
+      operationId: listStations
+      summary: Получить список доступных колонок
+      responses:
+        '200':
+          description: Запрос обработан.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - stations
+                properties:
+                  stations:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        - deviceId
+                        - host
+                        - port
+                        - platform
+                        - label
+                      properties:
+                        deviceId:
+                          type: string
+                        host:
+                          type: string
+                        port:
+                          type: integer
+                        platform:
+                          type: string
+                        label:
+                          type: string
+        '401':
+          description: Неверный X-Token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/voice/say:
+    post:
+      tags:
+        - Голос
+      operationId: speak
+      summary: Произнести фразу на колонке
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                text:
+                  type: string
+                  default: Проверка связи
+                station:
+                  type: string
+      description: 'Поле station принимает номер, имя или device_id. При ошибке озвучки ответ содержит ok: false.'
+      responses:
+        '200':
+          description: Запрос обработан.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - ok
+                  - detail
+                properties:
+                  ok:
+                    type: boolean
+                  detail:
+                    type: string
+        '401':
+          description: Неверный X-Token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/voice/queue:
+    get:
+      tags:
+        - Голос
+      operationId: listVoiceQueue
+      summary: Посмотреть голосовую очередь
+      responses:
+        '200':
+          description: Запрос обработан.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - pending
+                properties:
+                  pending:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        - id
+                        - position
+                        - client
+                        - context
+                        - question
+                        - waitingSec
+                        - spoken
+                      properties:
+                        id:
+                          type: string
+                        position:
+                          type: integer
+                        client:
+                          type: string
+                        context:
+                          type: string
+                          nullable: true
+                        question:
+                          type: string
+                        waitingSec:
+                          type: integer
+                        spoken:
+                          type: boolean
+        '401':
+          description: Неверный X-Token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/voice/answer:
+    post:
+      tags:
+        - Голос
+      operationId: answerVoice
+      summary: Ответить на первый вопрос
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - text
+              properties:
+                text:
+                  type: string
+                  minLength: 1
+      responses:
+        '200':
+          description: Запрос обработан.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - answered
+                  - next
+                properties:
+                  answered:
+                    type: object
+                    required:
+                      - id
+                      - client
+                    properties:
+                      id:
+                        type: string
+                      client:
+                        type: string
+                  next:
+                    type: object
+                    nullable: true
+                    additionalProperties: true
+                    description: 'Следующий вопрос очереди. null, если очередь пуста.'
+        '400':
+          description: Нужен непустой текст ответа.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Неверный X-Token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Голосовая очередь пуста.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/voice/skip:
+    post:
+      tags:
+        - Голос
+      operationId: skipVoice
+      summary: Пропустить первый вопрос
+      responses:
+        '200':
+          description: Запрос обработан.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - skipped
+                  - next
+                properties:
+                  skipped:
+                    type: object
+                    required:
+                      - id
+                    properties:
+                      id:
+                        type: string
+                  next:
+                    type: object
+                    nullable: true
+                    additionalProperties: true
+                    description: 'Следующий вопрос очереди. null, если очередь пуста.'
+        '401':
+          description: Неверный X-Token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Голосовая очередь пуста.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  '/alice/{secret}':
+    post:
+      tags:
+        - Интеграции
+      operationId: handleAlice
+      summary: Принять запрос навыка Алисы
+      security: []
+      parameters:
+        - name: secret
+          in: path
+          required: true
+          description: Секрет навыка в пути.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                request:
+                  type: object
+                  properties:
+                    command:
+                      type: string
+                    original_utterance:
+                      type: string
+                session:
+                  type: object
+                  properties:
+                    new:
+                      type: boolean
+                    user:
+                      type: object
+                      required:
+                        - user_id
+                      properties:
+                        user_id:
+                          type: string
+                    application:
+                      type: object
+                      required:
+                        - application_id
+                      properties:
+                        application_id:
+                          type: string
+                    user_id:
+                      type: string
+      responses:
+        '200':
+          description: Запрос обработан.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - version
+                  - session_state
+                  - response
+                properties:
+                  version:
+                    type: string
+                  session_state:
+                    type: object
+                  response:
+                    type: object
+                    required:
+                      - text
+                      - tts
+                      - end_session
+                    properties:
+                      text:
+                        type: string
+                      tts:
+                        type: string
+                      end_session:
+                        type: boolean
+        '403':
+          description: Неверный секрет навыка.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/gitlab/webhook:
+    post:
+      tags:
+        - Интеграции
+      operationId: handleGitLabWebhook
+      summary: Принять GitLab Pipeline Hook или Job Hook
+      security:
+        - GitLabToken: []
+      parameters:
+        - name: X-GitLab-Instance
+          in: header
+          required: false
+          description: Адрес настроенного инстанса GitLab. Служба сверяет его с GITLAB_BASE_URL.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+              example:
+                object_kind: pipeline
+                object_attributes:
+                  id: 123
+                  status: success
+                  url: https://gitlab.example/team/service/-/pipelines/123
+                project:
+                  path_with_namespace: team/service
+                  web_url: https://gitlab.example/team/service
+      responses:
+        '202':
+          description: Запрос принят.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - accepted
+                  - ignored
+                properties:
+                  accepted:
+                    type: integer
+                  ignored:
+                    type: boolean
+        '401':
+          description: Неверный X-GitLab-Token или приём webhook не настроен.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /mcp:
+    post:
+      tags:
+        - Интеграции
+      operationId: callMcp
+      summary: Отправить запрос MCP по JSON-RPC 2.0
+      security:
+        - McpBearer: []
+      description: >-
+        Поддерживает одиночные запросы и пакеты. Для списка инструментов используйте tools/list. wait_ci
+        ожидает GitLab pipeline/job или GitHub Actions run/job одним вызовом.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/RpcRequest'
+                - type: array
+                  items:
+                    $ref: '#/components/schemas/RpcRequest'
+      responses:
+        '200':
+          description: Запрос обработан.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/RpcResponse'
+                  - type: array
+                    items:
+                      $ref: '#/components/schemas/RpcResponse'
+        '202':
+          description: Уведомление принято без тела ответа.
+        '401':
+          description: Неверный Bearer-токен.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: MCP_TOKEN не задан.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    get:
+      tags:
+        - Интеграции
+      operationId: getMcp
+      summary: Проверить поддержку GET на MCP
+      security:
+        - McpBearer: []
+      responses:
+        '401':
+          description: Неверный Bearer-токен.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '405':
+          description: Используйте POST для JSON-RPC.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: MCP_TOKEN не задан.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/bridge:
+    get:
+      tags:
+        - Интеграции
+      operationId: upgradeVoiceBridge
+      summary: Открыть WebSocket голосового моста
+      security:
+        - BridgeBearer: []
+      parameters:
+        - name: Upgrade
+          in: header
+          required: true
+          schema:
+            type: string
+            enum:
+              - websocket
+        - name: Connection
+          in: header
+          required: true
+          schema:
+            type: string
+            enum:
+              - Upgrade
+      description: >-
+        Клиент подключается по WSS и отправляет hello с версией протокола 1. Для команды сервер отправляет
+        request, клиент возвращает ack и затем response. Обычный HTTP GET не обслуживается.
+      responses:
+        '101':
+          description: Переключение на WebSocket.
+        '401':
+          description: Неверный Bearer-токен голосового моста.
+components:
+  securitySchemes:
+    ClientToken:
+      type: apiKey
+      in: header
+      name: X-Token
+    GitLabToken:
+      type: apiKey
+      in: header
+      name: X-GitLab-Token
+    McpBearer:
+      type: http
+      scheme: bearer
+      description: Токен MCP.
+    BridgeBearer:
+      type: http
+      scheme: bearer
+      description: Токен клиента голосового моста.
+  schemas:
+    Error:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: string
+    AskInput:
+      type: object
+      required:
+        - question
+      properties:
+        question:
+          type: string
+          minLength: 1
+          example: Какое окружение проверить?
+        kind:
+          type: string
+          enum:
+            - text
+            - secret
+            - code
+          default: text
+        channel:
+          type: string
+          enum:
+            - telegram
+            - voice
+          default: telegram
+        station:
+          type: string
+        context:
+          type: string
+        link:
+          type: string
+          nullable: true
+        options:
+          type: array
+          items:
+            type: string
+        timeout_ms:
+          type: number
+          description: >-
+            Срок ожидания в миллисекундах. По умолчанию 10 минут для Telegram и 24 часа для голосового
+            вопроса, если настройки не изменены.
+      description: Для channel=voice допустим только kind=text.
+    CaptchaInput:
+      type: object
+      required:
+        - image
+      properties:
+        image:
+          type: string
+          minLength: 1
+          description: Изображение в base64 или data URL.
+        hint:
+          type: string
+        context:
+          type: string
+        solvers:
+          type: array
+          items:
+            type: string
+            enum:
+              - gigachat
+              - claude
+              - human
+          description: Желаемый порядок решателей. Доступность зависит от конфигурации.
+        timeout_ms:
+          type: number
+          description: Общий срок ожидания в миллисекундах.
+    RpcRequest:
+      type: object
+      required:
+        - jsonrpc
+        - method
+      properties:
+        jsonrpc:
+          type: string
+          enum:
+            - '2.0'
+        id:
+          oneOf:
+            - type: string
+            - type: number
+              nullable: true
+        method:
+          type: string
+          example: tools/list
+        params:
+          type: object
+          additionalProperties: true
+    RpcResponse:
+      type: object
+      required:
+        - jsonrpc
+        - id
+      properties:
+        jsonrpc:
+          type: string
+          enum:
+            - '2.0'
+        id:
+          oneOf:
+            - type: string
+            - type: number
+              nullable: true
+        result:
+          type: object
+          additionalProperties: true
+        error:
+          type: object
+          required:
+            - code
+            - message
+          properties:
+            code:
+              type: integer
+            message:
+              type: string

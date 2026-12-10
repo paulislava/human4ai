@@ -2,13 +2,12 @@
 
 ## Назначение
 
-Сервер вопросов человеку через Telegram и Яндекс-Станции. Прод работает на
-Windows-ПК `DESKTOP-NGNE28E`: SCM-служба `Human4AI`, отдельный WSL2 `Human4AI`
-под `NT AUTHORITY\LocalService`, все данные в `D:\Human4AI`.
-`human4ai.paulislava.space` сохраняется через HTTPS proxy VPS и закрытый SSH
-reverse tunnel. Серверный runtime выключен. Локальные колонки подключаются
-через исходящий WebSocket-клиент на Raspberry Pi `PaulIslavaTV`.
-Эксплуатация и проверки: [Windows-служба](ai/features/windows-production-service.md).
+Сервер вопросов человеку через Telegram и Яндекс-Станции. Production работает
+на `prod` в контейнере `production-human4ai`. База SQLite находится на хосте в
+`/var/lib/human4ai-production/human4ai.sqlite`. Публичный адрес —
+`https://human4ai.paulislava.space`. Локальные колонки подключаются через
+исходящий голосовой WebSocket-мост.
+[История Windows-службы](ai/features/windows-production-service.md).
 
 ## Проверка
 
@@ -28,20 +27,18 @@ npm run build
 - `/api/bridge` — WSS, аутентификация отдельным `VOICE_CLIENT_TOKENS`.
 - Клиент подтверждает команду до выполнения; после ACK сервер не повторяет
   озвучку через старый транспорт, потому что результат может быть неизвестен.
-- `alice_say` и голосовые вопросы идут bridge-first.
+- `alice_say` и голосовые вопросы сначала используют голосовой WebSocket-мост.
+- `wait_ci` за один MCP-вызов ждёт до 600 секунд. GitLab поддерживает вебхуки
+  и опрос API. GitHub Actions использует опрос API.
 - Прямой nginx location для WSS обходит Apache/Hestia.
 - Telegram остаётся серверным каналом.
 
 ## Секреты и деплой
 
-Не печатать MCP-, bridge-, Telegram- и Yandex-токены. Старый GitHub Actions
-workflow `human4ai` отключён, серверный runner этого репозитория выключен:
-пуш в `main` не должен поднимать второй Telegram poller на VPS.
-Автодеплой на ПК не настроен. Не включать старый workflow до переноса deploy
-на нового владельца runtime. Службой управлять через Windows SCM; Linux units
-и Docker restart policy не должны самостоятельно запускать production.
-Основной клиент на Pi — user systemd-служба `human4ai-client.service`; Windows-откат
-устанавливается `client/install-windows.ps1` как NSSM-служба.
+Не печатать MCP-, bridge-, Telegram-, Yandex- и CI-токены. Перед деплоем
+проверять действующий контейнер на `prod` и делать проверенную копию SQLite.
+GitHub Actions workflow `human4ai` отключён. Его старый сценарий деплоя не
+включать. Сохранять единственный production Telegram poller.
 
 ## Единые команды ожидания CI
 

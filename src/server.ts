@@ -5,6 +5,8 @@ import { AskChannel, AskService, AskStore } from './asks';
 import { CaptchaOrchestrator } from './orchestrator';
 import { createAliceRouter } from './alice';
 import { createMcpRouter } from './mcp';
+import { createGitLabWebhookRouter, GitLabWaitService, GitLabWaiter } from './gitlab';
+import { GitHubWaitService } from './github';
 import { VoiceService } from './voice/voice.service';
 
 declare module 'express-serve-static-core' {
@@ -18,8 +20,21 @@ export function createServer(
   orchestrator: CaptchaOrchestrator,
   asks: { store: AskStore; service: AskService },
   voice: VoiceService = new VoiceService(),
+  gitlabWaiter?: GitLabWaiter,
 ) {
   const app = express();
+  const gitlab =
+    gitlabWaiter ??
+    new GitLabWaitService(
+      {
+        baseUrl: config.gitlab.baseUrl,
+        apiToken: config.gitlab.apiToken,
+        webhookToken: config.gitlab.webhookToken,
+        pollIntervalMs: config.gitlab.pollIntervalMs,
+      },
+      fetch,
+      store.db,
+    );
 
   // Картинки капчи в base64 — стандартного лимита в 100kb не хватает.
   app.use(express.json({ limit: '10mb' }));
@@ -32,6 +47,7 @@ export function createServer(
       voice: asks.service.isAvailable('voice'),
       voiceQueue: asks.store.voicePending().length,
       mcp: Boolean(config.mcp.token),
+      gitlab: gitlab.isConfigured(),
     });
   });
 
@@ -39,7 +55,10 @@ export function createServer(
   // сессий Claude Code (свой Bearer-токен). Оба входа сознательно живут вне
   // /api/*: у них другая авторизация, x-token тут не при чём.
   app.use(createAliceRouter(asks));
-  app.use(createMcpRouter(asks, voice));
+  if (gitlab instanceof GitLabWaitService) {
+    app.use(createGitLabWebhookRouter(gitlab));
+  }
+  app.use(createMcpRouter(asks, voice, gitlab, new GitHubWaitService(config.github)));
 
   /** Колонки, которые видно из домашней локалки — для диагностики. */
   app.get('/api/voice/stations', authenticate, async (_req, res) => {

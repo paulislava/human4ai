@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import { NextFunction, Request, Response, Router } from 'express';
 import { Ask, AskChannel, AskService, AskStore } from './asks';
 import { config } from './config';
+import { GitHubWaiter, isGitHubActionsUrl } from './github';
+import { GITLAB_WAIT_MAX_MS, GitLabWaiter } from './gitlab';
 import { VoiceService } from './voice/voice.service';
 
 /**
@@ -138,6 +140,42 @@ const TOOLS = [
     },
   },
   {
+    name: 'wait_ci',
+    title: 'Дождаться GitLab CI или GitHub Actions',
+    description:
+      'Дождаться результата CI одним вызовом до 600 секунд. Передай ссылку на GitLab pipeline/job ' +
+      'или GitHub Actions run/job. Для GitLab можно также передать project и ровно один из pipeline_id/job_id. ' +
+      'Служба сама следит за состоянием через API. Для GitLab также поддерживаются вебхуки.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: {
+          type: 'string',
+          description:
+            'Ссылка GitLab pipeline/job или GitHub Actions run/job.',
+        },
+        project: {
+          type: 'string',
+          description: 'Путь group/project; нужен только когда url не передан.',
+        },
+        pipeline_id: {
+          type: 'number',
+          description: 'ID pipeline; передавай вместе с project и без job_id.',
+        },
+        job_id: {
+          type: 'number',
+          description: 'ID job; передавай вместе с project и без pipeline_id.',
+        },
+        timeout_seconds: {
+          type: 'number',
+          minimum: 1,
+          maximum: 600,
+          description: 'Максимум ожидания; по умолчанию и не больше 600 секунд.',
+        },
+      },
+    },
+  },
+  {
     name: 'queue_status',
     title: 'Очередь вопросов',
     description: 'Голосовая очередь: порядок, кто спрашивает, сколько ждёт. Плюс список колонок.',
@@ -199,6 +237,8 @@ function result(ask: Ask | null, id?: string) {
 export function createMcpRouter(
   asks: { store: AskStore; service: AskService },
   voice: VoiceService,
+  gitlab?: GitLabWaiter,
+  github?: GitHubWaiter,
 ): Router {
   const router = Router();
 
@@ -244,7 +284,7 @@ export function createMcpRouter(
     return result(ask, id);
   }
 
-  async function callTool(name: string, args: Record<string, unknown>) {
+  async function callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal) {
     switch (name) {
       case 'ask_user': {
         const question = String(args.question ?? '').trim();
@@ -312,6 +352,34 @@ export function createMcpRouter(
         return { ok: true, station: detail };
       }
 
+      case 'wait_ci': {
+        const requestedSeconds =
+          typeof args.timeout_seconds === 'number' && Number.isFinite(args.timeout_seconds)
+            ? args.timeout_seconds
+            : GITLAB_WAIT_MAX_MS / 1000;
+        const timeoutMs = Math.max(
+          1_000,
+          Math.min(GITLAB_WAIT_MAX_MS, requestedSeconds * 1_000),
+        );
+        const url = typeof args.url === 'string' ? args.url.trim() : undefined;
+        if (url && isGitHubActionsUrl(url)) {
+          if (!github) throw new Error('Ожидание GitHub Actions недоступно');
+          return github.wait(url, timeoutMs, signal);
+        }
+
+        if (!gitlab) throw new Error('Ожидание GitLab CI недоступно');
+        return gitlab.wait(
+          {
+            url,
+            project: typeof args.project === 'string' ? args.project : undefined,
+            pipelineId: typeof args.pipeline_id === 'number' ? args.pipeline_id : undefined,
+            jobId: typeof args.job_id === 'number' ? args.job_id : undefined,
+          },
+          timeoutMs,
+          signal,
+        );
+      }
+
       case 'queue_status': {
         const now = Date.now();
         return {
@@ -331,7 +399,7 @@ export function createMcpRouter(
     }
   }
 
-  async function handle(message: RpcRequest) {
+  async function handle(message: RpcRequest, signal?: AbortSignal) {
     const { id, method, params = {} } = message;
     if (id === undefined || id === null) return null; // уведомление: ответа не ждут
 
@@ -361,7 +429,7 @@ export function createMcpRouter(
       >;
 
       try {
-        const data = await callTool(name, args);
+        const data = await callTool(name, args, signal);
         return {
           jsonrpc: '2.0',
           id,
@@ -408,14 +476,19 @@ export function createMcpRouter(
 
   router.post('/mcp', authenticate, async (req: Request, res: Response) => {
     const body = req.body;
+    const controller = new AbortController();
+    req.once('aborted', () => controller.abort());
+    res.once('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
 
     if (Array.isArray(body)) {
-      const answers = (await Promise.all(body.map(handle))).filter(Boolean);
+      const answers = (await Promise.all(body.map((message) => handle(message, controller.signal)))).filter(Boolean);
       answers.length ? res.json(answers) : res.status(202).end();
       return;
     }
 
-    const answer = await handle(body ?? {});
+    const answer = await handle(body ?? {}, controller.signal);
     answer ? res.json(answer) : res.status(202).end();
   });
 

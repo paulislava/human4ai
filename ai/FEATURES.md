@@ -1,5 +1,11 @@
 # Функционал
 
+## Swagger и ожидание CI
+
+[OpenAPI](../docs/openapi.yaml) описывает HTTP API, MCP, вебхуки и WebSocket
+Upgrade. MCP-инструмент [wait_ci](features/gitlab-ci-wait.md) ждёт GitLab CI
+или GitHub Actions до 600 секунд в одном вызове.
+
 ## SOCKS5 для Telegram
 
 `TELEGRAM_PROXY` поддерживает `socks5://` и `socks5h://` с авторизацией через

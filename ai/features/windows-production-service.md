@@ -1,4 +1,7 @@
-# Human4AI на Windows-ПК
+# История Human4AI на Windows-ПК
+
+На 2026-12-10 production работает на `prod` в контейнере
+`production-human4ai`. Эта страница описывает прежнее размещение на ПК.
 
 Дата переноса: 2026-11-02. Рабочий хост: `DESKTOP-NGNE28E`.
 
