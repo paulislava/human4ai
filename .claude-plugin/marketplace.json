@@ -1,0 +1,11 @@
+{
+  "name": "human4ai",
+  "owner": { "name": "Pavel Kondratov" },
+  "plugins": [
+    {
+      "name": "human4ai-control",
+      "source": "./plugins/human4ai-control",
+      "description": "Настройка Human4AI, вопросы голосом и в Telegram, ожидание CI."
+    }
+  ]
+}
