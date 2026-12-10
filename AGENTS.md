@@ -14,7 +14,9 @@
 `start.sh` настраивает MCP и ставит `alice-say`, `human4ai-ci-track` и
 `human4ai-ci-status`. У отдельного плагина тот же установщик
 `plugins/human4ai-control/scripts/install-cli.sh`. Чистая установка проверяется
-через `bash tests/install-plugin-cli.sh`.
+через `bash tests/install-plugin-cli.sh`. Плагин включает навыки
+`human4ai-setup` и `human4ai-mcp`. Их загрузку в чистом профиле Codex
+проверяет `python3 tests/codex-plugin-setup.py`.
 
 Для озвучки использовать настроенный OAuth-токен Яндекс.Музыки.
 Установщик принимает уже выданный токен через скрытый ввод.

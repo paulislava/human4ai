@@ -228,13 +228,26 @@ fi
 
 if [ -z "$(env_get VOICE_YANDEX_TOKEN)" ] && [ "$INTERACTIVE" = "1" ]; then
   say "Токен Яндекс.Музыки для озвучки на колонке"
-  printf '    Вставь уже полученный access token (Enter — пропустить): '
+  printf '    Вставь готовый access token или полный OAuth URL (Enter — пропустить): '
   read -rs pasted < /dev/tty || pasted=""
   printf '\n'
   if [ -n "$pasted" ]; then
-    env_set VOICE_YANDEX_TOKEN "$pasted"
+    case "$pasted" in
+      https://music.yandex.ru/*\#*|https://oauth.yandex.ru/verification_code\#*)
+        fragment="${pasted#*#}"
+        case "&$fragment" in
+          *'&access_token='*) fragment="&$fragment"; pasted="${fragment#*&access_token=}"; pasted="${pasted%%&*}" ;;
+          *) pasted=""; warn "В URL не найден access_token" ;;
+        esac
+        ;;
+    esac
+    case "$pasted" in
+      "") ;;
+      *[!a-zA-Z0-9._~-]*) warn "Не удалось распознать access token" ;;
+      *) env_set VOICE_YANDEX_TOKEN "$pasted" ;;
+    esac
   fi
-  unset pasted
+  unset pasted fragment
 fi
 fi
 

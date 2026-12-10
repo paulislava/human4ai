@@ -1,0 +1,20 @@
+{
+  "name": "human4ai",
+  "interface": {
+    "displayName": "Human4AI"
+  },
+  "plugins": [
+    {
+      "name": "human4ai-control",
+      "source": {
+        "source": "local",
+        "path": "./plugins/human4ai-control"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

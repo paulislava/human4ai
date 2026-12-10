@@ -9,7 +9,10 @@ description: "Подключить MCP-сервер human4ai (вопросы ч�
 или реплаем в Telegram), `wait_answer`, `cancel_ask`, `alice_say` (сказать вслух
 на колонке, ничего не спрашивая) и `queue_status`.
 
-Проще всего — одной командой из репозитория:
+Подключение можно начать из чата: проверь, есть ли адрес работающей
+службы и сохранённый MCP-токен. Если репозиторий ещё не скачан, клонируй
+`https://github.com/paulislava/human4ai.git` в отдельный каталог.
+Выполни установщик из репозитория:
 
 ```bash
 ./start.sh --only-agents   # подключит найденных агентов к готовой службе
@@ -20,97 +23,20 @@ description: "Подключить MCP-сервер human4ai (вопросы ч�
 Если служба на другой машине, укажи `--public-url` и передай уже настроенный
 MCP-токен. Данные подключения не выводи в чат.
 
-## Данные, которые нужны
+## Подключение и проверка
 
-```bash
-cd <репозиторий human4ai>
-TOKEN=$(sed -n 's/^MCP_TOKEN=\(.*\)$/\1/p' .env)      # значение не печатать!
-URL=$(sed -n 's/^PUBLIC_URL=\(.*\)$/\1/p' .env)
-[ -n "$URL" ] || URL="http://127.0.0.1:$(sed -n 's/^HOST_PORT=\(.*\)$/\1/p' .env)"
-MCP_URL="${URL%/}/mcp"
-```
+Для существующей службы используй адрес из её конфигурации или адрес,
+который подтвердил пользователь. Для удалённой службы нужен доступный
+хост, например публичный URL. Локальный адрес `127.0.0.1` подходит для
+службы на той же машине.
 
-С другой машины нужен именно публичный `PUBLIC_URL` — `127.0.0.1` там указывает
-не туда. Если публичного адреса нет, но машины в одной сети, годится
-`http://<LAN-адрес хоста>:<порт>`.
-
-## Claude Code
-
-```bash
-claude mcp remove human4ai --scope user 2>/dev/null
-claude mcp add --scope user --transport http human4ai "$MCP_URL" \
-  --header "Authorization: Bearer $TOKEN"
-claude mcp list | grep human4ai        # ждём «✔ Connected»
-```
-
-## Codex
-
-Codex умеет bearer **только через переменную окружения**, поэтому токен нужно
-положить в профиль оболочки — иначе после перезапуска терминала MCP отвалится.
-
-```bash
-grep -q HUMAN4AI_MCP_TOKEN ~/.zshrc || echo "export HUMAN4AI_MCP_TOKEN=$TOKEN" >> ~/.zshrc
-export HUMAN4AI_MCP_TOKEN=$TOKEN
-codex mcp remove human4ai 2>/dev/null
-codex mcp add human4ai --url "$MCP_URL" --bearer-token-env-var HUMAN4AI_MCP_TOKEN
-codex mcp list
-```
-
-Windows: `[Environment]::SetEnvironmentVariable('HUMAN4AI_MCP_TOKEN', $token, 'User')`.
-
-## Sokrat
-
-Sokrat — обёртка над Codex, поэтому конфиг у него codex'овый, отличается только
-дом. `start.sh` пробует два пути по порядку:
-
-```bash
-sokrat mcp add human4ai --url "$MCP_URL" --bearer-token-env-var HUMAN4AI_MCP_TOKEN
-# если своей команды нет — тем же codex, но с домом sokrat'а:
-CODEX_HOME=~/.sokrat codex mcp add human4ai --url "$MCP_URL" \
-  --bearer-token-env-var HUMAN4AI_MCP_TOKEN
-```
-
-Скилы копируются в `~/.sokrat/skills`. Пути переопределяются переменными:
-
-```bash
-SOKRAT_HOME=~/.sokrat SOKRAT_BIN=sokrat SOKRAT_SKILLS_DIR=~/.sokrat/skills \
-  ./start.sh --skip-service --skip-stations
-```
-
-Токен bearer и здесь берётся из переменной окружения `HUMAN4AI_MCP_TOKEN` —
-её прописывает установщик в профиль оболочки (на Windows — в переменные
-пользователя).
-
-## Другие агенты
-
-Если агент настраивается правкой своего конфига, а не CLI, пропиши сервер в его
-формате: URL `<PUBLIC_URL>/mcp`, транспорт streamable-http, заголовок
-`Authorization: Bearer <MCP_TOKEN>`.
-
-## OpenClaw
-
-```bash
-openclaw mcp remove human4ai 2>/dev/null
-openclaw mcp add human4ai --url "$MCP_URL" --transport streamable-http \
-  --header "Authorization=Bearer $TOKEN"
-openclaw mcp list
-```
-
-`openclaw mcp add` перед сохранением сам пробует подключиться, так что успешный
-вывод — это уже проверка. Если сервер временно недоступен, а запись нужна —
-`--no-probe`.
-
-## Проверка вживую
-
-```bash
-curl -s "$MCP_URL" -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | head -c 200
-```
-
-Ждём список из `ask_user`, `wait_answer`, `cancel_ask`, `queue_status`.
-`401` → не тот токен; пусто/таймаут → служба не поднята или адрес недоступен
-(проверь `curl $URL/api/health`).
+Для закрытого файла `.env` установщика используются `PUBLIC_URL` и
+`MCP_TOKEN`. При настройке уже подключённой службы используй сохранённые
+данные. Установщик сохраняет адрес MCP вместе с токеном в закрытом файле
+`${XDG_CONFIG_HOME:-$HOME/.config}/human4ai/mcp.sh`.
+Запусти проверку `tools/list` для выбранного MCP. HTTP 401 означает, что
+сервер отклонил данные подключения. При таймауте проверь `GET /api/health`.
+Не выводи токен в чат и не записывай его в открытый профиль оболочки.
 
 ## Как вести себя в сессии (обязательный порядок)
 

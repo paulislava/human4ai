@@ -2,10 +2,20 @@
 
 Codex plugin for explicit voice and Telegram control through human4ai.
 
-Set `HUMAN4AI_MCP_TOKEN` in the Codex environment, install the plugin, then use
-«голосовое управление», «управление через телеграм», or edge marker `gup`/`vc`.
-Every remote question is also shown in the current text chat.
+## Начать из чата Codex
 
+Установите плагин `human4ai-control` из каталога Human4AI. В новом чате
+выберите навык или напишите, что нужно настроить:
+
+- `$human4ai-control:human4ai-setup` — развернуть службу с нуля.
+- `$human4ai-control:human4ai-mcp` — подключиться к уже работающей службе.
+
+Для запуска навыка настройки токен MCP заранее не требуется. Он нужен
+для работы подключённого MCP. Если используете именно встроенное подключение
+к `human4ai.paulislava.space`, его отдельная переменная —
+`HUMAN4AI_PRODUCTION_MCP_TOKEN`. Для своего сервера запускайте
+`human4ai-mcp`: он сохраняет адрес и токен вместе. Каждому вопросу через MCP соответствует
+текстовая копия в текущем чате.
 
 ## Ожидание GitLab и GitHub
 
