@@ -12,8 +12,14 @@ from queue import Queue
 
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED = {
-    'human4ai-control:human4ai-setup': 'настройку службы с нуля сразу после установки плагина',
-    'human4ai-control:human4ai-mcp': 'Подключение можно начать из чата',
+    'human4ai-control:human4ai-setup': (
+        'Хотите начать настройку?',
+        'Да — начать настройку с нуля',
+        'Нет — подключить к серверу',
+        'AskUserQuestion',
+        'request_user_input',
+    ),
+    'human4ai-control:human4ai-mcp': ('Подключение можно начать из чата',),
 }
 received = Queue()
 
@@ -90,7 +96,7 @@ with tempfile.TemporaryDirectory() as temporary:
                 missing = EXPECTED.keys() - installed.keys()
                 if missing:
                     raise SystemExit('Навыки плагина недоступны в Codex: ' + ', '.join(sorted(missing)))
-                for index, (name, marker) in enumerate(EXPECTED.items()):
+                for index, (name, markers) in enumerate(EXPECTED.items()):
                     thread = request(process, 10 + index * 2, 'thread/start',
                                      {'cwd': str(project), 'ephemeral': True, 'model': 'gpt-5.4'})
                     message = ('Установи плагин https://github.com/paulislava/human4ai'
@@ -112,8 +118,10 @@ with tempfile.TemporaryDirectory() as temporary:
                     prompt = received.get(timeout=15)
                     events.join(timeout=4)
                     assert not events.is_alive(), 'Test turn did not finish'
-                    if marker not in json.dumps(prompt, ensure_ascii=False):
-                        raise AssertionError(f'Codex did not inject {name}')
+                    payload = json.dumps(prompt, ensure_ascii=False)
+                    missing_markers = [marker for marker in markers if marker not in payload]
+                    if missing_markers:
+                        raise AssertionError(f'Codex did not inject {name} instructions: {missing_markers}')
                     print('Начат ход Codex с навыком:', name)
             finally:
                 process.terminate()
