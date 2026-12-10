@@ -78,3 +78,18 @@ cd human4ai
   при необходимости.
 - HTTP API и MCP для подключения агентов и автоматизаций.
   [OpenAPI](docs/openapi.yaml)
+
+### Готовый Docker-образ из main
+
+После настройки файла `.env` запусти службу на Linux amd64 или arm64:
+
+```sh
+docker run -d --name human4ai --restart unless-stopped --pull always \
+  --env-file .env -e PORT=3200 -e DATABASE_PATH=/data/human4ai.sqlite \
+  -p 127.0.0.1:4020:3200 -v human4ai-data:/data \
+  --add-host host.docker.internal:host-gateway ghcr.io/paulislava/human4ai:main
+```
+
+Проверка: `curl -fsS http://127.0.0.1:4020/api/health`.
+Порт 4020 доступен локально для reverse proxy или туннеля. Каждая публикация
+также получает тег `sha-<полный SHA коммита>`.
