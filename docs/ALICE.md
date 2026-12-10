@@ -4,32 +4,40 @@
 протоколу glagol, человек отвечает «Алиса, ответь коду …», навык Диалогов бьёт в
 вебхук `/alice/<секрет>`, и ответ уходит той сессии, которая спросила раньше.
 
-## 1. Токен Яндекса
+## 1. Подключение Яндекса
 
-Нужен OAuth-токен со скоупами «Умный дом» (`iot:view`, `iot:control`) — тот же,
-что используют интеграции Яндекс-Станции для Home Assistant.
+Запусти `./start.sh --connect-yandex` при настройке службы. Установщик
+запросит Client secret, откроет страницу Яндекс OAuth и покажет одноразовый
+код. Подтверди доступ в браузере. Установщик сам получит токены.
 
-- Если такой токен уже есть на другой машине — переиспользуй его, не выпускай
-  новый.
-- Иначе человек создаёт приложение на <https://oauth.yandex.ru/client/new>
-  (тип «Веб-сервисы», Redirect URI можно
-  `https://oauth.yandex.ru/verification_code`), отмечает скоупы «Умный дом» и
-  получает токен неявным потоком:
-  `https://oauth.yandex.ru/authorize?response_type=token&client_id=<ID приложения>`.
-  Токен придёт в адресной строке после `#access_token=`.
+- Client ID и Client secret находятся в [карточке Human4AI](https://oauth.yandex.ru/client/548110f5d5f143aeac97cc85598423b2).
+  Client ID публичный. Client secret передай через скрытый ввод или переменную
+  `YANDEX_OAUTH_CLIENT_SECRET` процесса. Установщик его не сохраняет.
+- OAuth JSON с access token и refresh token хранится в
+  `${XDG_CONFIG_HOME:-$HOME/.config}/human4ai/yandex-oauth.json` с правами `0600`.
+  Установщик переносит access token в `VOICE_YANDEX_TOKEN` в `.env` только если
+  проверка Glagol прошла. При отказе конфигурация озвучки сохраняется. Если
+  OAuth JSON уже существовал, установщик сохраняет новые токены для диагностики
+  отдельно в `yandex-oauth.pending.json`.
+- `iot:view` и `iot:control` дают доступ к Умному дому. Для Glagol требуется
+  отдельное разрешение `quasar:glagol`. Проверка получает токен подключения к
+  колонке без озвучки. Успех — `IoT: 200`, `Glagol: 200` и код выхода 0.
 
-**Проверить, годится ли токен** (это единственный надёжный способ — у Яндекса два
-разных API, и нам нужен именно glagol):
+Когда Яндекс выдаст приложению разрешение `quasar:glagol`, запусти новую
+авторизацию и проверку без запуска службы. Старый OAuth-токен не получает
+дополнительные разрешения автоматически.
 
 ```bash
-node scripts/find-stations.mjs                 # адрес и device_id колонки
-curl -s "https://quasar.yandex.net/glagol/token?device_id=<DEVICE_ID>&platform=<PLATFORM>" \
-  -H "Authorization: Oauth <ТОКЕН>" | head -c 120
+oauth_file="${XDG_CONFIG_HOME:-$HOME/.config}/human4ai/yandex-oauth.json"
+python3 scripts/yandex-device-flow.py --output "$oauth_file" --open \
+  --scope 'iot:view iot:control quasar:glagol' --station '<device_id>'
+python3 scripts/yandex-device-flow.py --check "$oauth_file" --station '<device_id>'
 ```
-`{"status":"ok","token":"…"}` — годится. `401` — токен без нужного скоупа.
 
-Токен кладётся в `.env` как `VOICE_YANDEX_TOKEN` (через `./start.sh --yandex-token=…`).
-**В ответ пользователю его не печатать.**
+После успеха можно применить токен обычным установщиком. Параметр
+`YANDEX_OAUTH_SCOPE` передаёт установщику новый набор разрешений. Если колонка
+задана локальным псевдонимом или номером, укажи её стабильный ID через
+`YANDEX_OAUTH_STATION` для OAuth-проверки.
 
 ## 2. Колонки
 

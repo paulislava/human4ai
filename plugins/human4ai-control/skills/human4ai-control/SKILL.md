@@ -35,9 +35,28 @@ Maintain a per-conversation control mode: `off`, `voice`, or `telegram`.
 ## Выбор колонки по комнате
 
 Для выбора колонки по названию комнаты выполни `alice-say --devices-online`.
-При одном точном совпадении передай `device_id` в параметре `station`.
+При одном точном совпадении передай `device_id` в параметре `station`. Если MCP
+показывает только имена, используй точное уникальное имя колонки.
 При отсутствии совпадения или неоднозначности сообщи об этом в текущем чате.
 Успешная проверка списка сама по себе не подтверждает доставку на колонку.
+
+## Переопределение колонки
+
+Держи выбранную колонку в состоянии текущего разговора. Когда пользователь
+выбирает другую комнату, используй один и тот же проверенный селектор в
+`station` инструментов `ask_user` и `alice_say`. При использовании CLI
+передай его как `alice-say --device "$station" -- "$text"`. Для нескольких
+команд можно задать `HUMAN4AI_STATION` в окружении текущего процесса.
+`--device` имеет приоритет над этой переменной.
+
+Если пользователь вернулся к колонке по умолчанию, очисти селектор
+разговора. Не передавай `station` и `--device`, убери
+`HUMAN4AI_STATION`. Подключённая команда CLI и MCP возьмут `VOICE_STATION`
+с сервера Human4AI. Постоянную настройку меняют на сервере после явной
+просьбы пользователя и проверки единственного совпадения в списке колонок.
+
+Для CLI в голосовом режиме AFK используй `HUMAN4AI_ALSO_TELEGRAM=1`, чтобы
+Human4AI также отправил уведомление в Telegram.
 
 ## Typed-message rule
 
@@ -67,6 +86,14 @@ This text copy is mandatory for voice and Telegram modes. Never hide the questio
   ID длиной до 128 символов. Если подходящего ID нет, опусти параметр.
   Один разговор использует один ID для последовательных вопросов.
 - For choices, pass `options`; a Telegram poll choice is the answer.
+
+Обычно вызывай `ask_user` и `wait_answer` без параметра `wait`: действует предел
+одного MCP-вызова (`MCP_MAX_WAIT_MS`, по умолчанию 120 секунд). Короткое
+ожидание подходит для явно запрошенного быстрого возврата `ask_user`.
+После него вызывай `wait_answer` с максимальным ожиданием. Срок жизни вопроса
+и предел одного вызова различаются. Используй асинхронный вызов, чтобы
+пользователь мог написать в чат во время ожидания. Статусы `answered`,
+`taken`, `skipped`, `timeout`, `failed` и `not_found` завершают ожидание.
 
 If the result is `pending`, call `wait_answer` until `answered`, in batches of at most five calls, posting «Жду ответа…» between batches. Stop on `skipped`, `timeout`, or `failed`. On `failed`, keep the visible text question and continue through normal chat; do not wait silently.
 

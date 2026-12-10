@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SOURCE="${BASH_SOURCE[0]}"
+while [ -h "$SOURCE" ]; do
+  SOURCE_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$SOURCE_DIR/$SOURCE"
+done
+SOURCE_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+RUNTIME="${ASSISTANT_RUNTIME:-$HOME/.openclaw/workspace/scripts/assistant}"
+PY="$SOURCE_DIR/.venv/bin/python"
+[ -x "$PY" ] || PY="$RUNTIME/.venv/bin/python"
+[ -x "$PY" ] || PY="$(command -v python3)"
+exec "$PY" "$SOURCE_DIR/alice_say.py" "$@"

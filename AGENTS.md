@@ -9,6 +9,17 @@
 исходящий голосовой WebSocket-мост.
 [История Windows-службы](ai/features/windows-production-service.md).
 
+## Установка CLI и OAuth
+
+`start.sh` настраивает MCP и ставит `alice-say`, `human4ai-ci-track` и
+`human4ai-ci-status`. У отдельного плагина тот же установщик
+`plugins/human4ai-control/scripts/install-cli.sh`. Чистая установка проверяется
+через `bash tests/install-plugin-cli.sh`.
+
+Для Яндекса использовать Device Flow собственного OAuth-приложения.
+Действующий токен озвучки заменять после успешной проверки Glagol.
+Порядок проверки и пути к файлам описаны в [docs/ALICE.md](docs/ALICE.md).
+
 ## Проверка
 
 Перед коммитом изменений TypeScript запускать:

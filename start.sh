@@ -23,6 +23,7 @@
 # Каких агентов настраивать, спрашивается в консоли; можно задать заранее:
 #   ./start.sh --agents=claude,codex,sokrat        (или --agents=all / --agents=none)
 #
+# Device Flow приложения Human4AI: --connect-yandex
 # Имя для навыка: --voice-agent-name=Смит --voice-agent-address-form=Смиту
 # Полезные флаги: --port=4020 --public-url=https://human4ai.example.com
 #                 --skip-mcp --skip-service --skip-stations --rebuild --help
@@ -39,6 +40,7 @@ SKIP_SERVICE=0
 SKIP_STATIONS=0
 REBUILD=0
 ONLY_AGENTS=0
+CONNECT_YANDEX=0
 PORT=""
 PUBLIC_URL=""
 TELEGRAM_TOKEN=""
@@ -58,6 +60,7 @@ for arg in "$@"; do
     --skip-service) SKIP_SERVICE=1 ;;
     --skip-stations) SKIP_STATIONS=1 ;;
     --only-agents) ONLY_AGENTS=1 ;;
+    --connect-yandex) CONNECT_YANDEX=1 ;;
     --mcp-token=*) MCP_TOKEN_ARG="${arg#*=}" ;;
     --agents=*) AGENTS_ARG="${arg#*=}" ;;
     --rebuild) REBUILD=1 ;;
@@ -129,6 +132,11 @@ ask_if_missing() {
   read -r value < /dev/tty || value=""
   env_set "$key" "$value"
 }
+
+if [ "$CONNECT_YANDEX" = "1" ] && [ "$ONLY_AGENTS" = "1" ]; then
+  warn "Используй --connect-yandex при настройке службы или запусти scripts/yandex-device-flow.py отдельно"
+  exit 1
+fi
 
 # ── 1. Docker ─────────────────────────────────────────────────────
 # В режиме --only-agents служба не наша забота: она уже где-то работает, здесь
@@ -226,40 +234,44 @@ if [ -n "$(env_get VOICE_AGENT_NAME)" ] || [ -n "$VOICE_AGENT_ADDRESS_FORM_ARG" 
 fi
 
 
-# Открыть ссылку в браузере той ОС, где запущено.
-open_url() {
-  case "$(uname -s)" in
-    Darwin) open "$1" >/dev/null 2>&1 ;;
-    Linux) xdg-open "$1" >/dev/null 2>&1 || true ;;
-    *) printf '    открой в браузере: %s\n' "$1" ;;
-  esac
+connect_yandex() {
+  local oauth_file="${XDG_CONFIG_HOME:-$HOME/.config}/human4ai/yandex-oauth.json"
+  local client_id="${YANDEX_OAUTH_CLIENT_ID:-$(env_get YANDEX_OAUTH_CLIENT_ID)}"
+  local scope="${YANDEX_OAUTH_SCOPE:-$(env_get YANDEX_OAUTH_SCOPE)}"
+  local station token pending
+  station="${YANDEX_OAUTH_STATION:-$(env_get VOICE_STATION)}"
+  pending="${oauth_file%.json}.pending.json"
+  local args=(--output "$pending" --open)
+  [ -z "$scope" ] || args+=(--scope "$scope")
+  [ -z "$station" ] || args+=(--station "$station")
+  if ! YANDEX_OAUTH_CLIENT_ID="$client_id" python3 "$ROOT/scripts/yandex-device-flow.py" "${args[@]}"; then
+    warn "Подключение Яндекса не завершено, действующая настройка сохранена"
+    return 1
+  fi
+  local check_args=(--check "$pending")
+  [ -z "$station" ] || check_args+=(--station "$station")
+  if python3 "$ROOT/scripts/yandex-device-flow.py" "${check_args[@]}"; then
+    token="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["access_token"])' "$pending")"
+    env_set VOICE_YANDEX_TOKEN "$token"
+    mv "$pending" "$oauth_file"
+    info "Токен для озвучки сохранён в .env"
+  else
+    if [ ! -e "$oauth_file" ]; then
+      mv "$pending" "$oauth_file"
+    else
+      info "Новые токены для проверки сохранены в $pending"
+    fi
+    warn "Действующая настройка озвучки сохранена"
+  fi
 }
 
-# Токен Яндекса выдаёт только OAuth в браузере — автоматически его не добыть.
-# Поэтому открываем страницу выдачи и просим вставить значение из адресной строки.
-if [ -z "$(env_get VOICE_YANDEX_TOKEN)" ] && [ "$INTERACTIVE" = "1" ]; then
-  say "Токен Яндекса для озвучки на колонке"
-  info "нужен OAuth-токен со скоупами «Умный дом» (iot:view, iot:control)"
-
-  # Своё приложение регистрировать не нужно: берём публичный client_id Яндекс
-  # Музыки — тот же, на котором работают открытые библиотеки к сервисам Яндекса.
-  # Переопределяется в .env (YANDEX_OAUTH_CLIENT_ID), если понадобится своё.
-  client_id="$(env_get YANDEX_OAUTH_CLIENT_ID)"
-  [ -n "$client_id" ] || client_id="$YANDEX_MUSIC_CLIENT_ID"
-
-  auth_url="https://oauth.yandex.ru/authorize?response_type=token&client_id=$client_id"
-  info "открываю страницу выдачи токена (приложение «Яндекс Музыка»)…"
-  open_url "$auth_url"
-  info "разреши доступ — токен окажется в адресной строке после #access_token="
-  info "если браузер не открылся: $auth_url"
-
-  printf '    Вставь токен (Enter — пропустить, озвучка выключится): '
-  read -r pasted < /dev/tty || pasted=""
-  # Из адресной строки часто копируют целиком — вытащим токен сами.
-  case "$pasted" in
-    *access_token=*) pasted="$(printf '%s' "$pasted" | sed -E 's/.*access_token=([^&]+).*/\1/')" ;;
-  esac
-  [ -n "$pasted" ] && env_set VOICE_YANDEX_TOKEN "$pasted"
+if [ "$CONNECT_YANDEX" = "0" ] && [ -z "$(env_get VOICE_YANDEX_TOKEN)" ] && [ "$INTERACTIVE" = "1" ]; then
+  printf '    Подключить Яндекс через код в браузере? [y/N] '
+  read -r reply < /dev/tty || reply=""
+  case "$reply" in y|Y|д|Д|да|Да) CONNECT_YANDEX=1 ;; esac
+fi
+if [ "$CONNECT_YANDEX" = "1" ]; then
+  connect_yandex
 fi
 fi
 
@@ -271,6 +283,9 @@ if [ "$ONLY_AGENTS" = "0" ] && [ "$SKIP_STATIONS" = "0" ] && [ -n "$(env_get VOI
     if found="$(node "$ROOT/scripts/find-stations.mjs" --env 2>/dev/null)"; then
       while IFS= read -r line; do
         [ -z "$line" ] && continue
+        if [ "${line%%=*}" = "VOICE_STATION" ] && [ -n "$(env_get VOICE_STATION)" ]; then
+          continue
+        fi
         env_set "${line%%=*}" "${line#*=}"
         info "${line%%=*} заполнено"
       done <<< "$found"
@@ -399,30 +414,17 @@ copy_skills() {
   info "скилы -> $target"
 }
 
-# Токен MCP держим и в переменной окружения: Codex умеет bearer только так, да и
-# ручные вызовы curl потом удобнее. Записываем в профиль, чтобы жил после
-# перезапуска терминала.
-export_token_to_profile() {
-  local token="$1" profile="$HOME/.zshrc"
-  [ -n "${BASH_VERSION:-}" ] && [ -f "$HOME/.bashrc" ] && profile="$HOME/.bashrc"
-
-  if grep -q 'HUMAN4AI_MCP_TOKEN=' "$profile" 2>/dev/null; then
-    # Токен мог смениться (пересоздали .env) — обновляем строку, а не плодим.
-    local tmp; tmp="$(mktemp)"
-    sed "s|^export HUMAN4AI_MCP_TOKEN=.*|export HUMAN4AI_MCP_TOKEN=$token|" "$profile" > "$tmp"
-    mv "$tmp" "$profile"
-  else
-    printf '\nexport HUMAN4AI_MCP_TOKEN=%s\n' "$token" >> "$profile"
-  fi
-
-  export HUMAN4AI_MCP_TOKEN="$token"
-  info "токен в $profile как HUMAN4AI_MCP_TOKEN"
+# URL и токен относятся к одному серверу и загружаются из закрытого файла.
+export_connection_to_profile() {
+  local token="$1" url="$2" directory="${XDG_CONFIG_HOME:-$HOME/.config}/human4ai" tmp
+  mkdir -p "$directory"
+  tmp="$(mktemp "$directory/mcp.sh.XXXXXX")"
+  printf 'export HUMAN4AI_MCP_TOKEN=%q\nexport HUMAN4AI_MCP_URL=%q\n' "$token" "$url" > "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$directory/mcp.sh"
+  export HUMAN4AI_MCP_TOKEN="$token" HUMAN4AI_MCP_URL="$url"
+  info "подключение Human4AI сохранено в $directory/mcp.sh"
 }
-
-# Все агенты, которых умеем настраивать. Порядок = порядок в меню.
-# Публичный client_id приложения «Яндекс Музыка»: используется открытыми
-# библиотеками к API Яндекса, поэтому своё приложение регистрировать не нужно.
-YANDEX_MUSIC_CLIENT_ID="23cabbbdc6cd418abb4b39c32c41195d"
 
 AGENT_IDS="claude codex sokrat openclaw"
 SOKRAT_HOME="${SOKRAT_HOME:-$HOME/.sokrat}"
@@ -516,7 +518,8 @@ if [ "$SKIP_MCP" = "0" ]; then
     exit 1
   fi
   MCP_URL="${BASE_URL%/}/mcp"
-  export_token_to_profile "$MCP_TOKEN"
+  bash "$ROOT/plugins/human4ai-control/scripts/install-cli.sh"
+  export_connection_to_profile "$MCP_TOKEN" "$MCP_URL"
   agents=0
 
   SELECTED="$(choose_agents)"

@@ -35,13 +35,13 @@ description: "Развернуть службу human4ai на этой маши�
    Если ответ пустой — служба уже забрала обновления: останови её
    (`docker compose stop`), повтори, потом снова запусти.
 
-4. **Токен Яндекса** — только если нужна озвучка на колонке. См. скилл
+4. **Подключение Яндекса** нужно для озвучки на колонке. Используй Device Flow. См. скилл
    `human4ai-alice` или `docs/ALICE.md`: там способы получить OAuth-токен со
    скоупом «Умный дом» и как проверить, что он годится.
 
 5. **Один запуск.**
    ```bash
-   ./start.sh --telegram-token=<токен> --chat-id=<id> --yandex-token=<токен>
+   ./start.sh --telegram-token=<токен> --chat-id=<id> --connect-yandex
    # Windows: powershell -NoProfile -ExecutionPolicy Bypass -File start.ps1 …
    ```
    Скрипт: сгенерирует секреты (`CLIENT_TOKENS`, `MCP_TOKEN`,
