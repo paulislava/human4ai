@@ -1,0 +1,6 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "human4ai",
+  "version": "0.3.0",
+  "description": "Настройка Human4AI, вопросы голосом и в Telegram, ожидание CI."
+}

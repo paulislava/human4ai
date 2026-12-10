@@ -12,7 +12,7 @@ from queue import Queue
 
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED = {
-    'human4ai-control:human4ai-setup': 'Начинай с проверки, доступна ли уже служба',
+    'human4ai-control:human4ai-setup': 'настройку службы с нуля сразу после установки плагина',
     'human4ai-control:human4ai-mcp': 'Подключение можно начать из чата',
 }
 received = Queue()
@@ -93,10 +93,12 @@ with tempfile.TemporaryDirectory() as temporary:
                 for index, (name, marker) in enumerate(EXPECTED.items()):
                     thread = request(process, 10 + index * 2, 'thread/start',
                                      {'cwd': str(project), 'ephemeral': True, 'model': 'gpt-5.4'})
+                    message = ('Установи плагин https://github.com/paulislava/human4ai'
+                               if name.endswith(':human4ai-setup') else 'Подключи меня к работающему Human4AI')
                     request(process, 11 + index * 2, 'turn/start', {
                         'threadId': thread['thread']['id'],
                         'input': [
-                            {'type': 'text', 'text': 'Начни настройку Human4AI.', 'text_elements': []},
+                            {'type': 'text', 'text': message, 'text_elements': []},
                             {'type': 'skill', 'name': name, 'path': installed[name]['path']},
                         ],
                     })

@@ -276,9 +276,8 @@ git commit -m "Добавляем плагин голосового управл
 **Files:**
 - Create: `deploy/human4ai-proxy.conf`
 - Create: `AGENTS.md`
-- Create: `ai/FEATURES.md`
 - Create: `ai/ERRORS.md`
-- Create: `ai/features/websocket-voice-client.md`
+- Update: `docs/ALICE.md`
 - Modify: `README.md`
 - Modify: `~/AGENTS.md`
 - Create: Obsidian feature, bug, and architecture notes for `human4ai`.

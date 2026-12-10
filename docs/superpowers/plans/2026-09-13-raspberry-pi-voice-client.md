@@ -170,7 +170,6 @@ Start-Service lan-proxy
 ### Task 4: Финальная проверка и документация
 
 **Files:**
-- Modify: `ai/FEATURES.md`
 - Modify: `ai/ERRORS.md`
 - Modify: `AGENTS.md`
 - Create: Obsidian `Features/human4ai/raspberry-pi-voice-client.md`
@@ -188,7 +187,7 @@ Expected: 7 suites, 91 tests, build exit 0 или больше тестов бе
 
 - [x] **Step 2: Зафиксировать feature и bug**
 
-В `ai/FEATURES.md` описать Pi WSS-client и Windows rollback. В `ai/ERRORS.md`
+В `ai/ERRORS.md`
 описать передачу серверного `VOICE_STATION` в bridge. Обновить `AGENTS.md`, что
 домашний voice-клиент работает на `PaulIslavaTV`.
 

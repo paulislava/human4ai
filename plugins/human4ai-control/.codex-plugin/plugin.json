@@ -17,7 +17,7 @@
       "Voice",
       "Telegram"
     ],
-    "defaultPrompt": "Use human4ai voice or Telegram control while keeping every question visible in the text chat."
+    "defaultPrompt": "Установи плагин https://github.com/paulislava/human4ai"
   },
   "mcpServers": "./.mcp.json"
 }
