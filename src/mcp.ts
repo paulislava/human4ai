@@ -67,6 +67,11 @@ const TOOLS = [
           items: { type: 'string' },
           description: 'Варианты ответа: зачитываются на колонке, в Telegram уходят опросом.',
         },
+        client: {
+          type: 'string',
+          maxLength: 64,
+          description: 'Имя клиента, который задаёт вопрос, например Codex.',
+        },
         context: {
           type: 'string',
           description: 'Кто спрашивает (звучит в вопросе): проект, задача.',
@@ -320,13 +325,17 @@ export function createMcpRouter(
           );
         }
 
+        const client = typeof args.client === 'string'
+          ? args.client.replace(/\s+/g, ' ').trim().slice(0, 64)
+          : '';
+        const context = typeof args.context === 'string' ? args.context : null;
         const ask = asks.service.create({
-          client: 'claude-code',
+          client: client || 'claude-code',
           threadId: parseAskThreadId(args.thread_id),
           channel,
           kind,
           question,
-          context: typeof args.context === 'string' ? args.context : null,
+          context: client ? [client, context?.trim()].filter(Boolean).join(' — ') : context,
           options: Array.isArray(args.options) ? (args.options as string[]) : undefined,
           station: typeof args.station === 'string' ? args.station : null,
           timeoutMs: typeof args.timeout === 'number' ? args.timeout * 1000 : undefined,
