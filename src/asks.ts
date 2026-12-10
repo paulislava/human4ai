@@ -636,7 +636,7 @@ export class AskService {
     // не превратить, да и незачем: их набирают руками.
     if (ask.options.length > 0 && ask.kind === 'text') {
       const poll = await this.telegram.sendPoll({
-        question: this.buildPollQuestion(ask),
+        question: ask.question,
         options: ask.options,
         replyToMessageId: anchorId,
         threadId: threadId ?? undefined,
@@ -925,7 +925,7 @@ export class AskService {
 
   /** Заголовок ветки: сразу видно, кто спрашивает и о чём. */
   private buildTopicName(ask: Ask): string {
-    const who = ask.context?.trim() || ask.client;
+    const who = [ask.client, ask.context?.trim()].filter(Boolean).join(' — ');
     const mark = ask.kind === 'text' ? '❓' : '🔒';
     return `${mark} ${who}: ${ask.question}`.replace(/\s+/g, ' ').slice(0, 128);
   }
@@ -1001,11 +1001,6 @@ export class AskService {
     }
 
     return answer;
-  }
-
-  /** У опроса вместо подписи один вопрос — контекст вклеиваем в него же. */
-  private buildPollQuestion(ask: Ask): string {
-    return ask.context ? `${ask.question} (${ask.context})` : ask.question;
   }
 
   private buildText(ask: Ask): string {

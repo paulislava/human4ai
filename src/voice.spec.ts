@@ -665,7 +665,7 @@ describe('MCP', () => {
     );
     const data = asked.body.result.structuredContent;
     expect(data.status).toBe('pending');
-    expect(setup.store.get(data.id)).toMatchObject({ client: 'Codex', context: 'Codex — NoSmoke' });
+    expect(setup.store.get(data.id)).toMatchObject({ client: 'Codex', context: 'NoSmoke' });
 
     await callJson(app, 'POST', `/alice/${SECRET}`, utterance('ответь коду да'));
 
