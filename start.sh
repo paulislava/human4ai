@@ -197,7 +197,7 @@ if [ -z "$(env_get TELEGRAM_CAPTCHA_BOT_TOKEN)" ] && [ -z "$TELEGRAM_TOKEN" ]; t
   case ",$CREDENTIALS_BROWSER," in
     *,telegram,*)
       say "Подключаю Telegram"
-      python3 "$ROOT/scripts/setup-credentials.py" --kind telegram --env-file "$ENV_FILE"
+      python3 "$ROOT/scripts/setup-credentials.py" --kind telegram --env-file "$ENV_FILE" --docker
       ;;
   esac
 fi

@@ -65,6 +65,14 @@ describe('TelegramClient transport', () => {
     });
   });
 
+  it('uses an unbracketed address when connecting to an IPv6 SOCKS proxy', async () => {
+    config.telegram.proxy = { ...directProxy, url: 'socks5h://[::1]:1080' };
+
+    await new TelegramClient().sendMessage('message');
+
+    expect(post.mock.calls[0][2].httpsAgent.proxy.host).toBe('::1');
+  });
+
   it('preserves direct requests', async () => {
     await new TelegramClient().sendMessage('message');
     expect(post.mock.calls[0][2]).toEqual({ timeout: 15_000 });

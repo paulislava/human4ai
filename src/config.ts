@@ -173,7 +173,10 @@ function parseProxy(raw: string): ProxyConfig {
 
   const parsed = new URL(raw);
   const protocol = parsed.protocol === 'https:' ? 'https' : 'http';
-  const port = Number(parsed.port) || (protocol === 'https' ? 443 : 3128);
+  // URL normalizes an explicit HTTP :80 to an empty port.
+  const explicitHttp80 = /^http:\/\/[^/?#]+:0*80(?:[/?#]|$)/i.test(raw.trim());
+  const defaultPort = protocol === 'https' ? 443 : 3128;
+  const port = Number(parsed.port) || (explicitHttp80 ? 80 : defaultPort);
   const authHeader = parsed.username
     ? `Basic ${Buffer.from(
         `${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`,

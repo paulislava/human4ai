@@ -44,8 +44,8 @@ const api = `https://api.telegram.org/bot${token}`;
 // Прокси: в RU-сегменте api.telegram.org часто закрыт. Берём из TELEGRAM_PROXY
 // (или из общих HTTPS_PROXY/ALL_PROXY), формат http://user:pass@host:port.
 const proxy =
-  process.env.TELEGRAM_PROXY ||
   fromEnvFile('TELEGRAM_PROXY') ||
+  process.env.TELEGRAM_PROXY ||
   process.env.HTTPS_PROXY ||
   process.env.https_proxy ||
   process.env.ALL_PROXY ||
@@ -56,11 +56,11 @@ const proxy =
  * и умеет прокси одним флагом — встроенному fetch пришлось бы тащить undici-агент.
  */
 function call(method, query = '') {
-  const args = ['-s', '-m', '40'];
-  if (proxy) args.push('-x', proxy);
-  args.push(`${api}/${method}${query}`);
-
-  const out = spawnSync('curl', args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  const settings = [`url = ${JSON.stringify(`${api}/${method}${query}`)}`];
+  if (proxy) settings.push(`proxy = ${JSON.stringify(proxy)}`, 'noproxy = ""');
+  const out = spawnSync('curl', ['-q', '--config', '-', '-s', '-m', '40'], {
+    input: settings.join('\n') + '\n', encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
+  });
   if (out.error) return { ok: false, description: `curl не запустился: ${out.error.message}` };
   if (out.status !== 0) return { ok: false, description: `curl вышел с кодом ${out.status}` };
 

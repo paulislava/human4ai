@@ -13,6 +13,7 @@ function requestOptions<T extends object>(options: T): T {
   const protocol = new URL(proxy.url).protocol;
   if (protocol === 'socks5:' || protocol === 'socks5h:') {
     const agent = new SocksProxyAgent(proxy.url);
+    if (agent.proxy.host?.startsWith('[')) agent.proxy.host = agent.proxy.host.slice(1, -1);
     return { ...options, proxy: false, httpAgent: agent, httpsAgent: agent } as T;
   }
 
