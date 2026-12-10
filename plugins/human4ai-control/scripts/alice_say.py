@@ -24,7 +24,10 @@
 import contextlib
 import json
 import os
+import re
 import ssl
+import stat
+from pathlib import Path
 import threading
 import time
 import uuid
@@ -66,22 +69,116 @@ def _load_config():
         pass
     return cfg
 
+def _read_private_settings(path, allowed, literal_keys=()):
+    result = {}
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+                return {}
+            if hasattr(os, "getuid") and info.st_uid != os.getuid():
+                return {}
+            with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as stream:
+                for line in stream:
+                    key, sep, value = line.rstrip("\r\n").partition("=")
+                    key = key.strip()
+                    if not sep or key not in allowed:
+                        continue
+                    if key in literal_keys:
+                        result[key] = value
+                        continue
+                    value = value.strip()
+                    if value[:1] in ("'", '"', "`"):
+                        quoted, closing, _ = value[1:].partition(value[0])
+                        if closing:
+                            result[key] = quoted
+                    else:
+                        result[key] = value.split("#", 1)[0].rstrip()
+        finally:
+            os.close(fd)
+    except (OSError, UnicodeError, ValueError):
+        return {}
+    return result
+
+
 CFG = _load_config()
+
 
 def _get(key, default=""):
     return os.environ.get(key) or CFG.get(key) or default
 
-YANDEX_TOKEN = _get("YANDEX_TOKEN", "")
-STATION_ID = _get("STATION_ID", "")
+
 HUMAN4AI_URL = _get("HUMAN4AI_URL", "https://human4ai.paulislava.space").rstrip("/")
-HUMAN4AI_TOKEN = _get("HUMAN4AI_TOKEN", "")
-HUMAN4AI_MCP_TOKEN = _get("HUMAN4AI_MCP_TOKEN", "")
-HUMAN4AI_MCP_URL = _get("HUMAN4AI_MCP_URL", "")
+HUMAN4AI_TOKEN = _get("HUMAN4AI_TOKEN")
+HUMAN4AI_MCP_TOKEN = _get("HUMAN4AI_MCP_TOKEN")
+HUMAN4AI_MCP_URL = _get("HUMAN4AI_MCP_URL")
+
+
+def use_mcp():
+    return bool(HUMAN4AI_MCP_TOKEN and (HUMAN4AI_MCP_URL or not HUMAN4AI_TOKEN))
+
+
+def _mcp_endpoint():
+    return HUMAN4AI_MCP_URL or f"{HUMAN4AI_URL}/mcp"
+
+
+def _load_station_profile():
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    bindings = {"HUMAN4AI_VOICE_ENV_FILE", "HUMAN4AI_VOICE_MCP_URL"}
+    profile = _read_private_settings(
+        config_home / "human4ai" / "stations.env",
+        {"VOICE_STATION", "VOICE_STATION_NAMES", "VOICE_STATION_ROOMS"} | bindings,
+        literal_keys=bindings,
+    )
+    if HUMAN4AI_TOKEN or HUMAN4AI_MCP_TOKEN:
+        endpoint = _mcp_endpoint() if use_mcp() else f"{HUMAN4AI_URL}/mcp"
+        if profile.get("HUMAN4AI_VOICE_MCP_URL") != endpoint:
+            return {}
+    elif profile.get("HUMAN4AI_VOICE_MCP_URL"):
+        return {}
+    return profile
+
+
+STATION_PROFILE = _load_station_profile()
+
+
+def _station_setting(key):
+    return os.environ.get(key, STATION_PROFILE.get(key, CFG.get(key, "")))
+
+
+def _yandex_token():
+    if not (HUMAN4AI_TOKEN or HUMAN4AI_MCP_TOKEN):
+        runtime = os.environ.get("HUMAN4AI_VOICE_ENV_FILE") or STATION_PROFILE.get("HUMAN4AI_VOICE_ENV_FILE")
+        if runtime:
+            if not Path(runtime).is_absolute():
+                return ""
+            token = _read_private_settings(runtime, {"VOICE_YANDEX_TOKEN"}).get("VOICE_YANDEX_TOKEN", "")
+            return token if re.fullmatch(r"[A-Za-z0-9._~-]+", token) else ""
+    return _get("YANDEX_TOKEN")
+
+
+def _read_rooms(raw):
+    try:
+        rooms = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(rooms, dict):
+        return {}
+    return {device_id: room.strip() for device_id, room in rooms.items()
+            if device_id and isinstance(room, str) and room.strip()}
+
+
+YANDEX_TOKEN = _yandex_token()
+STATION_ID = _get("STATION_ID", "")
+STATION_DEFAULT = _station_setting("VOICE_STATION").strip()
+STATION_ROOMS = _read_rooms(_station_setting("VOICE_STATION_ROOMS"))
 DISCOVER_TIMEOUT = float(_get("STATION_DISCOVER_TIMEOUT", "4"))
 # Человеческие имена колонок: "device_id:имя, device_id:имя". Используются в
 # выводе `--devices` и как алиасы для `--device кухня`.
 STATION_NAMES = {}
-for _pair in _get("STATION_NAMES", "").split(","):
+for _pair in f'{_get("STATION_NAMES")},{_station_setting("VOICE_STATION_NAMES")}'.split(","):
     if ":" in _pair:
         _d, _n = (x.strip() for x in _pair.split(":", 1))
         if _d and _n:
@@ -292,13 +389,9 @@ def notify_station(text, device_id=None):
     return bool(token and _local_say(station, token, text))
 
 
-def use_mcp():
-    return bool(HUMAN4AI_MCP_TOKEN and (HUMAN4AI_MCP_URL or not HUMAN4AI_TOKEN))
-
-
 def _mcp_call(name, arguments):
     response = _S.post(
-        HUMAN4AI_MCP_URL or f"{HUMAN4AI_URL}/mcp",
+        _mcp_endpoint(),
         headers={"Authorization": f"Bearer {HUMAN4AI_MCP_TOKEN}"},
         json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
               "params": {"name": name, "arguments": arguments}},
@@ -387,7 +480,8 @@ def list_stations(timeout=DISCOVER_TIMEOUT):
             "platform": None,
             "source": "config",
         }
-        for device_id in STATION_NAMES
+        for device_id in dict.fromkeys([*STATION_NAMES, *STATION_ROOMS, STATION_DEFAULT])
+        if device_id
     }
     data = iot_devices()
     if data:
@@ -413,6 +507,7 @@ def list_stations(timeout=DISCOVER_TIMEOUT):
     for ent in by_id.values():
         ent["label"] = STATION_NAMES.get(ent["device_id"]) or ent.get("name") \
             or ent.get("platform") or ent["device_id"]
+        ent["room"] = STATION_ROOMS.get(ent["device_id"])
         out.append(ent)
     out.sort(key=lambda s: (s["label"].lower(), s["device_id"]))
     return out
@@ -424,14 +519,18 @@ def remote_stations():
         raise SystemExit("Для списка human4ai нужен HUMAN4AI_TOKEN или HUMAN4AI_MCP_TOKEN")
     try:
         if use_mcp():
-            labels = _mcp_call("queue_status", {})["stations"]
-            if not isinstance(labels, list) or any(not isinstance(label, str) or not label.strip() for label in labels):
-                raise ValueError("некорректный список")
-            return [{"label": label.strip()} for label in labels]
-        response = _S.get(f"{HUMAN4AI_URL}/api/voice/stations",
-                          headers={"x-token": HUMAN4AI_TOKEN}, timeout=30, allow_redirects=False)
-        response.raise_for_status()
-        stations = response.json()["stations"]
+            status = _mcp_call("queue_status", {})
+            stations = status.get("station_details")
+            if stations is None:
+                labels = status["stations"]
+                if not isinstance(labels, list) or any(not isinstance(label, str) or not label.strip() for label in labels):
+                    raise ValueError("некорректный список")
+                return [{"label": label.strip()} for label in labels]
+        else:
+            response = _S.get(f"{HUMAN4AI_URL}/api/voice/stations",
+                              headers={"x-token": HUMAN4AI_TOKEN}, timeout=30, allow_redirects=False)
+            response.raise_for_status()
+            stations = response.json()["stations"]
         if not isinstance(stations, list) or any(
             not isinstance(s, dict) or not isinstance(s.get("deviceId"), str)
             or not s["deviceId"] or not isinstance(s.get("label"), str)
@@ -446,23 +545,27 @@ def remote_stations():
 
 
 def resolve_device_arg(arg, timeout=DISCOVER_TIMEOUT):
-    """Номер соответствует списку human4ai, имена разрешаются однозначно."""
     arg = (arg or "").strip()
     if not arg:
         return None
-    if arg in STATION_NAMES and not arg.isdigit():
+
+    if not arg.isdigit() and (arg in STATION_NAMES or arg in STATION_ROOMS or arg == STATION_DEFAULT):
         return arg
-    if HUMAN4AI_TOKEN or HUMAN4AI_MCP_TOKEN:
+
+    has_remote = HUMAN4AI_TOKEN or HUMAN4AI_MCP_TOKEN
+    stations = None
+    if has_remote:
         try:
             stations = remote_stations()
         except SystemExit:
             if arg.isdigit():
                 raise
-            stations = [{"deviceId": s["device_id"], "label": s["label"]}
-                        for s in list_stations(timeout)]
-    else:
-        stations = [{"deviceId": s["device_id"], "label": s["label"]}
-                    for s in list_stations(timeout)]
+
+    local = None
+    if stations is None:
+        local = list_stations(timeout)
+        stations = [{"deviceId": s["device_id"], "label": s["label"]} for s in local]
+
     if arg.isdigit():
         idx = int(arg)
         if 1 <= idx <= len(stations):
@@ -474,33 +577,50 @@ def resolve_device_arg(arg, timeout=DISCOVER_TIMEOUT):
                 raise SystemExit("Имя неоднозначно; для выбора нужен HUMAN4AI_TOKEN и device_id")
             return label
         raise SystemExit(f"Нет колонки с номером {idx} (всего {len(stations)}). Список: alice-say --devices-online")
+
     low = arg.casefold()
-    if any(s.get("deviceId") == arg for s in stations) or arg in STATION_NAMES:
+    if any(s.get("deviceId") == arg for s in stations):
         return arg
-    matches = [s for s in stations if s["label"].casefold() == low]
+    matches = [s for s in stations if s["label"].strip().casefold() == low]
     if len(matches) > 1:
         raise SystemExit("Имя неоднозначно; укажите device_id из alice-say --devices-online")
     if matches:
         return matches[0].get("deviceId") or matches[0]["label"]
-    local_stations = list_stations(timeout)
-    if any(station["device_id"] == arg for station in local_stations):
+
+    # Имена из локального списка тоже имеют приоритет над названиями комнат.
+    if local is None:
+        local = list_stations(timeout)
+    if any(s["device_id"] == arg for s in local):
         return arg
-    local = {dev_id for dev_id, label in STATION_NAMES.items() if low == label.casefold()}
-    local.update(station["device_id"] for station in local_stations
-                 if station["label"].strip().casefold() == low)
-    if len(local) > 1:
+    local_names = {device_id for device_id, label in STATION_NAMES.items() if low == label.casefold()}
+    local_names.update(s["device_id"] for s in local if s["label"].strip().casefold() == low)
+    if len(local_names) > 1:
         raise SystemExit("Имя неоднозначно; укажите device_id")
-    if local:
-        return next(iter(local))
+    if local_names:
+        return next(iter(local_names))
+
+    rooms = {s["deviceId"]: s["room"] for s in stations
+             if s.get("deviceId") and isinstance(s.get("room"), str)}
+    rooms.update(STATION_ROOMS)
+    room_ids = {device_id for device_id, room in rooms.items() if room.strip().casefold() == low}
+    if len(room_ids) == 1:
+        return next(iter(room_ids))
+    if room_ids:
+        preferred = next((s.get("deviceId") for s in stations if s.get("preferred") is True), None)
+        default = STATION_DEFAULT or preferred or STATION_ID
+        if default in room_ids:
+            return default
+        raise SystemExit("Название комнаты неоднозначно; укажите имя колонки или device_id: "
+                         + ", ".join(sorted(room_ids)))
     raise SystemExit("Колонка не найдена; укажите device_id из списка alice-say --devices-online")
 
 
 def say_with_target(phrase, device=None):
     selector = device or _get("HUMAN4AI_STATION").strip()
-    target = resolve_device_arg(selector) if selector else None
+    target = resolve_device_arg(selector) if selector else STATION_DEFAULT or None
     if (HUMAN4AI_TOKEN or HUMAN4AI_MCP_TOKEN) and (not selector or _get("HUMAN4AI_ALSO_TELEGRAM") == "1"):
         return notify_human4ai(phrase, station=target)
-    if selector and use_mcp() and target not in STATION_NAMES:
+    if selector and use_mcp() and target not in STATION_NAMES and target not in STATION_ROOMS:
         local_ids = {station["device_id"] for station in list_stations()} if YANDEX_TOKEN else set()
         if target not in local_ids:
             return notify_human4ai(phrase, station=target)
@@ -513,15 +633,23 @@ def say_with_target(phrase, device=None):
 if __name__ == "__main__":
     import sys
     if sys.argv[1:] in (["--help"], ["-h"]):
-        print('alice-say [--device <номер|имя|device_id>] "текст"')
+        print('alice-say [--device <номер|имя|комната|device_id>] "текст"')
         print("alice-say --devices-online | --devices")
         sys.exit(0)
     if sys.argv[1:] == ["--devices-online"]:
-        stations = remote_stations()
+        if HUMAN4AI_TOKEN or HUMAN4AI_MCP_TOKEN:
+            stations = remote_stations()
+        else:
+            stations = [
+                {"deviceId": station["device_id"], "label": station["label"], "room": station.get("room")}
+                for station in list_stations()
+            ]
         print(f"=== Станции human4ai ({len(stations)}) ===")
         for i, station in enumerate(stations, 1):
             device_id = f" device_id={station['deviceId']}" if station.get("deviceId") else ""
-            print(f"  {i}) {station['label']}{device_id}")
+            room = STATION_ROOMS.get(station.get("deviceId")) or station.get("room")
+            room_label = f" · комната {room}" if isinstance(room, str) and room else ""
+            print(f"  {i}) {station['label']}{device_id}{room_label}")
         print("Доступность колонок не подтверждена; список может включать настройки.")
         sys.exit(0)
     if sys.argv[1:] == ["--devices"]:
@@ -533,7 +661,8 @@ if __name__ == "__main__":
         for i, s in enumerate(stations, 1):
             where = f"@ {s['host']}:{s['port']}" if s.get("host") else "(не в LAN)"
             number = f"{i}) " if not (HUMAN4AI_TOKEN or HUMAN4AI_MCP_TOKEN) else ""
-            print(f"  {number}{s['label']:24} device_id={s['device_id']} "
+            room = f" · комната {s['room']}" if s.get("room") else ""
+            print(f"  {number}{s['label']:24} device_id={s['device_id']}{room} "
                   f"platform={s.get('platform')} {where} [{s['source']}]")
         if not stations:
             print("  (колонок не найдено: нет в LAN и облако недоступно)")

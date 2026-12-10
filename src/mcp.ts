@@ -410,6 +410,13 @@ export function createMcpRouter(
 
       case 'queue_status': {
         const now = Date.now();
+        const stations = await voice.stations();
+        const stationDetails = stations.some((station) => station.room)
+          ? stations.map(({ deviceId, label, room }) => ({
+            deviceId, label, room,
+            preferred: deviceId === config.voice.station.trim() ? true : undefined,
+          }))
+          : undefined;
         return {
           pending: asks.store.voicePending().map((ask, index) => ({
             id: ask.id,
@@ -418,7 +425,8 @@ export function createMcpRouter(
             question: ask.question,
             waitingSec: Math.round((now - ask.createdAt) / 1000),
           })),
-          stations: (await voice.stations()).map((station) => station.label),
+          stations: stations.map((station) => station.label),
+          station_details: stationDetails,
         };
       }
 

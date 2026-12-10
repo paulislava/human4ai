@@ -19,6 +19,7 @@ export interface Station {
   platform: string;
   /** Человеческое имя: из VOICE_STATION_NAMES, иначе платформа. */
   label: string;
+  room?: string;
 }
 
 const CACHE_TTL_MS = 60_000;
@@ -28,10 +29,62 @@ let cache: { stations: Station[]; at: number } | null = null;
 function names(): Map<string, string> {
   const out = new Map<string, string>();
   for (const pair of config.voice.stationNames.split(',')) {
-    const [id, name] = pair.split(':');
-    if (id?.trim() && name?.trim()) out.set(id.trim(), name.trim());
+    const separator = pair.indexOf(':');
+    if (separator < 0) continue;
+    const id = pair.slice(0, separator).trim();
+    const name = pair.slice(separator + 1).trim();
+    if (id && name) out.set(id, name);
   }
   return out;
+}
+
+function rooms(): Map<string, string> {
+  const result = new Map<string, string>();
+  try {
+    const value: unknown = JSON.parse(config.voice.stationRooms);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return result;
+    for (const [id, room] of Object.entries(value)) {
+      if (id && typeof room === 'string' && room.trim()) result.set(id, room.trim());
+    }
+  } catch {
+    // Установки без списка комнат продолжают использовать имена колонок.
+  }
+  return result;
+}
+
+export function withStationMetadata<T extends Station>(list: T[]): T[] {
+  const labels = names();
+  const configuredRooms = rooms();
+  return list.map((station) => {
+    const room = configuredRooms.get(station.deviceId)
+      ?? (typeof station.room === 'string' ? station.room.trim() : '');
+    return {
+      ...station,
+      label: labels.get(station.deviceId) ?? station.label,
+      room: room || undefined,
+    };
+  });
+}
+
+/** Номер и частичное имя разбираются по списку на стороне проигрывателя. */
+export function exactStation<T extends Station>(list: T[], wanted: string): T | undefined {
+  const lower = wanted.toLowerCase();
+  const exact = list.find((station) => station.deviceId === wanted);
+  if (exact || /^\d+$/.test(wanted)) return exact;
+
+  const label = list.find((station) => station.label.toLowerCase() === lower);
+  if (label) return label;
+
+  const matches = new Map<string, T>();
+  for (const station of list) {
+    if (station.room?.toLowerCase() === lower && !matches.has(station.deviceId)) {
+      matches.set(station.deviceId, station);
+    }
+  }
+  const preferred = matches.get(config.voice.station.trim());
+  if (preferred || matches.size < 2) return preferred ?? matches.values().next().value;
+
+  throw new Error(`Название комнаты «${wanted}» неоднозначно. Укажите имя колонки или device_id: ${[...matches.keys()].join(', ')}`);
 }
 
 /** «device_id:host:port:platform:имя, …» — если прокси не умеет /_stations. */
@@ -89,9 +142,7 @@ export async function stations(force = false): Promise<Station[]> {
     merged.set(station.deviceId, station); // конфиг перекрывает прокси
   }
 
-  const labels = names();
-  const list = [...merged.values()]
-    .map((s) => ({ ...s, label: labels.get(s.deviceId) ?? s.label }))
+  const list = withStationMetadata([...merged.values()])
     .sort((a, b) => a.label.localeCompare(b.label) || a.deviceId.localeCompare(b.deviceId));
 
   cache = { stations: list, at: Date.now() };
@@ -108,8 +159,11 @@ export async function resolveStation(target?: string | null): Promise<Station> {
     throw new Error('колонок не видно: проверь lan-proxy на домашнем ПК');
   }
 
-  const wanted = (target ?? '').trim() || config.voice.station;
+  const wanted = (target ?? '').trim() || config.voice.station.trim();
   if (!wanted) return list[0];
+
+  const exact = exactStation(list, wanted);
+  if (exact) return exact;
 
   if (/^\d+$/.test(wanted)) {
     const station = list[Number(wanted) - 1];
@@ -118,9 +172,6 @@ export async function resolveStation(target?: string | null): Promise<Station> {
   }
 
   const low = wanted.toLowerCase();
-  const exact = list.find((s) => s.deviceId === wanted || s.label.toLowerCase() === low);
-  if (exact) return exact;
-
   const partial = list.find((s) => s.label.toLowerCase().includes(low));
   if (partial) return partial;
 

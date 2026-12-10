@@ -91,6 +91,8 @@ export const config = {
     agentAddressForm: process.env.VOICE_AGENT_ADDRESS_FORM?.trim() || process.env.VOICE_AGENT_NAME?.trim() || '',
     /** Подписи колонок: «device_id:имя, device_id:имя». */
     stationNames: process.env.VOICE_STATION_NAMES ?? '',
+    /** Названия комнат по device_id. */
+    stationRooms: process.env.VOICE_STATION_ROOMS ?? '',
     /** Статический список станций: «device_id:host:port:platform:имя, …». */
     stations: process.env.VOICE_STATIONS ?? '',
     /** Прокси в домашнюю локалку: http://user:pass@host:port. */

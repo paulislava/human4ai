@@ -1,13 +1,13 @@
 import { config } from '../config';
 import { say } from './glagol';
-import { resolveStation, Station, stations } from './stations';
+import { exactStation, resolveStation, Station, stations, withStationMetadata } from './stations';
 import { BridgeCallError } from '../bridge/server';
 import { BridgeStation } from '../bridge/protocol';
 
 interface VoiceBridge {
   hasCapability(capability: string): boolean;
   stations(): BridgeStation[];
-  call(method: string, params: unknown): Promise<unknown>;
+  call(method: string, params: unknown, options?: { clientId: string }): Promise<unknown>;
 }
 
 /**
@@ -25,9 +25,19 @@ export class VoiceService {
   }
 
   async stations(): Promise<Station[]> {
-    const remote = this.bridge?.stations() ?? [];
-    if (remote.length) return remote.map(({ clientId: _clientId, ...station }) => station);
-    return stations();
+    const remote = this.bridgeStations();
+    if (!remote.length) return stations();
+    const byId = new Map<string, Station>();
+    for (const { clientId: _clientId, ...station } of remote) {
+      const prior = byId.get(station.deviceId);
+      if (!prior) byId.set(station.deviceId, station);
+      else if (!prior.room && station.room) prior.room = station.room;
+    }
+    return [...byId.values()];
+  }
+
+  private bridgeStations(): BridgeStation[] {
+    return withStationMetadata(this.bridge?.stations() ?? []);
   }
 
   /** Фраза для колонки: обращение и вопрос или варианты ответа. */
@@ -76,12 +86,20 @@ export class VoiceService {
    */
   async speak(text: string, target?: string | null): Promise<{ ok: boolean; detail: string }> {
     const cleaned = clean(text);
+    let selector = target?.trim() || config.voice.station.trim() || null;
     if (this.bridge?.hasCapability('voice')) {
+      let match: BridgeStation | undefined;
+      try {
+        if (selector) match = exactStation(this.bridgeStations(), selector);
+      } catch (error) {
+        return { ok: false, detail: (error as Error).message };
+      }
+      selector = match?.deviceId ?? selector;
       try {
         const result = await this.bridge.call('voice.say', {
           text: cleaned,
-          station: target?.trim() || config.voice.station.trim() || null,
-        }) as { station: string; clientId?: string };
+          station: selector,
+        }, match && { clientId: match.clientId }) as { station: string; clientId?: string };
         return { ok: true, detail: `${result.station}${result.clientId ? ` via ${result.clientId}` : ''}` };
       } catch (error) {
         const bridgeError = error as BridgeCallError;
@@ -97,7 +115,7 @@ export class VoiceService {
     if (!config.voice.yandexToken) return { ok: false, detail: 'VOICE_YANDEX_TOKEN не задан' };
 
     try {
-      const station = await resolveStation(target);
+      const station = await resolveStation(selector);
       await say(station, cleaned);
       return { ok: true, detail: station.label };
     } catch (error) {

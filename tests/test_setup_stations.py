@@ -1,0 +1,100 @@
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/setup-stations.py'
+spec = importlib.util.spec_from_file_location('setup_stations', SCRIPT)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+class StationSetupTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = Path(self.tmp.name) / '.env'
+        self.env.write_text('VOICE_YANDEX_TOKEN=secret-token\nVOICE_STATION_NAMES=id1:Моя колонка\nOTHER=keep\n', encoding='utf-8')
+
+    def test_list_uses_room_ids_deduplicates_and_aliases(self):
+        data = {'rooms': [{'id': 'r1', 'name': 'Кухня'}], 'devices': [
+            {'name': 'Станция', 'room': 'r1', 'quasar_info': {'device_id': 'id1', 'platform': 'speaker'}},
+            {'name': 'Станция', 'room': 'r1', 'quasar_info': {'device_id': 'id1', 'platform': 'speaker'}},
+            {'name': 'Лампа', 'id': 'other'}]}
+        with patch.object(module, 'request_json', return_value=(200, data)):
+            result = module.discover(self.env)
+        self.assertEqual(result, [{'deviceId': 'id1', 'label': 'Моя колонка', 'name': 'Станция', 'room': 'Кухня'}])
+        self.assertNotIn('secret-token', json.dumps(result, ensure_ascii=False))
+
+    def test_fallback_merges_iot_room_and_choose_preserves_settings(self):
+        iot = {'rooms': [{'id': 'r1', 'name': 'Кухня'}], 'devices': [{'id': 'iot-id', 'name': 'Станция', 'room': 'r1'}]}
+        quasar = {'devices': [{'id': 'iot-id', 'name': 'Станция', 'quasar_info': {'device_id': 'id1', 'platform': 'speaker'}}, {'quasar_info': {'device_id': 'id2', 'platform': 'speaker'}, 'name': 'Другая'}]}
+        with patch.object(module, 'request_json', side_effect=[(200, iot), (200, quasar)]):
+            stations = module.discover(self.env)
+        self.assertEqual(next(item for item in stations if item['deviceId'] == 'id1')['room'], 'Кухня')
+        module.choose(self.env, 'id1', stations)
+        text = self.env.read_text(encoding='utf-8')
+        self.assertIn('VOICE_STATION=id1\n', text)
+        self.assertIn('VOICE_STATION_NAMES=id1:Моя колонка\n', text)
+        self.assertIn('OTHER=keep\n', text)
+        rooms = next(line.partition('=')[2] for line in text.splitlines() if line.startswith('VOICE_STATION_ROOMS='))
+        self.assertEqual(json.loads(rooms), {'id1': 'Кухня'})
+        self.assertEqual(os.stat(self.env).st_mode & 0o777, 0o600)
+        before = self.env.read_bytes()
+        with self.assertRaises(ValueError):
+            module.choose(self.env, 'Моя колонка', stations)
+        self.assertEqual(self.env.read_bytes(), before)
+
+
+    def test_room_membership_null_rooms_and_safe_dotenv_json(self):
+        data = {'rooms': [{'id': 'r', 'name': 'Комната #1', 'devices': ['iot-id']}],
+                'devices': [{'id': 'iot-id', 'name': 'Станция', 'quasar_info': {'device_id': 'id1', 'platform': 'speaker'}}]}
+        with patch.object(module, 'request_json', return_value=(200, data)):
+            stations = module.discover(self.env)
+        self.assertEqual(stations[0]['room'], 'Комната #1')
+        module.choose(self.env, 'id1', stations)
+        line = next(line for line in self.env.read_text(encoding='utf-8').splitlines() if line.startswith('VOICE_STATION_ROOMS='))
+        self.assertNotIn('#', line)
+        self.assertEqual(json.loads(line.partition('=')[2]), {'id1': 'Комната #1'})
+        data['rooms'] = None
+        with patch.object(module, 'request_json', return_value=(200, data)):
+            self.assertEqual(module.discover(self.env)[0]['room'], '')
+
+    def test_room_serialization_avoids_dotenv_and_compose_expansion(self):
+        name = 'Комната #1 ${HOME}\u2028следующая строка'
+        module.choose(self.env, 'id1', [{'deviceId': 'id1', 'room': name}])
+        line = next(line for line in self.env.read_text(encoding='utf-8').splitlines()
+                    if line.startswith('VOICE_STATION_ROOMS='))
+        self.assertNotIn('$', line)
+        self.assertNotIn('#', line)
+        self.assertEqual(json.loads(line.partition('=')[2]), {'id1': name})
+
+    def test_rejects_unsafe_device_id_and_redirect(self):
+        data = {'devices': [{'quasar_info': {'device_id': 'id\nOTHER=bad', 'platform': 'speaker'}}]}
+        with patch.object(module, 'request_json', return_value=(200, data)):
+            self.assertEqual(module.discover(self.env), [])
+        with self.assertRaises(ValueError):
+            module.choose(self.env, 'id\nOTHER=bad', [{'deviceId': 'id\nOTHER=bad', 'room': ''}])
+        redirect = module.NoRedirect()
+        self.assertIsNone(redirect.redirect_request(None, None, 302, '', {}, 'https://example.com'))
+
+
+    def test_excludes_hub_even_when_quasar_omits_type(self):
+        iot = {'devices': [
+            {'id': 'hub', 'type': 'devices.types.hub.yandex.saturn', 'quasar_info': {'device_id': 'hub-id', 'platform': 'saturn'}},
+            {'id': 'speaker', 'type': 'devices.types.smart_speaker.yandex.station', 'name': 'Станция', 'quasar_info': {'device_id': 'speaker-id', 'platform': 'station'}},
+        ]}
+        quasar = {'devices': [
+            {'id': 'hub', 'quasar_info': {'device_id': 'hub-id', 'platform': 'saturn'}},
+            {'id': 'unknown', 'quasar_info': {'device_id': 'unknown-id', 'platform': 'speaker'}},
+        ]}
+        with patch.object(module, 'request_json', side_effect=[(200, iot), (200, quasar)]):
+            result = module.discover(self.env)
+        self.assertEqual({item['deviceId'] for item in result}, {'speaker-id', 'unknown-id'})
+
+
+if __name__ == '__main__':
+    unittest.main()

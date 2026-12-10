@@ -825,6 +825,36 @@ describe('MCP', () => {
     ]);
   });
 
+  it('queue_status сохраняет прежние имена и передаёт комнаты и колонку по умолчанию', async () => {
+    const setup = makeSetup();
+    const previous = config.voice.station;
+    config.voice.station = 'office-speaker';
+    jest.spyOn(setup.voice, 'stations').mockResolvedValue([
+      {
+        deviceId: 'office-speaker', label: 'Мини', room: 'Кабинет',
+        host: '192.0.2.10', port: 1961, platform: 'yandexmini',
+      },
+      {
+        deviceId: 'hall-speaker', label: 'Миди',
+        host: '192.0.2.20', port: 1961, platform: 'yandexmidi',
+      },
+    ]);
+
+    try {
+      const res = await callJson(makeApp(setup), 'POST', '/mcp', rpc('tools/call', { name: 'queue_status' }), auth);
+      expect(res.body.result.structuredContent).toEqual({
+        pending: [],
+        stations: ['Мини', 'Миди'],
+        station_details: [
+          { deviceId: 'office-speaker', label: 'Мини', room: 'Кабинет', preferred: true },
+          { deviceId: 'hall-speaker', label: 'Миди' },
+        ],
+      });
+    } finally {
+      config.voice.station = previous;
+    }
+  });
+
   it('cancel_ask снимает вопрос с очереди', async () => {
     const setup = makeSetup();
     const app = makeApp(setup);

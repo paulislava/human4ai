@@ -19,7 +19,13 @@ class NpmSetupTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(trace, ['npm ci', 'npm pack', 'npm install archive', 'new --status', 'new --stop', 'codex mcp add'])
 
-    def run_setup(self, *, use_checkout):
+    def test_npm_voice_discovery_keeps_the_selected_station(self):
+        result, trace = self.run_setup(use_checkout=False, with_voice=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(trace[:3], ['discover', 'selected station-2', 'stations discovered'])
+        self.assertIn('standalone CLI config', trace)
+
+    def run_setup(self, *, use_checkout, with_voice=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             state = root / 'state'
@@ -41,11 +47,25 @@ class NpmSetupTests(unittest.TestCase):
             (root / 'src/index.ts').write_text('fixture checkout')
             archive = root / 'manual.tgz'
             archive.touch()
-            (cli / 'install-cli.sh').write_text('exit 0\n')
+            if with_voice:
+                (state / '.env').write_text('VOICE_YANDEX_TOKEN=fixture\nVOICE_STATION=station-2\n')
+            (cli / 'install-cli.sh').write_text('''if grep -q '^VOICE_YANDEX_TOKEN=' "$HUMAN4AI_HOME/.env"; then
+  [ "$1" = "--station-config=$HUMAN4AI_HOME/.env" ] || exit 2
+  [ "$2" = "--voice-env-file=$HUMAN4AI_HOME/.env" ] || exit 3
+  grep -q '^VOICE_STATION=station-2$' "$HUMAN4AI_HOME/.env" && echo 'selected station-2' >> "$TRACE"
+  grep -q '^VOICE_STATIONS=station-1:127.0.0.1:1961:speaker$' "$HUMAN4AI_HOME/.env" && echo 'stations discovered' >> "$TRACE"
+  echo 'standalone CLI config' >> "$TRACE"
+fi
+''')
             old.write_text('#!/bin/sh\nprintf "old %s\\n" "$*" >> "$TRACE"\n')
             old.chmod(0o700)
             for tool, body in {
-                'node': 'exit 0',
+                'node': '''case "$1" in
+*/find-stations.mjs)
+  echo discover >> "$TRACE"
+  printf '%s\n' 'VOICE_STATIONS=station-1:127.0.0.1:1961:speaker' 'VOICE_STATION=station-1' ;;
+esac
+exit 0''',
                 'npm': '''case "$1" in
   ci)
     [ -f "$3/src/index.ts" ] || exit 5

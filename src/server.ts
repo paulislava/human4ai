@@ -69,7 +69,11 @@ export function createServer(
 
   /** Колонки, которые видно из домашней локалки — для диагностики. */
   app.get('/api/voice/stations', authenticate, async (_req, res) => {
-    res.json({ stations: await voice.stations() });
+    const stations = (await voice.stations()).map((station) => ({
+      ...station,
+      ...(station.room && station.deviceId === config.voice.station.trim() ? { preferred: true } : {}),
+    }));
+    res.json({ stations });
   });
 
   /** Проверка озвучки: произнести фразу на колонке. */

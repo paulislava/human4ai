@@ -14,7 +14,7 @@ $Utf8 = New-Object System.Text.UTF8Encoding $false
 $Config = [ordered]@{}
 $allowedKeys = @(
   'HUMAN4AI_URL', 'HUMAN4AI_VOICE_CLIENT_TOKEN', 'HUMAN4AI_CLIENT_ID',
-  'VOICE_YANDEX_TOKEN', 'VOICE_STATION', 'VOICE_STATION_NAMES', 'VOICE_STATIONS'
+  'VOICE_YANDEX_TOKEN', 'VOICE_STATION', 'VOICE_STATION_NAMES', 'VOICE_STATION_ROOMS', 'VOICE_STATIONS'
 )
 $source = Get-Item -LiteralPath $ConfigFile
 if ($source.PSIsContainer -or ($source.Attributes -band [IO.FileAttributes]::ReparsePoint)) {

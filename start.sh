@@ -41,6 +41,7 @@ SKIP_SERVICE=0
 SKIP_STATIONS=0
 REBUILD=0
 ONLY_AGENTS=0
+STATION_CONFIG=""
 PORT=""
 PUBLIC_URL=""
 TELEGRAM_TOKEN=""
@@ -68,6 +69,7 @@ for arg in "$@"; do
     --skip-service) SKIP_SERVICE=1 ;;
     --skip-stations) SKIP_STATIONS=1 ;;
     --only-agents) ONLY_AGENTS=1 ;;
+    --station-config=*) STATION_CONFIG="${arg#*=}" ;;
     --mcp-token=*) MCP_TOKEN_ARG="${arg#*=}" ;;
     --agents=*) AGENTS_ARG="${arg#*=}" ;;
     --rebuild) REBUILD=1 ;;
@@ -555,7 +557,15 @@ if [ "$SKIP_MCP" = "0" ]; then
     exit 1
   fi
   MCP_URL="${BASE_URL%/}/mcp"
-  bash "$ROOT/plugins/human4ai-control/scripts/install-cli.sh"
+  if [ "$ONLY_AGENTS" = "0" ] && [ -z "$STATION_CONFIG" ]; then
+    STATION_CONFIG="$ENV_FILE"
+  fi
+  if [ -n "$STATION_CONFIG" ]; then
+    bash "$ROOT/plugins/human4ai-control/scripts/install-cli.sh" \
+      --station-config="$STATION_CONFIG" --station-mcp-url="$MCP_URL"
+  else
+    bash "$ROOT/plugins/human4ai-control/scripts/install-cli.sh"
+  fi
   export_connection_to_profile "$MCP_TOKEN" "$MCP_URL"
   agents=0
 

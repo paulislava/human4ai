@@ -77,7 +77,17 @@ save_setting TELEGRAM_CHAT_ID "$chat_id"
 save_setting VOICE_AGENT_NAME "$agent_name"
 save_setting VOICE_AGENT_ADDRESS_FORM "$address_form"
 
-bash "$root/plugins/human4ai-control/scripts/install-cli.sh"
+if grep -q '^VOICE_YANDEX_TOKEN=.' "$config" && ! grep -q '^VOICE_STATIONS=.' "$config"; then
+  if found="$(node "$root/scripts/find-stations.mjs" --env)"; then
+    while IFS= read -r line; do
+      case "$line" in
+        VOICE_STATIONS=*) save_setting VOICE_STATIONS "${line#*=}" ;;
+      esac
+    done <<< "$found"
+  fi
+fi
+bash "$root/plugins/human4ai-control/scripts/install-cli.sh" \
+  --station-config="$config" --voice-env-file="$config"
 runtime="$state/npm-runtime"
 previous="$runtime/node_modules/.bin/human4ai-mcp"
 if [ -s "$runtime/current" ]; then

@@ -1,5 +1,6 @@
 from pathlib import Path
 import os
+import json
 import plistlib
 import pwd
 import subprocess
@@ -25,6 +26,7 @@ class BridgeSetupTests(unittest.TestCase):
             'VOICE_STATIONS=foreign:10.5.0.2:1961:yandexstation:foreign\n'
             'VOICE_STATION=living-room\n'
             'VOICE_STATION_NAMES=living-room:гостиная\n'
+            "VOICE_STATION_ROOMS='{\"living-room\":\"Гостиная #1\"}'\n"
             'TELEGRAM_CAPTCHA_BOT_TOKEN=fixture-telegram\n'
             'MCP_TOKEN=fixture-mcp\n',
             encoding="utf-8",
@@ -52,6 +54,7 @@ class BridgeSetupTests(unittest.TestCase):
         self.assertIn(original.split("\n", 1)[1], first_server)
         self.assertEqual(client["HUMAN4AI_URL"], "https://human4ai.example")
         self.assertEqual(client["VOICE_YANDEX_TOKEN"], "fixture-yandex-token")
+        self.assertEqual(json.loads(client["VOICE_STATION_ROOMS"]), {"living-room": "Гостиная #1"})
         self.assertNotIn("VOICE_STATIONS", client)
         self.assertNotIn("MCP_TOKEN", client)
         self.assertEqual(self.client.stat().st_mode & 0o777, 0o600)

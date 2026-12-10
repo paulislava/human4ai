@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 TOKEN_NAME = "VOICE_CLIENT_TOKENS"
 CONFIG_KEYS = (
     "HUMAN4AI_URL", "HUMAN4AI_VOICE_CLIENT_TOKEN", "HUMAN4AI_CLIENT_ID",
-    "VOICE_YANDEX_TOKEN", "VOICE_STATION", "VOICE_STATION_NAMES", "VOICE_STATIONS",
+    "VOICE_YANDEX_TOKEN", "VOICE_STATION", "VOICE_STATION_NAMES", "VOICE_STATION_ROOMS", "VOICE_STATIONS",
 )
 
 
@@ -72,6 +72,11 @@ def atomic_write(path, text):
 
 
 def serialize_env(values):
+    # Экранируем символ комментария внутри JSON для dotenv и Windows.
+    values = {
+        key: value.replace("#", r"\u0023") if key == "VOICE_STATION_ROOMS" else value
+        for key, value in values.items()
+    }
     for value in values.values():
         if "\n" in value or "\r" in value or "#" in value or value.startswith(("'", '"')):
             raise ValueError("В конфигурации голосового моста есть неподдерживаемое значение")
@@ -131,7 +136,7 @@ def prepare(server, output, endpoint, name, same_host=False):
             "HUMAN4AI_CLIENT_ID": name,
             "VOICE_YANDEX_TOKEN": yandex,
         }
-        for key in ("VOICE_STATION", "VOICE_STATION_NAMES", "VOICE_STATIONS"):
+        for key in ("VOICE_STATION", "VOICE_STATION_NAMES", "VOICE_STATION_ROOMS", "VOICE_STATIONS"):
             if values.get(key) and (key != "VOICE_STATIONS" or same_host):
                 config[key] = values[key]
         encoded = serialize_env(config)

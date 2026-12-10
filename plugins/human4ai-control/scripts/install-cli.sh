@@ -4,6 +4,26 @@ set -euo pipefail
 source_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 bin_dir="${HUMAN4AI_BIN_DIR:-$HOME/.local/bin}"
 runtime_dir="${HUMAN4AI_CLI_DIR:-$HOME/.local/share/human4ai-control}"
+station_config=""
+station_mcp_url=""
+voice_env_file=""
+for arg in "$@"; do
+  case "$arg" in
+    --station-config=*) station_config="${arg#*=}" ;;
+    --station-mcp-url=*) station_mcp_url="${arg#*=}" ;;
+    --voice-env-file=*) voice_env_file="${arg#*=}" ;;
+    *) printf '%s\n' 'Неизвестный аргумент установщика CLI.' >&2; exit 1 ;;
+  esac
+done
+for value in "$station_mcp_url" "$voice_env_file"; do
+  case "$value" in
+    *$'\n'*|*$'\r'*) printf '%s\n' 'Адрес настроек должен занимать одну строку.' >&2; exit 1 ;;
+  esac
+done
+if [[ -n "$station_config" && ! -r "$station_config" ]]; then
+  printf '%s\n' 'Не удалось прочитать настройки колонок.' >&2
+  exit 1
+fi
 python="$(command -v python3)" || { echo "Для alice-say нужен python3" >&2; exit 1; }
 node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 18 ? 1 : 0)' ||
   { echo "Для ожидания CI нужен Node.js 18+" >&2; exit 1; }
@@ -67,5 +87,19 @@ if [[ "$bin_dir" == "$HOME/.local/bin" ]]; then
     bash_login="$HOME/.bash_login"
   fi
   add_path "$bash_login"
+fi
+if [[ -n "$station_config" ]] && grep -q '^VOICE_STATION=.' "$station_config"; then
+  profile_dir="${XDG_CONFIG_HOME:-$HOME/.config}/human4ai"
+  mkdir -p "$profile_dir"
+  tmp_profile="$(mktemp "$profile_dir/.stations.XXXXXX")"
+  awk '/^VOICE_STATION(_NAMES|_ROOMS)?=/' "$station_config" > "$tmp_profile"
+  if [[ -n "$station_mcp_url" ]]; then
+    printf 'HUMAN4AI_VOICE_MCP_URL=%s\n' "$station_mcp_url" >> "$tmp_profile"
+  fi
+  if [[ -n "$voice_env_file" ]]; then
+    printf 'HUMAN4AI_VOICE_ENV_FILE=%s\n' "$voice_env_file" >> "$tmp_profile"
+  fi
+  chmod 600 "$tmp_profile"
+  mv "$tmp_profile" "$profile_dir/stations.env"
 fi
 printf 'Команды Human4AI установлены в %s\n' "$bin_dir"
