@@ -4,6 +4,49 @@
 домашней сети. Он не открывает входящих портов: одно WSS-соединение идёт к
 `https://human4ai.paulislava.space/api/bridge`.
 
+## Системная служба
+
+Выберите машину в той же локальной сети, что и колонки. Если сервер
+Human4AI и колонки находятся в одной сети, можно использовать машину
+с сервером. Для удалённого сервера мосту нужен публичный адрес HTTPS.
+
+Сначала на машине с сервером подготовьте отдельную конфигурацию моста.
+Команда добавляет токен моста в `VOICE_CLIENT_TOKENS` серверного `.env`
+и сохраняет только нужные мосту данные в закрытом файле. После изменения
+токенов перезапустите сервер Human4AI.
+
+```bash
+python3 client/prepare-bridge.py --server-env .env \
+  --server-url 'https://human4ai.example' --output "$HOME/.config/human4ai/bridge.env"
+```
+
+Для каждой машины используйте отдельный файл. Повторный запуск с тем же файлом
+сохраняет идентификатор моста. При необходимости задайте его явно через
+`--client-id`.
+
+Передайте на машину моста только созданный файл, сохранив частный доступ.
+На этой машине из каталога репозитория запустите:
+
+```bash
+bash client/install-service.sh --config "$HOME/.config/human4ai/bridge.env"
+```
+
+Для macOS устанавливается LaunchDaemon
+`space.paulislava.human4ai-voice-bridge`, для Linux — системная служба
+`human4ai-voice-bridge.service`. Нужны Node.js 22+, npm, Python 3 и
+права установки системной службы. Для проверки конфигурации без изменений
+добавьте `--dry-run`. Если адреса колонок не заданы, установщик попробует
+найти их по mDNS в сети моста.
+
+Для Windows нужны Node.js 22+, NSSM и PowerShell администратора.
+
+```powershell
+powershell -File client/install-windows.ps1 -ConfigFile C:\path\to\bridge.env
+```
+
+Автозапуск Windows использует службу `human4ai-voice-bridge` под
+`LocalService`. Добавьте `-ValidateOnly` для проверки конфигурации без установки.
+
 Основной runtime работает на Raspberry Pi `PaulIslavaTV`; Windows-вариант
 сохранён для отката.
 

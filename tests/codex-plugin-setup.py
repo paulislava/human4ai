@@ -22,6 +22,15 @@ EXPECTED = {
     'human4ai-control:human4ai-mcp': ('Подключение можно начать из чата',),
 }
 received = Queue()
+QUESTION = {
+    'id': 'setup_mode',
+    'header': 'Human4AI',
+    'question': 'Хотите начать настройку?',
+    'options': [
+        {'label': 'Да', 'description': 'Начать настройку с нуля.'},
+        {'label': 'Нет', 'description': 'Подключить к серверу.'},
+    ],
+}
 
 
 class ModelStub(BaseHTTPRequestHandler):
@@ -32,12 +41,51 @@ class ModelStub(BaseHTTPRequestHandler):
         if self.path == '/mcp':
             self.send_error(401)
             return
-        received.put(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+        prompt = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        received.put(prompt)
+        install_requested = any(
+            block.get('text') == 'Установи плагин https://github.com/paulislava/human4ai'
+            for item in prompt['input'] if item.get('role') == 'user'
+            for block in item.get('content', [])
+        )
+        if install_requested:
+            answer = next((item for item in prompt['input']
+                           if item.get('type') == 'function_call_output'
+                           and item.get('call_id') == 'call_setup'), None)
+            if answer is None:
+                item = {
+                    'type': 'function_call', 'id': 'fc_setup', 'call_id': 'call_setup',
+                    'name': 'request_user_input',
+                    'arguments': json.dumps({'questions': [QUESTION]}, ensure_ascii=False),
+                    'status': 'completed',
+                }
+            else:
+                item = {
+                    'type': 'message', 'id': 'msg_setup', 'role': 'assistant',
+                    'status': 'completed', 'content': [{'type': 'output_text', 'text': 'Выбор принят.'}],
+                }
+            self.respond_with_item(item)
+            return
         self.send_response(400)
         self.send_header('Content-Type', 'application/json')
         self.end_headers()
         self.wfile.write(b'{"error":{"message":"Test completed after skill injection","type":"invalid_request_error"}}')
 
+
+    def respond_with_item(self, item):
+        response = {'id': 'resp_' + item['id'], 'object': 'response',
+                    'model': 'gpt-5.4', 'created_at': 0, 'output': [], 'status': 'in_progress'}
+        events = [
+            ('response.created', {'response': response}),
+            ('response.output_item.added', {'output_index': 0, 'item': item}),
+            ('response.output_item.done', {'output_index': 0, 'item': item}),
+            ('response.completed', {'response': {**response, 'status': 'completed', 'output': [item]}}),
+        ]
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+        for event, data in events:
+            self.wfile.write(('event: ' + event + '\ndata: ' + json.dumps({'type': event, **data}) + '\n\n').encode())
 
 def request(process, request_id, method, params):
     process.stdin.write(json.dumps({'id': request_id, 'method': method, 'params': params}) + '\n')
@@ -84,7 +132,8 @@ with tempfile.TemporaryDirectory() as temporary:
                           env=env, cwd=project, text=True,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
             try:
-                request(process, 1, 'initialize', {'clientInfo': {'name': 'human4ai-test', 'version': '1'}})
+                request(process, 1, 'initialize', {'clientInfo': {'name': 'human4ai-test', 'version': '1'},
+                         'capabilities': {'experimentalApi': True}})
                 process.stdin.write('{"method":"initialized"}\n')
                 process.stdin.flush()
                 result = request(process, 2, 'skills/list', {'cwds': [str(project)], 'forceReload': True})
@@ -96,27 +145,54 @@ with tempfile.TemporaryDirectory() as temporary:
                 missing = EXPECTED.keys() - installed.keys()
                 if missing:
                     raise SystemExit('Навыки плагина недоступны в Codex: ' + ', '.join(sorted(missing)))
-                for index, (name, markers) in enumerate(EXPECTED.items()):
+                cases = [
+                    ('human4ai-control:human4ai-setup', 'Да'),
+                    ('human4ai-control:human4ai-setup', 'Нет'),
+                    ('human4ai-control:human4ai-mcp', None),
+                ]
+                for index, (name, choice) in enumerate(cases):
+                    markers = EXPECTED[name]
                     thread = request(process, 10 + index * 2, 'thread/start',
                                      {'cwd': str(project), 'ephemeral': True, 'model': 'gpt-5.4'})
                     message = ('Установи плагин https://github.com/paulislava/human4ai'
                                if name.endswith(':human4ai-setup') else 'Подключи меня к работающему Human4AI')
                     request(process, 11 + index * 2, 'turn/start', {
                         'threadId': thread['thread']['id'],
+                        **({'collaborationMode': {'mode': 'plan', 'settings': {'model': 'gpt-5.4'}}} if choice else {}),
                         'input': [
                             {'type': 'text', 'text': message, 'text_elements': []},
                             {'type': 'skill', 'name': name, 'path': installed[name]['path']},
                         ],
                     })
+                    choices = Queue()
+
                     def drain_turn_events():
                         for response in process.stdout:
                             data = json.loads(response)
+                            if data.get('method') == 'item/tool/requestUserInput':
+                                choices.put(data)
+                                process.stdin.write(json.dumps({
+                                    'id': data['id'],
+                                    'result': {'answers': {'setup_mode': {'answers': [choice]}}},
+                                }) + '\n')
+                                process.stdin.flush()
                             if data.get('method') == 'turn/completed':
                                 return
                     events = threading.Thread(target=drain_turn_events, daemon=True)
                     events.start()
                     prompt = received.get(timeout=15)
-                    events.join(timeout=4)
+                    if choice:
+                        native_prompt = choices.get(timeout=15)
+                        questions = native_prompt['params']['questions']
+                        assert len(questions) == 1, native_prompt
+                        assert {key: questions[0][key] for key in QUESTION} == QUESTION, native_prompt
+                        continuation = received.get(timeout=15)
+                        result = next(item['output'] for item in continuation['input']
+                                      if item.get('type') == 'function_call_output'
+                                      and item.get('call_id') == 'call_setup')
+                        assert json.loads(result)['answers']['setup_mode']['answers'] == [choice]
+                        print('Встроенный выбор Codex:', choice)
+                    events.join(timeout=15)
                     assert not events.is_alive(), 'Test turn did not finish'
                     payload = json.dumps(prompt, ensure_ascii=False)
                     missing_markers = [marker for marker in markers if marker not in payload]

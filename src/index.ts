@@ -1,3 +1,5 @@
+import { createServer as createHttpServer, IncomingMessage, ServerResponse } from 'node:http';
+import { RequestHandler } from 'express';
 import { AskService, AskStore } from './asks';
 import { config } from './config';
 import { TaskStore } from './db';
@@ -7,64 +9,77 @@ import { TelegramClient } from './telegram';
 import { VoiceService } from './voice/voice.service';
 import { BridgeServer } from './bridge/server';
 
-function main(): void {
-  const store = new TaskStore();
-  const telegram = new TelegramClient();
-  const bridge = new BridgeServer(config.bridge.tokens);
-  const orchestrator = new CaptchaOrchestrator(store, telegram);
-
-  // Запросы секретов живут на той же базе и том же боте, что капча.
-  const askStore = new AskStore(store.db);
-  // Голосовой канал: тот же вопрос, но озвучивается на колонке, а ответ приходит
-  // из навыка Алисы.
-  const voice = new VoiceService(bridge);
-  const askService = new AskService(askStore, telegram, config.defaultTimeoutMs, voice);
-
-  telegram.startPolling(
-    ({ replyToMessageId, messageId, text }) => {
-      // Один поллер на два вида задач: сначала пробуем вопрос человеку, потом
-      // капчу. Разбирается по reply_to_message, поэтому перепутать нельзя.
-      if (askService.handleReply(replyToMessageId, text, messageId)) {
-        return;
-      }
-      orchestrator.handleTelegramReply(replyToMessageId, text, messageId);
-    },
-    ({ pollId, optionIds }) => {
-      askService.handlePollAnswer(pollId, optionIds);
-    },
-  );
-
-  const server = createServer(
-    store,
-    orchestrator,
-    { store: askStore, service: askService },
-    voice,
-  ).listen(config.port, () => {
-    console.log(`human4ai слушает :${config.port}`);
-    console.log(`Доступные решатели: ${orchestrator.availableSolvers().join(', ') || 'нет'}`);
-    console.log(`Вопросы в Telegram: ${askService.isAvailable() ? 'доступны' : 'нет Telegram'}`);
-    console.log(
-      `Вопросы голосом: ${askService.isAvailable('voice') ? 'доступны' : 'нет токена/секрета'}`,
-    );
-    console.log(`MCP: ${config.mcp.token ? '/mcp включён' : 'нет MCP_TOKEN'}`);
-  });
-  bridge.attach(server);
-
-  // После рестарта в очереди могли остаться неотвеченные голосовые вопросы:
-  // напоминаем о первом, иначе он молча висел бы до истечения срока.
-  askService.speakHead();
-
-  const shutdown = (): void => {
-    telegram.stopPolling();
-    bridge.close();
-    server.close(() => {
-      store.close();
-      process.exit(0);
-    });
-  };
-
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+export interface RuntimeOptions {
+  host?: string;
+  port?: number;
+  intercept?: (req: IncomingMessage, res: ServerResponse, ready: boolean) => boolean;
+  localMcpAuth?: RequestHandler;
 }
 
-main();
+/** Захватываем порт до открытия SQLite и запуска Telegram polling. */
+export async function startRuntime(options: RuntimeOptions = {}) {
+  let handler: ReturnType<typeof createServer> | undefined;
+  const server = createHttpServer((req, res) => {
+    if (options.intercept?.(req, res, Boolean(handler))) return;
+    if (handler) handler(req, res);
+    else { res.statusCode = 503; res.end(); }
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(options.port ?? config.port, options.host, () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+  let store: TaskStore | undefined;
+  let telegram: TelegramClient | undefined;
+  let bridge: BridgeServer | undefined;
+  try {
+    store = new TaskStore();
+    telegram = new TelegramClient();
+    bridge = new BridgeServer(config.bridge.tokens);
+    const orchestrator = new CaptchaOrchestrator(store, telegram);
+    const askStore = new AskStore(store.db);
+    const voice = new VoiceService(bridge);
+    const askService = new AskService(askStore, telegram, config.defaultTimeoutMs, voice);
+    const app = createServer(store, orchestrator, { store: askStore, service: askService }, voice, undefined, options.localMcpAuth);
+    bridge.attach(server);
+    telegram.startPolling(
+      ({ replyToMessageId, messageId, text }) => {
+        if (!askService.handleReply(replyToMessageId, text, messageId)) orchestrator.handleTelegramReply(replyToMessageId, text, messageId);
+      },
+      ({ pollId, optionIds }) => { askService.handlePollAnswer(pollId, optionIds); },
+    );
+    askService.speakHead();
+    handler = app;
+    return {
+      server,
+      diagnostics: {
+        solvers: orchestrator.availableSolvers(),
+        asks: askService.isAvailable(),
+        voice: askService.isAvailable('voice'),
+      },
+      async close(): Promise<void> {
+        telegram!.stopPolling(); bridge!.close();
+        await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+        store!.close();
+      },
+    };
+  } catch (error) {
+    telegram?.stopPolling(); bridge?.close(); store?.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    throw error;
+  }
+}
+
+if (require.main === module) {
+  void startRuntime().then(runtime => {
+    console.log(`human4ai слушает :${config.port}`);
+    console.log(`Доступные решатели: ${runtime.diagnostics.solvers.join(', ') || 'нет'}`);
+    console.log(`Вопросы в Telegram: ${runtime.diagnostics.asks ? 'доступны' : 'нет Telegram'}`);
+    console.log(`Вопросы голосом: ${runtime.diagnostics.voice ? 'доступны' : 'нет токена/секрета'}`);
+    console.log(`MCP: ${config.mcp.token ? '/mcp включён' : 'нет MCP_TOKEN'}`);
+    const shutdown = () => { void runtime.close().then(() => process.exit(0)); };
+    process.on('SIGINT', shutdown); process.on('SIGTERM', shutdown);
+  }).catch(error => { console.error('Ошибка запуска human4ai:', error.message); process.exitCode = 1; });
+}

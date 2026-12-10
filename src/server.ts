@@ -1,4 +1,4 @@
-import express, { NextFunction, Request, Response } from 'express';
+import express, { NextFunction, Request, RequestHandler, Response } from 'express';
 import { config } from './config';
 import { TaskStore } from './db';
 import { parseAskThreadId } from './ask-thread';
@@ -24,6 +24,7 @@ export function createServer(
   asks: { store: AskStore; service: AskService },
   voice: VoiceService = new VoiceService(),
   gitlabWaiter?: GitLabWaiter,
+  localMcpAuth?: RequestHandler,
 ) {
   const app = express();
   const gitlab =
@@ -63,6 +64,7 @@ export function createServer(
   if (gitlab instanceof GitLabWaitService) {
     app.use(createGitLabWebhookRouter(gitlab));
   }
+  if (localMcpAuth) app.post('/mcp', localMcpAuth);
   app.use(createMcpRouter(asks, voice, gitlab, new GitHubWaitService(config.github)));
 
   /** Колонки, которые видно из домашней локалки — для диагностики. */

@@ -23,6 +23,8 @@
 # Каких агентов настраивать, спрашивается в консоли; можно задать заранее:
 #   ./start.sh --agents=claude,codex,sokrat        (или --agents=all / --agents=none)
 #
+# Локальные формы токенов: --credentials-browser=telegram,yandex
+# Голосовой мост: --voice-bridge=local (эта машина) или remote с --public-url.
 # Имя для навыка: --voice-agent-name=Смит --voice-agent-address-form=Смиту
 # Полезные флаги: --port=4020 --public-url=https://human4ai.example.com
 #                 --skip-mcp --skip-service --skip-stations --rebuild --help
@@ -48,12 +50,20 @@ VOICE_AGENT_NAME_ARG=""
 VOICE_AGENT_ADDRESS_FORM_ARG=""
 MCP_TOKEN_ARG=""
 AGENTS_ARG=""
+CREDENTIALS_BROWSER=""
+BRIDGE_MODE="off"
+BRIDGE_CONFIG="$ROOT/.env.voice-bridge"
+BRIDGE_CLIENT_ID=""
 
 # ── аргументы ─────────────────────────────────────────────────────
 
 for arg in "$@"; do
   case "$arg" in
     --non-interactive) INTERACTIVE=0 ;;
+    --credentials-browser=*) CREDENTIALS_BROWSER="${arg#*=}" ;;
+    --voice-bridge=*) BRIDGE_MODE="${arg#*=}" ;;
+    --voice-bridge-config=*) BRIDGE_CONFIG="${arg#*=}" ;;
+    --voice-bridge-client-id=*) BRIDGE_CLIENT_ID="${arg#*=}" ;;
     --skip-mcp) SKIP_MCP=1 ;;
     --skip-service) SKIP_SERVICE=1 ;;
     --skip-stations) SKIP_STATIONS=1 ;;
@@ -85,7 +95,7 @@ secret() { openssl rand -hex "${1:-16}"; }
 with_timeout() {
   local seconds="$1"; shift
   "$@" & local pid=$!
-  ( sleep "$seconds"; kill -TERM "$pid" 2>/dev/null ) & local watcher=$!
+  ( sleep "$seconds"; kill -TERM "$pid" ) </dev/null >/dev/null 2>&1 & local watcher=$!
   local rc=0
   wait "$pid" 2>/dev/null || rc=$?
   kill -TERM "$watcher" 2>/dev/null || true
@@ -129,6 +139,15 @@ ask_if_missing() {
   read -r value < /dev/tty || value=""
   env_set "$key" "$value"
 }
+
+case "$BRIDGE_MODE" in
+  off|local|remote) ;;
+  *) warn "Задай --voice-bridge=local, remote или off"; exit 1 ;;
+esac
+if [ "$ONLY_AGENTS" = "1" ] && [ "$BRIDGE_MODE" != "off" ]; then
+  warn "Регистрация моста требует доступа к конфигурации сервера. Запусти настройку на хосте службы без --only-agents."
+  exit 1
+fi
 
 # ── 1. Docker ─────────────────────────────────────────────────────
 # В режиме --only-agents служба не наша забота: она уже где-то работает, здесь
@@ -174,6 +193,14 @@ fi
 [ -n "$(env_get HOST_PORT)" ] || env_set HOST_PORT 4020
 [ -n "$PUBLIC_URL" ] && env_set PUBLIC_URL "$PUBLIC_URL"
 
+if [ -z "$(env_get TELEGRAM_CAPTCHA_BOT_TOKEN)" ] && [ -z "$TELEGRAM_TOKEN" ]; then
+  case ",$CREDENTIALS_BROWSER," in
+    *,telegram,*)
+      say "Подключаю Telegram"
+      python3 "$ROOT/scripts/setup-credentials.py" --kind telegram --env-file "$ENV_FILE"
+      ;;
+  esac
+fi
 ask_if_missing TELEGRAM_CAPTCHA_BOT_TOKEN \
   "Токен Telegram-бота (создать: @BotFather -> /newbot; можно оставить пустым — тогда вопросы в Telegram выключены)" \
   "$TELEGRAM_TOKEN"
@@ -184,15 +211,11 @@ ask_if_missing TELEGRAM_CAPTCHA_BOT_TOKEN \
 if [ -z "$(env_get TELEGRAM_CHAT_ID)" ] && [ -n "$(env_get TELEGRAM_CAPTCHA_BOT_TOKEN)" ]; then
   if command -v node >/dev/null 2>&1; then
     say "Определяю chat_id"
-    # Обновления Telegram отдаёт одному потребителю: если служба уже поднята, она
-    # забирает их себе — на время определения останавливаем контейнер (ниже он
-    # всё равно поднимается заново).
-    if with_timeout 20 docker compose ps --status running --quiet 2>/dev/null | grep -q .; then
-      info "останавливаю контейнер, чтобы не перехватывал обновления"
-      docker compose stop >/dev/null 2>&1 || true
-    fi
-
-    if chat_id="$(TELEGRAM_CAPTCHA_BOT_TOKEN="$(env_get TELEGRAM_CAPTCHA_BOT_TOKEN)" \
+    # Telegram поддерживает один poller на токен. Если контейнер работает,
+    # просим указать chat_id явно, чтобы настройка не прерывала службу.
+    if ! running="$(with_timeout 20 docker compose ps --status running --quiet 2>/dev/null)" || [ -n "$running" ]; then
+      warn "Для действующей службы задай chat_id явно: ./start.sh --chat-id=<id>"
+    elif chat_id="$(TELEGRAM_CAPTCHA_BOT_TOKEN="$(env_get TELEGRAM_CAPTCHA_BOT_TOKEN)" \
         node "$ROOT/scripts/telegram-chat-id.mjs" --wait="${CHAT_ID_WAIT:-180}")"; then
       env_set TELEGRAM_CHAT_ID "$chat_id"
       info "chat_id: $chat_id"
@@ -226,8 +249,18 @@ if [ -n "$(env_get VOICE_AGENT_NAME)" ] || [ -n "$VOICE_AGENT_ADDRESS_FORM_ARG" 
 fi
 
 
+if [ -z "$(env_get VOICE_YANDEX_TOKEN)" ]; then
+  case ",$CREDENTIALS_BROWSER," in
+    *,yandex,*)
+      say "Подключаю Яндекс"
+      python3 "$ROOT/scripts/setup-credentials.py" --kind yandex --env-file "$ENV_FILE"
+      ;;
+  esac
+fi
+
 if [ -z "$(env_get VOICE_YANDEX_TOKEN)" ] && [ "$INTERACTIVE" = "1" ]; then
   say "Токен Яндекс.Музыки для озвучки на колонке"
+  python3 "$ROOT/scripts/setup-credentials.py" --open-yandex-oauth --env-file "$ENV_FILE" || true
   printf '    Вставь готовый access token или полный OAuth URL (Enter — пропустить): '
   read -rs pasted < /dev/tty || pasted=""
   printf '\n'
@@ -275,9 +308,9 @@ if [ "$ONLY_AGENTS" = "0" ] && [ "$SKIP_STATIONS" = "0" ] && [ -n "$(env_get VOI
     if [ -n "$first" ]; then
       dev="$(printf '%s' "$first" | cut -d, -f1 | cut -d: -f1)"
       platform="$(printf '%s' "$first" | cut -d, -f1 | cut -d: -f4)"
-      code="$(curl -s -o /dev/null -w '%{http_code}' -m 15 \
-        -H "Authorization: Oauth $(env_get VOICE_YANDEX_TOKEN)" \
-        "https://quasar.yandex.net/glagol/token?device_id=$dev&platform=$platform" || echo 000)"
+      code="$(printf 'Authorization: Oauth %s\n' "$(env_get VOICE_YANDEX_TOKEN)" | \
+        curl -s -o /dev/null -w '%{http_code}' -m 15 -H @- \
+          "https://quasar.yandex.net/glagol/token?device_id=$dev&platform=$platform")" || code=000
       case "$code" in
         200) info "токен Яндекса годится (glagol отвечает 200)" ;;
         401|403) warn "токен Яндекса не подходит ($code): требуется доступ к Glagol, см. docs/ALICE.md" ;;
@@ -287,6 +320,26 @@ if [ "$ONLY_AGENTS" = "0" ] && [ "$SKIP_STATIONS" = "0" ] && [ -n "$(env_get VOI
   else
     warn "нет node на хосте: пропускаю поиск колонок (можно задать VOICE_STATIONS вручную)"
   fi
+fi
+
+if [ "$BRIDGE_MODE" != "off" ]; then
+  say "Регистрирую голосовой мост"
+  BRIDGE_ARGS=()
+  if [ "$BRIDGE_MODE" = "local" ]; then
+    BRIDGE_URL="http://127.0.0.1:$(env_get HOST_PORT)"
+    BRIDGE_ARGS+=(--same-host)
+  else
+    BRIDGE_URL="$(env_get PUBLIC_URL)"
+    if [ -z "$BRIDGE_URL" ]; then
+      warn "Для удалённого моста нужен HTTPS-адрес сервера. Передай --public-url."
+      exit 1
+    fi
+  fi
+  if [ -n "$BRIDGE_CLIENT_ID" ]; then
+    BRIDGE_ARGS+=(--client-id "$BRIDGE_CLIENT_ID")
+  fi
+  python3 "$ROOT/client/prepare-bridge.py" --server-env "$ENV_FILE" \
+    --server-url "$BRIDGE_URL" --output "$BRIDGE_CONFIG" ${BRIDGE_ARGS[@]+"${BRIDGE_ARGS[@]}"}
 fi
 
 # ── 4. Контейнер ──────────────────────────────────────────────────
@@ -308,6 +361,14 @@ for i in $(seq 1 20); do
   sleep 2
   [ "$i" = "20" ] && { warn "служба не ответила, логи: docker compose logs --tail=50"; exit 1; }
 done
+fi
+
+if [ "$BRIDGE_MODE" = "local" ]; then
+  say "Устанавливаю системную службу голосового моста"
+  bash "$ROOT/client/install-service.sh" --config "$BRIDGE_CONFIG"
+elif [ "$BRIDGE_MODE" = "remote" ]; then
+  info "Конфигурация удалённого моста сохранена в $BRIDGE_CONFIG"
+  info "Передай файл защищённо на выбранную машину и запусти её установщик из client/README.md"
 fi
 
 # ── 5. Автозапуск как служба ОС ───────────────────────────────────
@@ -529,7 +590,7 @@ if [ "$SKIP_MCP" = "0" ]; then
     else
       warn "Codex: подключить MCP не удалось (codex mcp add)"
     fi
-    copy_skills "$HOME/.codex/skills"
+    copy_skills "${CODEX_HOME:-$HOME/.codex}/skills"
     agents=$((agents + 1))
   fi
 
@@ -588,12 +649,16 @@ info "служба:   http://127.0.0.1:$HOST_PORT/api/health"
 info "логи:     docker compose logs -f"
 info "остановить: docker compose stop   |  обновить: git pull && ./start.sh"
 
-if [ -z "$(env_get TELEGRAM_CHAT_ID)" ]; then
-  warn "TELEGRAM_CHAT_ID пуст: запусти ./start.sh снова и напиши боту, когда попросит"
+if [ -n "$(env_get TELEGRAM_CAPTCHA_BOT_TOKEN)" ] && [ -z "$(env_get TELEGRAM_CHAT_ID)" ]; then
+  warn "TELEGRAM_CHAT_ID пуст: укажи его через ./start.sh --chat-id=<id>"
 fi
 if [ -n "$(env_get VOICE_YANDEX_TOKEN)" ]; then
   webhook="$(env_get PUBLIC_URL)"
   [ -n "$webhook" ] || webhook="https://<твой-публичный-адрес>"
-  info "навык Алисы: webhook ${webhook%/}/alice/$(env_get VOICE_ALICE_SECRET)"
+  if [ "$INTERACTIVE" = "1" ]; then
+    info "навык Алисы: webhook ${webhook%/}/alice/$(env_get VOICE_ALICE_SECRET)"
+  else
+    info "навык Алисы: webhook ${webhook%/}/alice/<VOICE_ALICE_SECRET из .env>"
+  fi
   info "как зарегистрировать навык — docs/ALICE.md (или скилл human4ai-alice)"
 fi

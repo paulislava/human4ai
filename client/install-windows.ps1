@@ -4,6 +4,7 @@ param(
   [string]$ServerUrl = 'https://human4ai.paulislava.space',
   [string]$BridgeToken = '',
   [string]$BridgeTokenFile = '',
+  [string]$ConfigFile = '',
   [string]$Runtime = "$env:USERPROFILE\.openclaw\workspace\scripts\human4ai-client",
   [string]$Service = 'human4ai-client',
   [switch]$ValidateOnly
@@ -13,6 +14,21 @@ $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 $Nssm = "$env:USERPROFILE\.local\bin\nssm.exe"
 $Node = (Get-Command node -ErrorAction SilentlyContinue).Source
+
+# A server-generated config is the primary installer contract. The optional
+# old flags below remain available for existing installations.
+if ($ConfigFile) {
+  if (-not $PSBoundParameters.ContainsKey('Runtime')) {
+    $Runtime = Join-Path $env:ProgramData 'Human4AI\VoiceBridge'
+  }
+  if (-not $PSBoundParameters.ContainsKey('Service')) { $Service = 'human4ai-voice-bridge' }
+  if (-not (Test-Path $Nssm)) {
+    $Nssm = (Get-Command nssm.exe -ErrorAction SilentlyContinue).Source
+  }
+  & (Join-Path $PSScriptRoot 'install-configured-windows.ps1') -ConfigFile $ConfigFile `
+    -Runtime $Runtime -Service $Service -Node $Node -Nssm $Nssm -ValidateOnly:$ValidateOnly
+  exit $LASTEXITCODE
+}
 
 if (-not $Node) { throw 'node не найден' }
 if (-not (Test-Path $Nssm)) { throw "nssm не найден: $Nssm" }

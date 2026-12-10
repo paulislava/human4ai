@@ -1,0 +1,39 @@
+{
+  "name": "@paulislava/human4ai-mcp",
+  "version": "1.0.1",
+  "description": "Автономный MCP-сервер с stdio и общей локальной службой",
+  "bin": {
+    "human4ai-mcp": "bin.js"
+  },
+  "files": [
+    "bin.js",
+    "daemon.js",
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "license": "UNLICENSED",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.71.0",
+    "@types/ws": "^8.18.1",
+    "axios": "^1.12.2",
+    "better-sqlite3": "^12.4.1",
+    "dotenv": "^17.2.3",
+    "express": "^5.1.0",
+    "ws": "^8.21.3",
+    "socks-proxy-agent": "^8.0.5"
+  },
+  "scripts": {
+    "prepack": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/paulislava/human4ai.git",
+    "directory": "packages/human4ai-mcp"
+  }
+}
