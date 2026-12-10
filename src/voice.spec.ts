@@ -649,6 +649,29 @@ describe('MCP', () => {
     expect(res.status).toBe(202);
   });
 
+  it('для AFK использует колонку по умолчанию и дублирует вопрос при выключенном общем флаге', async () => {
+    const setup = makeSetup();
+    const alsoTelegram = config.voice.alsoTelegram;
+    config.voice.alsoTelegram = false;
+    const speak = jest.spyOn(setup.voice, 'speak');
+    try {
+      const response = await callJson(
+        makeApp(setup), 'POST', '/mcp', rpc('tools/call', {
+          name: 'ask_user',
+          arguments: { question: 'Вопрос в режиме AFK?', channel: 'voice', also_telegram: true, wait: 0 },
+        }), auth,
+      );
+
+      expect(response.body.result.structuredContent.status).toBe('pending');
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(speak).toHaveBeenCalledWith('вопрос: Вопрос в режиме AFK?', null);
+      expect(setup.sent.some((text) => text.includes('Вопрос в режиме AFK?'))).toBe(true);
+      setup.service.cancel(response.body.result.structuredContent.id);
+    } finally {
+      config.voice.alsoTelegram = alsoTelegram;
+    }
+  });
+
   it('ask_user ставит вопрос, ответ голосом забирается wait_answer', async () => {
     const setup = makeSetup();
     const app = makeApp(setup);

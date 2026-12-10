@@ -1,6 +1,6 @@
 ---
 name: human4ai-control
-description: Use when the user says «голосовое управление», «управление через телеграм», mentions voice control in a room/on a station, asks to continue in Telegram or in a room while away, or puts the standalone marker gup/vc at the start or end of a message.
+description: Use when the user says «голосовое управление», «управление через телеграм», mentions voice control in a room/on a station, says «я афк» or asks to continue in Telegram or in a room while away, or puts the standalone marker gup/vc at the start or end of a message.
 ---
 
 # Human4ai Control
@@ -23,12 +23,14 @@ Maintain a per-conversation control mode: `off`, `voice`, or `telegram`.
 - An explicit activation phrase always enables its stated mode even though it is typed.
 - «отключи голосовое управление» or «обычный режим» → `off`.
 
-- «Я афк, продолжи в Telegram» явно включает `telegram` для текущего разговора.
-- «Я афк, продолжи в гостиной» явно включает `voice` с колонкой в гостиной.
-  Применяй то же правило к другим явно названным комнатам и равнозначным фразам.
-- Фраза «я афк» без указания канала оставляет работу автономной и сама по себе
-  не включает human4ai. При наличии явно указанного канала используй его, только
-  если без ответа пользователя нельзя продолжить задачу.
+- «Я афк» и равнозначная фраза без выбора канала включают `voice` с колонкой
+  по умолчанию. Оставь `station` пустым.
+- «Я афк, продолжи в Telegram» включает `telegram`.
+- «Я афк, продолжи в гостиной» включает `voice` с колонкой в гостиной.
+  Применяй то же правило к другим явно названным комнатам.
+- В голосовом режиме AFK всегда передавай `also_telegram: true` в `ask_user`
+  и `alice_say`. Дублирование действует, когда Telegram настроен.
+  Продолжай работу самостоятельно, пока ответ пользователя не нужен.
 
 ## Выбор колонки по комнате
 

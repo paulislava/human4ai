@@ -22,6 +22,7 @@ export interface Ask {
   client: string;
   /** Непрозрачный идентификатор сессии клиента. */
   threadId?: string | null;
+  alsoTelegram?: boolean | null;
   channel: AskChannel;
   kind: AskKind;
   /** Что именно спрашиваем: «токен от BotFather», «код со страницы входа». */
@@ -61,6 +62,7 @@ interface AskRow {
   id: string;
   client: string;
   thread_id: string | null;
+  also_telegram: 0 | 1 | null;
   channel: AskChannel | null;
   kind: AskKind;
   question: string;
@@ -131,6 +133,7 @@ export class AskStore {
     for (const [column, definition] of [
       ['channel', 'TEXT'],
       ['thread_id', 'TEXT'],
+      ['also_telegram', 'INTEGER'],
       ['station', 'TEXT'],
       ['spoken_at', 'INTEGER'],
       ['finalized_at', 'INTEGER'],
@@ -224,13 +227,13 @@ export class AskStore {
   create(ask: Ask): void {
     this.db
       .prepare(
-        `INSERT INTO asks (id, client, thread_id, channel, kind, question, context, link, options,
+        `INSERT INTO asks (id, client, thread_id, also_telegram, channel, kind, question, context, link, options,
                            status, answer, telegram_message_id, telegram_poll_id,
                            telegram_reply_message_id, telegram_anchor_message_id,
                            telegram_thread_id,
                            finalized_at, station, spoken_at,
                            created_at, expires_at)
-         VALUES (@id, @client, @threadId, @channel, @kind, @question, @context, @link, @options,
+         VALUES (@id, @client, @threadId, @alsoTelegram, @channel, @kind, @question, @context, @link, @options,
                  @status, @answer, @telegramMessageId, @telegramPollId,
                  @telegramReplyMessageId, @telegramAnchorMessageId,
                  @telegramThreadId,
@@ -240,6 +243,7 @@ export class AskStore {
       .run({
         ...ask,
         threadId: ask.threadId ?? null,
+        alsoTelegram: ask.alsoTelegram == null ? null : Number(ask.alsoTelegram),
         answer: ask.kind === 'text' ? ask.answer : null,
         options: JSON.stringify(ask.options),
       });
@@ -411,6 +415,7 @@ function toAsk(row: AskRow): Ask {
     id: row.id,
     client: row.client,
     threadId: row.thread_id,
+    alsoTelegram: row.also_telegram === null ? null : row.also_telegram === 1,
     // Записи, созданные до появления голосового канала, — телеграмные.
     channel: row.channel ?? 'telegram',
     kind: row.kind,
@@ -437,6 +442,7 @@ function toAsk(row: AskRow): Ask {
 export interface CreateAskInput {
   client: string;
   threadId?: string;
+  alsoTelegram?: boolean;
   question: string;
   channel?: AskChannel;
   kind?: AskKind;
@@ -484,6 +490,7 @@ export class AskService {
       id: `ask_${randomUUID().replace(/-/g, '').slice(0, 20)}`,
       client: input.client,
       threadId: input.threadId || null,
+      alsoTelegram: input.alsoTelegram ?? null,
       channel: input.channel ?? 'telegram',
       // По умолчанию это обычный вопрос: секретная семантика (одноразовая
       // выдача, хранение только в памяти) включается явным kind.
@@ -564,7 +571,7 @@ export class AskService {
     // Дубль в Telegram: колонку можно не услышать, телефон почти всегда рядом.
     // Кто ответит первым — тот и закрывает вопрос (см. deliver): второй ответ
     // придёт уже на закрытый вопрос и будет проигнорирован.
-    if (config.voice.alsoTelegram && this.telegram.isConfigured()) {
+    if ((ask.alsoTelegram ?? config.voice.alsoTelegram) && this.telegram.isConfigured()) {
       try {
         await this.sendToTelegram(ask);
       } catch (error) {

@@ -82,6 +82,10 @@ const TOOLS = [
           maxLength: 128,
           description: 'Стабильный идентификатор разговора клиента для повторного использования темы Telegram.',
         },
+        also_telegram: {
+          type: 'boolean',
+          description: 'Переопределяет дублирование голосового вопроса в Telegram. Для AFK передавай true.',
+        },
         station: { type: 'string', description: 'Колонка: номер, имя или device_id.' },
         wait: {
           type: 'number',
@@ -332,6 +336,7 @@ export function createMcpRouter(
         const ask = asks.service.create({
           client: client || 'claude-code',
           threadId: parseAskThreadId(args.thread_id),
+          alsoTelegram: typeof args.also_telegram === 'boolean' ? args.also_telegram : undefined,
           channel,
           kind,
           question,
