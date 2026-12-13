@@ -259,10 +259,11 @@ test('shows route durations and distances above calendar titles and updates an o
   ];
   const patch = shown.setTravel('Екатеринбург, Малышева 1', routes);
   expect(patch).toHaveLength(1);
-  expect(patch[0]).toEqual({ key: expect.stringMatching(/^[a-f0-9]{64}$/), routes });
+  expect(patch[0]).toEqual({ key: expect.stringMatching(/^[a-f0-9]{64}$/),
+    routes: [routes[2], routes[3], routes[1], routes[0]] });
   const html = shown.renderLive('nonce', 'revision', new Set());
   const row = html.slice(html.indexOf('data-travel-key='));
-  expect(row).toMatch(/🚶.*20 мин.*1,5 км.*🚌.*15 мин.*5,2 км.*🚗.*8 мин.*4,2 км.*🚲.*10 мин.*2 км.*Встреча/s);
+  expect(row).toMatch(/🚗.*8 мин.*4,2 км.*🚲.*10 мин.*2 км.*🚌.*15 мин.*5,2 км.*🚶.*20 мин.*1,5 км.*Встреча/s);
   expect(html).not.toContain('Малышева');
   expect(html).toContain('Пешком');
   expect(shown.setTravel('другой адрес', routes)).toEqual([]);
@@ -486,16 +487,19 @@ test('renders pending and failed drafts in the correct agenda sections without e
   const agenda = new DailyAgenda(() => now);
   agenda.accept({ collectedAt: now, date: '2026-12-13', events: [], reminders: [] });
   const shown: any = (await agenda.renderForPresentation())!;
-  const routes = [{ mode: 'walking', distanceMeters: 1500, durationSeconds: 1200 }];
+  const routes = [
+    { mode: 'walking', distanceMeters: 1500, durationSeconds: 1200 },
+    { mode: 'driving', distanceMeters: 1800, durationSeconds: 420 },
+  ] as const;
   const pending = shown.displayDraft({ id: 'draft-a', kind: 'calendar', title: '<Встреча>', dueAt: now + 3600000,
     dueDate: '2026-12-13', state: 'pending', routes });
   const failed = shown.displayDraft({ id: 'draft-b', kind: 'reminder', title: 'Купить чай', dueAt: null,
     dueDate: '2026-12-14', state: 'failed' });
   expect(pending).toMatchObject({ id: 'draft-a', kind: 'calendar', title: '<Встреча>', section: 'today', time: '14:00',
-    order: now + 3600000, state: 'pending', routes });
+    order: now + 3600000, state: 'pending', routes: [routes[1], routes[0]] });
   expect(failed).toMatchObject({ id: 'draft-b', kind: 'reminder', section: 'upcoming', time: '14.12', state: 'failed', routes: [] });
   const html = shown.renderLive('nonce', 'revision', new Set(), [], [pending, failed]);
-  expect(html).toMatch(/data-agenda-section="today"[\s\S]*data-agenda-draft="draft-a"[\s\S]*🚶[\s\S]*&lt;Встреча&gt;/);
+  expect(html).toMatch(/data-agenda-section="today"[\s\S]*data-agenda-draft="draft-a"[\s\S]*🚗[\s\S]*🚶[\s\S]*&lt;Встреча&gt;/);
   expect(html).toMatch(/data-agenda-section="upcoming"[\s\S]*data-agenda-draft="draft-b"[\s\S]*Купить чай/);
   expect(html).toContain('aria-label="Сохранение"');
   expect(html).toContain('aria-label="Ошибка сохранения">!</span>');

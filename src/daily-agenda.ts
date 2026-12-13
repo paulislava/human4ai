@@ -181,10 +181,12 @@ function travelHtml(routes: readonly AgendaRoute[]) {
   }).join('');
 }
 
-function validTravel(routes: readonly AgendaRoute[]) {
-  return routes.filter(route => Object.hasOwn(travelModes, route.mode) &&
-    Number.isFinite(route.distanceMeters) && route.distanceMeters >= 0 &&
-    Number.isFinite(route.durationSeconds) && route.durationSeconds >= 0);
+function sortedTravel(routes: readonly AgendaRoute[]) {
+  return routes
+    .filter(route => Object.hasOwn(travelModes, route.mode) &&
+      Number.isFinite(route.distanceMeters) && route.distanceMeters >= 0 &&
+      Number.isFinite(route.durationSeconds) && route.durationSeconds >= 0)
+    .sort((left, right) => left.durationSeconds - right.durationSeconds);
 }
 
 function draftRow(item: AgendaDraft): string {
@@ -349,16 +351,16 @@ export class DailyAgenda {
         return { id: draft.id, kind: draft.kind, title: draft.title, section,
           time: section === 'today' ? clockTime : [dateLabel(draft.dueDate, snapshot.date), clockTime].filter(Boolean).join(' · '),
           order: draft.dueAt ?? (agendaDayStart(this.now(), draft.dueDate) + 24 * hour - 1),
-          state: draft.state, routes: validTravel(draft.routes ?? []) };
+          state: draft.state, routes: sortedTravel(draft.routes ?? []) };
       },
       calendarEvent: (number: number) => items.today.find(entry => entry.calendarNumber === number)?.calendarEvent,
       locations: () => [...new Set(events.map(item => item.location).filter((location): location is string => !!location))],
       setTravel: (location: string, routes: readonly AgendaRoute[]): TravelPatch[] => {
         if (!events.some(item => item.location === location)) return [];
         const key = travelKey(location);
-        const valid = validTravel(routes);
-        travel.set(key, valid);
-        return [{ key, routes: valid }];
+        const sorted = sortedTravel(routes);
+        travel.set(key, sorted);
+        return [{ key, routes: sorted }];
       },
       nextNumber: items.today.filter(item => item.number !== undefined).length + items.overdue.length + 1,
       reminderAddition: (reminder: AgendaReminder & { dueDate: string }, number: number): AgendaAddition => {
