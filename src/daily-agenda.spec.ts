@@ -94,7 +94,7 @@ test('merges today by time and reads it aloud while earlier reminders stay in th
   expect(today).toMatch(/aria-label="Напоминание номер 1">1<\/span>/);
   expect(today).not.toContain('🔔');
   expect(shown.html).not.toContain('Без времени');
-  expect(shown.html).toContain('h1,h2{color:#b6c1d5;');
+  expect(shown.html).toContain('h1,h2{color:rgba(8, 8, 8, 0.56);');
   expect(shown.html).toMatch(/body\{[^}]*padding:[^;]* 0;/);
   expect(shown.html).toContain('h1{margin:0;font-weight:700;');
   expect(shown.html).toContain('h2{font-weight:400;');
@@ -105,6 +105,8 @@ test('merges today by time and reads it aloud while earlier reminders stay in th
   expect(shown.html).not.toContain('<strong>');
   expect(shown.html.match(/font-weight:700/g)).toEqual(['font-weight:700']);
   expect(shown.html).toContain('.time{color:#fff;');
+  expect(shown.html).toContain('--agenda-time-width:calc(5.4em + 2vw)');
+  expect(shown.html.match(/minmax\(var\(--agenda-time-width\),auto\)/g)).toHaveLength(2);
   expect(today).not.toContain('Earlier reminder');
   expect(overdue).toMatch(/12\.12<\/span><span class="agenda-title">Earlier reminder.*12\.12\.2025.*Last year.*Legacy old reminder/s);
   expect(shown.speechChunks.join(' ')).toBe(
@@ -432,4 +434,172 @@ test('sizes the plan headings and uses the installed Cyrillic-aware font familie
       expect(html).toContain('/assets/agenda-fonts/' + family + '-' + subset + '.woff2');
     }
   }
+});
+
+test('animates only the deleted calendar row and leaves the page open', async () => {
+  const vm = await import('node:vm');
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  const event = { title: 'Встреча', startAt: now, endAt: now + 3600000, allDay: false };
+  agenda.accept({ collectedAt: now, date: '2026-12-13', events: [event],
+    reminders: [{ title: 'Напоминание', dueAt: null, overdue: false }] });
+  const shown = (await agenda.renderForPresentation())!;
+  const html = shown.renderLive('nonce', 'revision', new Set());
+  const script = /<script nonce="nonce">([\s\S]*?)<\/script>/.exec(html)![1];
+  const animation: { onfinish?: () => void } = {};
+  const calendar = { dataset: {}, style: {}, offsetHeight: 44, remove: jest.fn(), animate: jest.fn(() => animation) };
+  const reminder = { remove: jest.fn(), animate: jest.fn() };
+  const reload = jest.fn();
+  let listener: { onmessage?: (event: { data: string }) => void } = {};
+  const context = {
+    document: {
+      hidden: false, body: { scrollHeight: 300 }, documentElement: { scrollHeight: 300 },
+      querySelector: (selector: string) => selector === '[data-calendar-number="1"]' ? calendar :
+        selector === '[data-reminder-number="1"]' ? reminder : null,
+      addEventListener: jest.fn(),
+    },
+    window: { innerHeight: 300, scrollY: 0, addEventListener: jest.fn() },
+    location: { protocol: 'https:', host: 'example.test', reload },
+    WebSocket: class { constructor() { listener = this as typeof listener; } },
+    MutationObserver: class { observe() {} },
+    ResizeObserver: class { observe() {} },
+    matchMedia: () => ({ matches: false, addEventListener: jest.fn() }),
+    performance: { now: () => 0 }, requestAnimationFrame: jest.fn(), cancelAnimationFrame: jest.fn(),
+    setTimeout, clearTimeout,
+  };
+  vm.runInNewContext(script, context);
+  const message = { data: JSON.stringify({ type: 'agenda-reminders', removed: [], removedCalendar: [1] }) };
+  listener.onmessage!(message);
+  listener.onmessage!(message);
+  expect(calendar.animate).toHaveBeenCalledTimes(1);
+  expect(calendar.remove).not.toHaveBeenCalled();
+  animation.onfinish!();
+  expect(calendar.remove).toHaveBeenCalledTimes(1);
+  expect(reminder.animate).not.toHaveBeenCalled();
+  expect(reminder.remove).not.toHaveBeenCalled();
+  expect(reload).not.toHaveBeenCalled();
+  expect(html).toContain('data-calendar-number="1"');
+});
+
+test('renders pending and failed drafts in the correct agenda sections without exposing control numbers', async () => {
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  agenda.accept({ collectedAt: now, date: '2026-12-13', events: [], reminders: [] });
+  const shown: any = (await agenda.renderForPresentation())!;
+  const routes = [{ mode: 'walking', distanceMeters: 1500, durationSeconds: 1200 }];
+  const pending = shown.displayDraft({ id: 'draft-a', kind: 'calendar', title: '<Встреча>', dueAt: now + 3600000,
+    dueDate: '2026-12-13', state: 'pending', routes });
+  const failed = shown.displayDraft({ id: 'draft-b', kind: 'reminder', title: 'Купить чай', dueAt: null,
+    dueDate: '2026-12-14', state: 'failed' });
+  expect(pending).toMatchObject({ id: 'draft-a', kind: 'calendar', title: '<Встреча>', section: 'today', time: '14:00',
+    order: now + 3600000, state: 'pending', routes });
+  expect(failed).toMatchObject({ id: 'draft-b', kind: 'reminder', section: 'upcoming', time: '14.12', state: 'failed', routes: [] });
+  const html = shown.renderLive('nonce', 'revision', new Set(), [], [pending, failed]);
+  expect(html).toMatch(/data-agenda-section="today"[\s\S]*data-agenda-draft="draft-a"[\s\S]*🚶[\s\S]*&lt;Встреча&gt;/);
+  expect(html).toMatch(/data-agenda-section="upcoming"[\s\S]*data-agenda-draft="draft-b"[\s\S]*Купить чай/);
+  expect(html).toContain('aria-label="Сохранение"');
+  expect(html).toContain('aria-label="Ошибка сохранения">!</span>');
+  expect(html).toMatch(/\.draft-status\.failed\{[^}]*background:#e25050[^}]*clip-path:polygon\(50% 0,100% 100%,0 100%\)/);
+  expect(html.split('<script')[0]).not.toMatch(/data-(?:calendar|reminder)-number=/);
+  expect(html).toContain('.sync{color:rgba(8, 8, 8, 0.56)');
+  expect(html).toContain('.sync[data-mac-connected="true"] .sync-icon{color:#9ee9b0}');
+});
+
+test('reconciles optimistic rows by ID while preserving confirmed rows', async () => {
+  const vm = await import('node:vm');
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  const event = { title: 'Existing', startAt: now + 3600000, endAt: now + 7200000, allDay: false };
+  agenda.accept({ collectedAt: now, date: '2026-12-13', events: [event], reminders: [] });
+  const shown = (await agenda.renderForPresentation())!;
+  const html = shown.renderLive('nonce', 'revision', new Set());
+  const script = /<script nonce="nonce">([\s\S]*?)<\/script>/.exec(html)![1];
+  class Element {
+    dataset: Record<string, string> = {};
+    attributes: Record<string, string> = {};
+    children: Element[] = [];
+    parentElement?: Element;
+    className = '';
+    style = {};
+    private text = '';
+    constructor(readonly tag: string) {}
+    get textContent() { return this.text; }
+    set textContent(value: string) { this.text = value; this.children = []; }
+    setAttribute(name: string, value: string) { this.attributes[name] = value; }
+    append(...children: Element[]) {
+      for (const child of children) { child.parentElement = this; this.children.push(child); }
+    }
+    insertBefore(child: Element, next: Element | null) {
+      child.parentElement = this;
+      const index = next ? this.children.indexOf(next) : -1;
+      if (index < 0) this.children.push(child); else this.children.splice(index, 0, child);
+    }
+    remove() {
+      if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(child => child !== this);
+    }
+    querySelector(selector: string): Element | null {
+      if (selector === 'ul') return this.children.find(child => child.tag === 'ul') ?? null;
+      const match = /^\[data-agenda-section="(.+)"\]$/.exec(selector);
+      return match ? this.children.find(child => child.dataset.agendaSection === match[1]) ?? null : null;
+    }
+    closest(selector: string): Element | undefined {
+      return selector === 'section' ? this.parentElement : undefined;
+    }
+  }
+  const main = new Element('main');
+  const section = new Element('section');
+  section.dataset.agendaSection = 'today';
+  const list = new Element('ul');
+  const existing = new Element('li');
+  existing.dataset.agendaOrder = String(event.startAt);
+  existing.dataset.calendarNumber = '1';
+  list.append(existing);
+  section.append(list);
+  main.append(section);
+  let listener: any;
+  const context = {
+    document: {
+      hidden: false, body: { scrollHeight: 300 }, documentElement: { scrollHeight: 300 },
+      querySelector: (selector: string) => selector === 'main' ? main : null,
+      querySelectorAll: (selector: string) => selector === '[data-agenda-draft]'
+        ? main.children.flatMap(item => item.children.flatMap(child => child.children.filter(row => row.dataset.agendaDraft)))
+        : [],
+      createElement: (tag: string) => new Element(tag),
+      createTextNode: (text: string) => { const node = new Element('#text'); node.textContent = text; return node; },
+      addEventListener: jest.fn(),
+    },
+    window: { innerHeight: 300, scrollY: 0, addEventListener: jest.fn() },
+    location: { protocol: 'https:', host: 'example.test', reload: jest.fn() },
+    WebSocket: class { constructor() { listener = this; } },
+    MutationObserver: class { observe() {} }, ResizeObserver: class { observe() {} },
+    matchMedia: () => ({ matches: true, addEventListener: jest.fn() }),
+    performance: { now: () => 0 }, requestAnimationFrame: jest.fn(), cancelAnimationFrame: jest.fn(),
+    setTimeout, clearTimeout,
+  };
+  vm.runInNewContext(script, context);
+  const pending = shown.displayDraft({ id: 'request-a', kind: 'calendar', title: '<draft>',
+    dueAt: now, dueDate: '2026-12-13', state: 'pending' });
+  const send = (drafts?: unknown[]) => listener.onmessage({
+    data: JSON.stringify({ type: 'agenda-reminders', removed: [], ...(drafts === undefined ? {} : { drafts }) }),
+  });
+  send([pending]);
+  expect(list.children).toHaveLength(2);
+  const row = list.children[0];
+  expect(row.dataset.agendaDraft).toBe('request-a');
+  expect(row.children[2].children[1].textContent).toBe('<draft>');
+  expect(row.children[3].attributes['aria-label']).toBe('Сохранение');
+  send([pending]);
+  expect(list.children[0]).toBe(row);
+  send([{ ...pending, state: 'failed', routes: [{ mode: 'walking', distanceMeters: 500, durationSeconds: 300 }] }]);
+  expect(list.children[0].children[3].attributes['aria-label']).toBe('Ошибка сохранения');
+  expect(list.children[0].children[3].textContent).toBe('!');
+  expect(list.children[0].children[2].children[0].children).toHaveLength(1);
+  const future = shown.displayDraft({ id: 'request-b', kind: 'reminder', title: 'Завтра',
+    dueAt: null, dueDate: '2026-12-14', state: 'pending' });
+  send([future]);
+  expect(list.children).toEqual([existing]);
+  expect(main.children[1].dataset.agendaSection).toBe('upcoming');
+  send();
+  expect(main.children).toEqual([section]);
+  expect(list.children).toEqual([existing]);
 });

@@ -44,3 +44,26 @@ it('distinguishes spoken calendar row numbers from event titles', () => {
   expect(parseCalendarEventNumber('событие триста один')).toBe(0);
   expect(parseCalendarEventNumber('событие в школе')).toBeUndefined();
 });
+
+it('accepts time, date and event details in different orders for calendar creation', async () => {
+  const { parseCalendarCreationUtterance } = await import('./reminder-utterance');
+  for (const phrase of [
+    'в 20:00 встречу с друзьями в Гринвиче',
+    'встречу с друзьями в 20:00 в Гринвиче',
+    'встречу с друзьями в Гринвиче в 20:00',
+    'встречу с друзьями в календарь в 20:00 в Гринвиче',
+    'встречу с друзьями, в календарь, 20:00 в Гринвиче',
+  ]) expect(parseCalendarCreationUtterance(phrase, now)).toEqual(timed('встречу с друзьями в Гринвиче', '2026-12-13', '15:00'));
+  expect(parseCalendarCreationUtterance('встреча завтра в 20:00 в Гринвиче', now))
+    .toEqual(timed('встреча в Гринвиче', '2026-12-14', '15:00'));
+  expect(parseCalendarCreationUtterance('в 20:00 встреча завтра в Гринвиче', now))
+    .toEqual(timed('встреча в Гринвиче', '2026-12-14', '15:00'));
+  expect(parseCalendarCreationUtterance('через 2 часа встреча в Гринвиче', now))
+    .toEqual(timed('встреча в Гринвиче', '2026-12-13', '10:00'));
+  expect(parseCalendarCreationUtterance('встреча через 2 часа в Гринвиче', now))
+    .toEqual(timed('встреча в Гринвиче', '2026-12-13', '10:00'));
+  expect(parseCalendarCreationUtterance('созвон через Zoom в 20:00', now))
+    .toEqual(timed('созвон через Zoom', '2026-12-13', '15:00'));
+  expect(parseCalendarCreationUtterance('встреча в Гринвиче в 25:00', now)).toBeUndefined();
+  expect(parseCalendarCreationUtterance('встреча в 20:00 завтра в 21:00', now)).toBeUndefined();
+});

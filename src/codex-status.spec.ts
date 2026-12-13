@@ -399,7 +399,7 @@ it('reads connection status and refreshes the agenda over the authenticated Mac 
   }
 }, 8500);
 
-it('publishes a new reminder only after an authenticated Mac confirms creation', async () => {
+it('shows a draft reminder until an authenticated Mac confirms creation', async () => {
   const WebSocket = (await import('ws')).default;
   const db = new Database(':memory:');
   const now = Date.parse('2026-12-13T08:00:00Z');
@@ -439,20 +439,24 @@ it('publishes a new reminder only after an authenticated Mac confirms creation',
     const utterance = 'в 16:00 ' + title;
     expect((await create(requestId, utterance, 'office')).status).toBe(401);
     expect((await create(requestId, '31 февраля ' + title)).status).toBe(422);
+    const pending = nextMessage();
     expect((await create(requestId, utterance)).status).toBe(202);
+    expect(await pending).toMatchObject({ drafts: [{ kind: 'reminder', title, state: 'pending' }] });
     expect((await create(requestId, utterance)).status).toBe(202);
     expect((await create(requestId, 'в 16:00 Купить кофе')).status).toBe(409);
     expect((await req(queue + '/next', 'living')).status).toBe(401);
     const job = await (await req(queue + '/next', 'agenda')).json();
     expect(job).toMatchObject({ title, dueDate: date, dueAt: now + 3 * 3600000 });
-    expect(await dashboard()).not.toContain('Купить чай');
+    expect(await dashboard()).toContain('Купить чай &lt;зелёный&gt;');
     const reminderResult = { id: 'test-created', title, dueDate: job.dueDate, dueAt: job.dueAt, overdue: false };
     const result = (key: string, reminder: unknown) => req(queue + '/' + job.id + '/result', key, 'POST', { status: 'created', reminder });
     expect((await result('living', reminderResult)).status).toBe(401);
     expect((await result('agenda', { ...reminderResult, title: 'Несовпадающее название' })).status).toBe(400);
     const update = nextMessage();
     expect((await result('agenda', reminderResult)).status).toBe(204);
-    expect(await update).toMatchObject({ type: 'agenda-reminders', added: [{ number: 2, title, section: 'today' }] });
+    const confirmed = await update;
+    expect(confirmed).toMatchObject({ type: 'agenda-reminders', added: [{ number: 2, title, section: 'today' }] });
+    expect(confirmed).not.toHaveProperty('drafts');
     expect((await result('agenda', reminderResult)).status).toBe(204);
     expect((await req(queue + '/next', 'agenda')).status).toBe(204);
     const html = await dashboard();
@@ -471,6 +475,11 @@ it('publishes a new reminder only after an authenticated Mac confirms creation',
     })).status).toBe(204);
     expect(await futureUpdate).toMatchObject({ added: [{ number: 2 }, { number: 3, title: 'Купить хлеб', section: 'upcoming' }] });
     expect(await dashboard()).toMatch(/Предстоящие.*14\.12.*Купить хлеб/s);
+    expect((await create('08618b37-3a9e-4d14-90e4-91d80b175951', 'завтра Купить фрукты')).status).toBe(202);
+    const failed = await (await req(queue + '/next', 'agenda')).json();
+    const failedUpdate = nextMessage();
+    expect((await req(queue + '/' + failed.id + '/result', 'agenda', 'POST', { status: 'failed' })).status).toBe(204);
+    expect(await failedUpdate).toMatchObject({ drafts: [{ title: 'Купить фрукты', state: 'failed' }] });
   } finally {
     socket?.terminate();
     status.close();
@@ -508,7 +517,8 @@ it('adds and deletes calendar events through the authenticated writer and report
     const dashboard = () => req('/dashboard/codex', '', 'GET', undefined, cookie).then(response => response.text());
     const poll = () => req(target + '/station-command?signals=1&after=' + opened.presentationId, 'living');
     expect((await send('create', 'в 15:00 Встреча', requestId, 'office')).status).toBe(401);
-    expect((await send('create', 'завтра Встреча')).status).toBe(422);
+    expect((await send('create', 'завтра Встреча', '08618b37-3a9e-4d14-90e4-91d80b175951')).status).toBe(202);
+    expect(await (await poll()).json()).toMatchObject({ signal: 'calendar-feedback', speechText: 'Назовите время и название события.' });
     expect((await send('create', 'в 15:00 Встреча')).status).toBe(202);
     expect((await send('create', 'в 15:00 Встреча')).status).toBe(202);
     expect(create).toHaveBeenCalledTimes(1);
@@ -531,16 +541,22 @@ it('adds and deletes calendar events through the authenticated writer and report
   }
 });
 
-it('stores a place found in a voice command and delivers travel estimates to the open agenda', async () => {
+it('calculates travel for a draft event while calendar creation is still outstanding', async () => {
   const WebSocket = (await import('ws')).default;
   const db = new Database(':memory:');
   const now = Date.parse('2026-12-13T08:00:00Z');
   const origin = { name: 'Квартира', latitude: 56.7, longitude: 60.5 };
   const place = { name: 'площадь 1905 года', latitude: 56.8, longitude: 60.6 };
   const routes = [{ mode: 'walking' as const, distanceMeters: 2300, durationSeconds: 1800 }];
-  const maps = { resolve: jest.fn().mockResolvedValue(place), routes: jest.fn().mockResolvedValue(routes) };
-  const create = jest.fn().mockImplementation(async ({ title, startAt, endAt, location }) =>
-    ({ title, startAt, endAt, location, allDay: false }));
+  let finishRoute!: (value: typeof routes) => void;
+  const routeResult = new Promise<typeof routes>(resolve => { finishRoute = resolve; });
+  const maps = { resolve: jest.fn().mockResolvedValue(place), routes: jest.fn().mockReturnValue(routeResult) };
+  let finishWrite!: () => void;
+  const saving = new Promise<void>(resolve => { finishWrite = resolve; });
+  const create = jest.fn().mockImplementation(async ({ title, startAt, endAt, location }) => {
+    await saving;
+    return { title, startAt, endAt, location, allDay: false };
+  });
   const options = { ...opts, readCalendar: async () => [], agendaMaps: maps, agendaOrigin: async () => origin,
     calendarWriter: { create, remove: jest.fn() } };
   const status = createCodexStatus(db, options, () => now);
@@ -561,24 +577,36 @@ it('stores a place found in a voice command and delivers travel estimates to the
     const ticket = new URL(display.url);
     const cookie = (await req(ticket.pathname + ticket.search)).headers.get('set-cookie')!.split(';')[0];
     socket = new WebSocket(base.replace('http:', 'ws:') + '/dashboard/codex/live', { headers: { cookie, origin: opts.publicUrl } });
-    const latest: Array<{ travel?: unknown; calendarVersion?: number }> = [];
+    const latest: Array<{ drafts?: Array<{ state: string; routes?: unknown[] }>; travel?: unknown; calendarVersion?: number }> = [];
     socket.on('message', value => latest.push(JSON.parse(String(value))));
     await new Promise<void>(resolve => socket!.once('open', resolve));
     socket.send('ready:' + opened.presentationId);
     expect((await req(target + '/daily-agenda/calendar', 'POST', {
       action: 'create', requestId: '08618b37-3a9e-4d14-90e4-91d80b17595e',
-      utterance: 'в 20:00 встречу с друзьями на площади 905 года',
+      utterance: 'на площади 905 года встречу с друзьями в календарь в 20:00',
     })).status).toBe(202);
-    for (let i = 0; i < 10 && !latest.some(message => message.travel); i++) {
+    for (let i = 0; i < 10 && !(create.mock.calls.length && maps.routes.mock.calls.length); i++) {
       await new Promise(resolve => setTimeout(resolve, 20));
     }
+    expect(latest).toContainEqual(expect.objectContaining({ drafts: [expect.objectContaining({ kind: 'calendar', state: 'pending' })] }));
     expect(create).toHaveBeenCalledWith(expect.objectContaining({ title: 'встречу с друзьями', location: place.name }));
     expect(maps.resolve).toHaveBeenCalledWith('площади 905 года');
     expect(maps.routes).toHaveBeenCalledWith(origin, place);
+    finishRoute(routes);
+    for (let i = 0; i < 10 && !latest.some(message => message.drafts?.some(draft => draft.routes?.length)); i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    expect(latest).toContainEqual(expect.objectContaining({ drafts: [expect.objectContaining({ state: 'pending', routes })] }));
+    expect(latest.some(message => message.calendarVersion)).toBe(false);
+    finishWrite();
+    for (let i = 0; i < 10 && !latest.some(message => message.travel); i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
     expect(latest).toContainEqual(expect.objectContaining({
       calendarVersion: 1,
       travel: [{ key: expect.stringMatching(/^[0-9a-f]{64}$/), routes }],
     }));
+    expect(maps.routes).toHaveBeenCalledTimes(1);
     const html = await (await req('/dashboard/codex', 'GET', undefined, cookie)).text();
     expect(html).toContain('30 мин');
     expect(html).not.toContain(place.name);
@@ -639,7 +667,9 @@ it('deletes the numbered calendar event only in the confirmed visible revision o
 
     const update = nextMessage();
     expect((await removeByNumber('d', 'событие два', opened.presentationId)).status).toBe(202);
-    expect(await update).toMatchObject({ calendarVersion: 1 });
+    const patch = await update;
+    expect(patch).toMatchObject({ removedCalendar: [2] });
+    expect(patch).not.toHaveProperty('calendarVersion');
     expect(remove).toHaveBeenCalledTimes(1);
     expect(remove).toHaveBeenCalledWith(expect.objectContaining({ title: 'Встреча', startAt: due.startAt, endAt: due.endAt,
       location: due.location, calendarUid: due.calendarUid }));

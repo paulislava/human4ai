@@ -168,3 +168,59 @@ export function parseReminderUtterance(input: unknown, now: number, allowPast = 
     dueAt: timed ? localDue - localOffset(localDue) : null,
   };
 }
+
+/** Extract a single explicit calendar schedule while keeping all other words in their original order. */
+export function parseCalendarCreationUtterance(input: unknown, now: number): ReminderSchedule | undefined {
+  if (typeof input !== 'string' || input.length > 512 || /[\x00-\x1f\x7f]/u.test(input)) return;
+  const text = input.trim().replace(/\s+/gu, ' ').replace(/(?:^|,\s*|\s+)в календарь(?=[\s,]|$)(?:\s*,)?/giu, ' ').trim();
+  const localNow = now + localOffset(now);
+  const today = Math.floor(localNow / day) * day;
+  const spans: Array<{ start: number; end: number; kind: 'date' | 'clock' | 'relative'; value: string }> = [];
+  const starts = /(?:^|[ ,])(?=[^\s,])/gu;
+  for (const match of text.matchAll(starts)) {
+    const start = match.index + match[0].length;
+    if (spans.some(span => start < span.end)) continue;
+    const suffix = text.slice(start);
+    if (/^через\s/iu.test(suffix)) {
+      const body = suffix.slice('через '.length);
+      const number = takeNumber(body);
+      const unitInput = number?.rest ?? body;
+      const unit = /^(минут[ауы]?|час(?:а|ов)?|день|дня|дней|сутки|недел[юиь])(?=[ ,]|$)/iu.exec(unitInput);
+      if (!unit) continue;
+      if (number && number.value < 1) return;
+      const tail = afterToken(unitInput, unit[0].length);
+      const end = text.length - tail.length;
+      spans.push({ start, end, kind: 'relative', value: text.slice(start, end).replace(/[ ,]+$/u, '') });
+      continue;
+    }
+    if (/^в\s/iu.test(suffix) || /^\d{1,2}:\d{2}(?=[ ,]|$)/u.test(suffix)) {
+      const clock = takeClock(suffix);
+      if (!clock) {
+        if (/^(?:в )?\d{1,2}:\d{2}/iu.test(suffix)) return;
+        continue;
+      }
+      const end = text.length - clock.rest.length;
+      spans.push({ start, end, kind: 'clock', value: text.slice(start, end).replace(/[ ,]+$/u, '') });
+      continue;
+    }
+    const date = takeDate(suffix, today, false);
+    if (!date) continue;
+    if (date.invalid) return;
+    const end = text.length - date.rest.length;
+    spans.push({ start, end, kind: 'date', value: text.slice(start, end).replace(/[ ,]+$/u, '') });
+  }
+
+  const dates = spans.filter(span => span.kind === 'date');
+  const clocks = spans.filter(span => span.kind === 'clock');
+  const relatives = spans.filter(span => span.kind === 'relative');
+  if (dates.length > 1 || clocks.length > 1 || relatives.length > 1 ||
+      relatives.length && (dates.length || clocks.length) || !clocks.length && !relatives.length) return;
+  const schedule = relatives[0]?.value ?? [dates[0]?.value, clocks[0]?.value].filter(Boolean).join(' ');
+  let title = text;
+  for (const span of [...spans].sort((a, b) => b.start - a.start)) {
+    title = title.slice(0, span.start) + ' ' + title.slice(span.end);
+  }
+  title = title.replace(/\s+/gu, ' ').replace(/^[,;:\s]+|[,;:\s]+$/gu, '');
+  if (!title) return;
+  return parseReminderUtterance(schedule + ' ' + title, now);
+}

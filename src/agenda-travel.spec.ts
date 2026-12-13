@@ -18,3 +18,13 @@ it('keeps the original title if the preposition does not identify a place or sea
   expect(await resolveCalendarPlace('Звонок с друзьями', resolve)).toEqual({ title: 'Звонок с друзьями' });
   expect(resolve).toHaveBeenCalledTimes(2);
 });
+
+it.each([
+  ['в Гринвиче встреча с друзьями', 'Гринвиче', 'встреча с друзьями'],
+  ['на площади 905 года встреча с друзьями', 'площади 905 года', 'встреча с друзьями'],
+  ['в Гринвиче, встреча с друзьями', 'Гринвиче', 'встреча с друзьями'],
+])('recognizes the place before the event name in %s', async (phrase, query, title) => {
+  const place = { name: 'Найденное место', latitude: 56.8, longitude: 60.6 };
+  const resolve = jest.fn(async (value: string) => value === query ? place : undefined);
+  expect(await resolveCalendarPlace(phrase, resolve)).toEqual({ title, place });
+});
