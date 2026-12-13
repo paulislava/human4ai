@@ -38,6 +38,8 @@ it('rejects invalid dates and times and commands without a schedule or title', (
 it('distinguishes spoken calendar row numbers from event titles', () => {
   expect(parseCalendarEventNumber('событие 2.')).toBe(2);
   expect(parseCalendarEventNumber('событие № 2')).toBe(2);
+  expect(parseCalendarEventNumber('соытие 2')).toBe(2);
+  expect(parseCalendarEventNumber('соитие номер два из календаря.')).toBe(2);
   expect(parseCalendarEventNumber('событие номер двести восемьдесят пять')).toBe(285);
   expect(parseCalendarEventNumber('событие триста один')).toBe(0);
   expect(parseCalendarEventNumber('событие в школе')).toBeUndefined();

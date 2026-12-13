@@ -644,7 +644,9 @@ it('deletes the numbered calendar event only in the confirmed visible revision o
     expect(remove).toHaveBeenCalledWith(expect.objectContaining({ title: 'Встреча', startAt: due.startAt, endAt: due.endAt,
       location: due.location, calendarUid: due.calendarUid }));
     expect(await (await poll()).json()).toMatchObject({ speechText: 'Событие удалено из календаря.' });
-    const html = await (await req('/dashboard/codex', 'GET', undefined, cookie)).text();
+    const dashboard = await req('/dashboard/codex', 'GET', undefined, cookie);
+    expect(dashboard.headers.get('content-security-policy')).toContain("font-src 'self'");
+    const html = await dashboard.text();
     expect(html).toContain('Событие календаря номер 1');
     expect(html).not.toContain('Событие календаря номер 2');
     expect(html).not.toContain(due.calendarUid);

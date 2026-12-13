@@ -897,7 +897,8 @@ export function createCodexStatus(
       return res.type('html').send(renderPlan(presentation.id, presentation.plan));
     }
     const nonce = randomBytes(16).toString('base64');
-    res.set('Content-Security-Policy', `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'self' wss://${publicOrigin.host}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`);
+    const fonts = presentation.dailyAgenda ? "font-src 'self'; " : '';
+    res.set('Content-Security-Policy', `default-src 'none'; style-src 'unsafe-inline'; ${fonts}script-src 'nonce-${nonce}'; connect-src 'self' wss://${publicOrigin.host}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`);
     if (presentation.dailyAgenda) {
       const daily = presentation.dailyAgenda;
       return res.type('html').send(daily.renderLive(nonce, presentation.id, daily.removed, daily.added));

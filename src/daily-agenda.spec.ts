@@ -94,11 +94,11 @@ test('merges today by time and reads it aloud while earlier reminders stay in th
   expect(today).toMatch(/aria-label="Напоминание номер 1">1<\/span>/);
   expect(today).not.toContain('🔔');
   expect(shown.html).not.toContain('Без времени');
-  expect(shown.html).toContain('h1,h2{color:#b6c1d5}');
+  expect(shown.html).toContain('h1,h2{color:#b6c1d5;');
   expect(shown.html).toMatch(/body\{[^}]*padding:[^;]* 0;/);
   expect(shown.html).toContain('h1{margin:0;font-weight:700;');
   expect(shown.html).toContain('h2{font-weight:400;');
-  expect(shown.html).toMatch(/h1\{[^}]*font-size:2\.85vw/);
+  expect(shown.html).toMatch(/h1\{[^}]*font-size:8\.55vw/);
   expect(shown.html).toMatch(/h2\{[^}]*font-size:2vw[^}]*margin:[^;]* \.45vw/);
   expect(shown.html).toMatch(/header\{[^}]*margin-bottom:\.65vw/);
   expect(shown.html).toMatch(/li\{[^}]*line-height:1\.5[^}]*padding:\.06em 0/);
@@ -413,4 +413,23 @@ test('sizes the plan text relative to screen width at about double the previous 
   agenda.accept({ collectedAt: now, date: '2026-12-13', events: [], reminders: [] });
   const html = (await agenda.renderForPresentation())!.html;
   expect(html).toMatch(/body\{[^}]*font:2\.85vw\/1 system-ui/);
+});
+
+test('sizes the plan headings and uses the installed Cyrillic-aware font families', async () => {
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  agenda.accept({ collectedAt: now, date: '2026-12-13', events: [],
+    reminders: [{ title: 'Ранее', dueDate: '2026-12-12', dueAt: null, overdue: true }] });
+  const html = (await agenda.renderForPresentation())!.html;
+  expect(html).toContain('font-family:Inter');
+  expect(html).toContain('font-family:Montserrat');
+  expect(html).toContain('font-size:8.55vw');
+  expect(html).toContain('font-size:4vw;margin-top:4vw');
+  expect(html).toContain('font-size:12vw');
+  expect(html).toContain('font-size:5.6vw;margin-top:5.6vw');
+  for (const family of ['inter', 'montserrat']) {
+    for (const subset of ['latin', 'cyrillic']) {
+      expect(html).toContain('/assets/agenda-fonts/' + family + '-' + subset + '.woff2');
+    }
+  }
 });

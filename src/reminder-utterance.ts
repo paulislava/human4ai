@@ -39,7 +39,8 @@ function takeNumber(text: string) {
 }
 
 export function parseCalendarEventNumber(utterance: string): number | undefined {
-  const match = /^(?:событие|мероприятие)\s+(?:номер\s+|№\s*)?(.+)$/iu.exec(utterance.trim().replace(/[.!?]+$/u, ''));
+  const spoken = utterance.trim().replace(/[.!?]+$/u, '').replace(/(?:,\s*|\s+)из\s+календаря$/iu, '').trimEnd();
+  const match = /^(?:событие|соытие|соитие|мероприятие)\s+(?:номер\s+|№\s*)?(.+)$/iu.exec(spoken);
   if (!match) return;
   const text = match[1].toLowerCase();
   let value: number;

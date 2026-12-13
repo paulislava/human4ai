@@ -31,6 +31,17 @@ export function createServer(
   localMcpAuth?: RequestHandler,
 ) {
   const app = express();
+  const agendaFonts: Record<string, string> = {
+    'inter-latin.woff2': require.resolve('@fontsource-variable/inter/files/inter-latin-wght-normal.woff2'),
+    'inter-cyrillic.woff2': require.resolve('@fontsource-variable/inter/files/inter-cyrillic-wght-normal.woff2'),
+    'montserrat-latin.woff2': require.resolve('@fontsource-variable/montserrat/files/montserrat-latin-wght-normal.woff2'),
+    'montserrat-cyrillic.woff2': require.resolve('@fontsource-variable/montserrat/files/montserrat-cyrillic-wght-normal.woff2'),
+  };
+  app.get('/assets/agenda-fonts/:file', (req, res, next) => {
+    const file = Object.hasOwn(agendaFonts, req.params.file) ? agendaFonts[req.params.file] : undefined;
+    if (!file) return next();
+    return res.type('font/woff2').sendFile(file, { maxAge: '1h', dotfiles: 'allow' });
+  });
   const gitlab =
     gitlabWaiter ??
     new GitLabWaitService(

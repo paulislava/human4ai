@@ -402,15 +402,20 @@ export class DailyAgenda {
     const sync = remindersAt === undefined ? '' :
       `<span class="sync" aria-label="Последняя синхронизация напоминаний"><span class="sync-icon" aria-hidden="true">⟳</span> <time datetime="${new Date(remindersAt).toISOString()}">${dateLabel(dateAt(remindersAt), snapshot.date)}, ${clock.format(remindersAt)}</time></span>`;
     return `<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>План ${dateLabel(snapshot.date, snapshot.date)}</title>
-    <style>body{background:#131923;color:#f5f7fa;font:2.85vw/1 system-ui;padding:.65vw 1.5vw 0;margin:auto}main{max-width:none;margin-inline:auto}
+    <style>
+    @font-face{font-family:Inter;src:url('/assets/agenda-fonts/inter-latin.woff2') format('woff2');font-style:normal;font-weight:100 900;font-display:swap;unicode-range:U+0000-024F,U+1E00-1EFF,U+2000-206F,U+20A0-20CF,U+2113,U+2C60-2C7F,U+A720-A7FF}
+    @font-face{font-family:Inter;src:url('/assets/agenda-fonts/inter-cyrillic.woff2') format('woff2');font-style:normal;font-weight:100 900;font-display:swap;unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
+    @font-face{font-family:Montserrat;src:url('/assets/agenda-fonts/montserrat-latin.woff2') format('woff2');font-style:normal;font-weight:100 900;font-display:swap;unicode-range:U+0000-024F,U+1E00-1EFF,U+2000-206F,U+20A0-20CF,U+2113,U+2C60-2C7F,U+A720-A7FF}
+    @font-face{font-family:Montserrat;src:url('/assets/agenda-fonts/montserrat-cyrillic.woff2') format('woff2');font-style:normal;font-weight:100 900;font-display:swap;unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
+    body{background:#131923;color:#f5f7fa;font:2.85vw/1 system-ui;font-family:Inter,system-ui;padding:.65vw 1.5vw 0;margin:auto}main{max-width:none;margin-inline:auto}
     header{display:flex;align-items:baseline;justify-content:space-between;gap:.65em 1.5em;flex-wrap:wrap;margin-bottom:.65vw}
-    h1,h2{color:#b6c1d5}h1{margin:0;font-weight:700;font-size:2.85vw}h2{font-weight:400;font-size:2vw;margin:.6vw 0 .45vw}p,.sync{color:#b6c1d5}.sync{margin-left:auto;white-space:nowrap;font-size:.72em;font-variant-numeric:tabular-nums}.sync[data-mac-connected="true"] .sync-icon{color:#9ee9b0}
+    h1,h2{color:#b6c1d5;font-family:Montserrat,system-ui}h1{margin:0;font-weight:700;font-size:8.55vw}h2{font-weight:400;font-size:2vw;margin:.6vw 0 .45vw}section[data-agenda-section="overdue"]>h2{font-size:4vw;margin-top:4vw}p,.sync{color:#b6c1d5}.sync{margin-left:auto;white-space:nowrap;font-size:.72em;font-variant-numeric:tabular-nums}.sync[data-mac-connected="true"] .sync-icon{color:#9ee9b0}
     ul{padding:0;margin:0;list-style:none}li{display:grid;grid-template-columns:1.1em minmax(5.4em,auto) minmax(0,1fr);align-items:center;line-height:1.5;gap:.3em;padding:.06em 0;border-bottom:1px solid #45536a}
     .source{display:grid;place-items:center;width:1.1em;height:1.1em;border-radius:.3em;font-size:.82em;line-height:1;background:#233b56;font-variant-numeric:tabular-nums}
     .source.calendar{color:#c9e2ff}
     .source.reminder{background:#463821;color:#ffd88a;font-variant-numeric:tabular-nums}.time{color:#fff;font-variant-numeric:tabular-nums;font-size:.83em}.agenda-title{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .agenda-content{min-width:0}.travel{display:flex;flex-wrap:wrap;gap:0 .4em;color:#b6c1d5;font-size:.7em}.travel:empty{display:none}.travel-mode{white-space:nowrap}.travel-credit{color:#b6c1d5;font-size:.55em}
-    @media(max-width:520px){body,h1{font-size:4vw}h2{font-size:2.8vw}li{grid-template-columns:1.2em minmax(0,1fr)}.source{grid-row:span 2}.agenda-title,.agenda-content{grid-column:2}}</style>
+    @media(max-width:520px){body{font-size:4vw}h1{font-size:12vw}h2{font-size:2.8vw}section[data-agenda-section="overdue"]>h2{font-size:5.6vw;margin-top:5.6vw}li{grid-template-columns:1.2em minmax(0,1fr)}.source{grid-row:span 2}.agenda-title,.agenda-content{grid-column:2}}</style>
     <header><h1>План ${dateLabel(snapshot.date, snapshot.date)}</h1>${sync}<a class="travel-credit" href="https://www.openstreetmap.org/copyright"${[...(live?.travel.values() ?? [])].some(routes => routes.length) ? '' : ' hidden'}>© OpenStreetMap</a></header><main>
     ${snapshot.calendarAvailable === false ? '<p>Снимок календаря недоступен.</p>' : ''}
     ${today ? `<section data-agenda-section="today" aria-label="Сегодня"><ul>${today}</ul></section>` : ''}
