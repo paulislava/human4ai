@@ -119,7 +119,7 @@ test('Yandex account linking requires a one-use pairing code and refresh and unl
   expect(login.status).toBe(200);
   const formAction = (response: Response) => response.headers.get('Content-Security-Policy')
     ?.split(';').map(directive => directive.trim()).find(directive => directive.startsWith('form-action '));
-  expect(formAction(login)).toBe(`form-action 'self' ${redirectUri}`);
+  expect(formAction(login)).toBe("form-action 'self'");
   const hiddenFlow = /name="flow" value="([^"]+)"/.exec(await login.text())?.[1];
   expect(hiddenFlow).toBeTruthy();
   const cookie = login.headers.get('Set-Cookie')?.split(';')[0];
@@ -128,14 +128,22 @@ test('Yandex account linking requires a one-use pairing code and refresh and unl
     method: 'POST', redirect: 'manual', body: new URLSearchParams(body),
     headers: withCookie ? { Cookie: cookie! } : {},
   });
-  expect((await post(authUrl, { flow: hiddenFlow!, pairing_code: pairing }, false)).status).toBe(400);
+  const unbound = await post(authUrl, { flow: hiddenFlow!, pairing_code: pairing }, false);
+  expect(unbound.status).toBe(400);
+  expect(await unbound.text()).toContain('Форма привязки устарела');
   expect((await post(authUrl, { flow: 'wrong', pairing_code: pairing })).status).toBe(400);
   const retry = await post(authUrl, { flow: hiddenFlow!, pairing_code: 'incorrect' });
   expect(retry.status).toBe(400);
-  expect(formAction(retry)).toBe(`form-action 'self' ${redirectUri}`);
+  expect(formAction(retry)).toBe("form-action 'self'");
   const linked = await post(authUrl, { flow: hiddenFlow!, pairing_code: pairing });
-  expect(linked.status).toBe(303);
-  const callback = new URL(linked.headers.get('Location')!);
+  expect(linked.status).toBe(200);
+  expect(linked.headers.get('Location')).toBeNull();
+  expect(linked.headers.get('Referrer-Policy')).toBe('no-referrer');
+  const continuation = await linked.text();
+  const userLink = /href="([^"]+)">Продолжить в Яндекс/.exec(continuation)?.[1];
+  expect(userLink).toBeTruthy();
+  expect(continuation).toContain(`http-equiv="refresh" content="0;url=${userLink}"`);
+  const callback = new URL(userLink!.replace(/&amp;/g, '&'));
   expect(callback.origin + callback.pathname).toBe(redirectUri);
   expect(callback.searchParams.get('state')).toBe(oauth.state);
   expect((await post(authUrl, { flow: hiddenFlow!, pairing_code: pairing })).status).toBe(400);

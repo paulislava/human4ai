@@ -132,6 +132,16 @@ ${failure ? '<p role="alert">Код недействителен или истё
 <button type="submit">Подключить</button></form></html>`;
 }
 
+function continueLinkPage(url: URL) {
+  const link = url.href.replaceAll('&', '&amp;');
+  return `<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Продолжение привязки Human4AI</title>
+<meta http-equiv="refresh" content="0;url=${link}">
+<h1>Код принят</h1>
+<p>Если переход не начался, продолжите в этой вкладке.</p>
+<p><a href="${link}">Продолжить в Яндекс</a></p></html>`;
+}
+
 function oauthError(res: Response, error: string, status = 400) {
   return res.status(status).json({ error });
 }
@@ -379,7 +389,7 @@ export function createSmartHomeRouter(config: SmartHomeConfig, options: {
   router.use(`${base}/oauth`, (_req, res, next) => {
     res.set({
       'Cache-Control': 'no-store',
-      'Content-Security-Policy': `default-src 'none'; form-action 'self' ${yandexRedirect}; frame-ancestors 'none'; base-uri 'none'`,
+      'Content-Security-Policy': "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
       'Referrer-Policy': 'no-referrer',
       'X-Content-Type-Options': 'nosniff',
     });
@@ -403,7 +413,9 @@ export function createSmartHomeRouter(config: SmartHomeConfig, options: {
     const pairingCode = req.body?.pairing_code;
     const cookie = req.get('Cookie')?.split(';').map(value => value.trim()).find(value => value.startsWith(`${flowCookie}=`))?.slice(flowCookie.length + 1);
     if (typeof flow !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(flow) || !sameSecret(cookie, flow)) {
-      oauthError(res, 'invalid_request');
+      res.status(400).type('html').send(`<!doctype html><html lang="ru"><meta charset="utf-8">
+<title>Привязка Human4AI</title><h1>Форма привязки устарела</h1>
+<p>Вернитесь в «Дом с Алисой» и снова нажмите «Привязать к Яндексу».</p></html>`);
       return;
     }
     const authorized = typeof pairingCode === 'string' && /^[A-Za-z0-9_-]{16}$/.test(pairingCode.trim())
@@ -419,7 +431,7 @@ export function createSmartHomeRouter(config: SmartHomeConfig, options: {
     redirect.searchParams.set('client_id', clientId);
     if (authorized.scope) redirect.searchParams.set('scope', authorized.scope);
     res.clearCookie(flowCookie, { secure: true, httpOnly: true, sameSite: 'strict', path: '/' });
-    res.redirect(303, redirect.href);
+    res.type('html').send(continueLinkPage(redirect));
   });
 
   router.post(`${base}/oauth/token`, form, (req, res) => {
