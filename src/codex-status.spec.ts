@@ -89,7 +89,13 @@ it('registers a display and only queues an explicitly approved plan after the ex
     const first = await show();
     expect((await request(target + '/approve', 'office', 'POST', { presentationId: first })).status).toBe(409);
     expect((await request(queue, 'executor')).status).toBe(204);
-    const active = await show();
+    const stage = await (await request('/mcp/plans', 'planner', 'POST', {
+      jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'stage_plan', arguments: prompt },
+    })).json();
+    expect(stage.result.structuredContent).toEqual({ status: 'staged' });
+    const publish = () => request('/api/codex/presentations/living-room/show-staged-plan', 'living', 'POST', { target: 'office' });
+    const active = (await (await publish()).json()).presentationId as string;
+    expect(await (await publish()).json()).toEqual({ presentationId: active });
     expect(enrollment.retireApproval).toHaveBeenCalledWith('office', first);
     const cmd = await (await request(target + '/command', 'desktop-collector')).json();
     expect(cmd.revision).toBe(active);
@@ -112,6 +118,7 @@ it('registers a display and only queues an explicitly approved plan after the ex
     expect((await request(queue + '/' + active + '/claim', 'executor', 'POST')).status).toBe(409);
     expect((await request(queue + '/' + active + '/result', 'executor', 'POST', { status: 'completed' })).status).toBe(204);
     expect((await request(queue, 'executor')).status).toBe(204);
+    expect((await publish()).status).toBe(404);
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     db.close();

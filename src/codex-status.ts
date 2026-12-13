@@ -38,6 +38,7 @@ type Options = {
   sources: Record<Source, string>;
   targets: Record<string, Screen>;
 };
+type Draft = { title: string; html: string; plan: string; sessionId: string; profile: string; expires: number };
 type Presentation = {
   id: string; action: 'open' | 'close'; expires: number;
   plan?: { title: string; html: string; text: string; viewed: boolean; approved: boolean };
@@ -132,6 +133,8 @@ export function createCodexStatus(
   const cookies = new Map<string, { target: string; id: string; expires: number }>();
   const activeSpeech = new Map<string, Promise<void>>();
   const revisions = new Map<string, string>();
+  let staged: Draft | undefined;
+  let stagedPresentation: { target: string; id: string } | undefined;
   if (enrollment) {
     for (const { id, target } of plans.outstandingSwitches()) {
       enrollment.retireApproval(target, id);
@@ -155,6 +158,7 @@ export function createCodexStatus(
   const retention = setInterval(() => {
     if (!db.open) { clearInterval(retention); return; }
     prune.run(now() - day);
+    if (staged && staged.expires <= now()) staged = undefined;
     for (const [target, item] of presentations) {
       if (item.expires <= now()) retirePlan(target);
     }
@@ -339,6 +343,10 @@ export function createCodexStatus(
     if (item.plan.approved) return true;
     if (!plans.approve(item.id)) return false;
     item.plan.approved = true;
+    if (stagedPresentation?.id === item.id) {
+      staged = undefined;
+      stagedPresentation = undefined;
+    }
     removeApproval(target, item.id);
     return true;
   }
@@ -349,6 +357,56 @@ export function createCodexStatus(
     if (!screen || !authorized(req, screen.token)) return res.sendStatus(401);
     if (req.body?.enabled === false) return res.sendStatus(204);
     return res.sendStatus(approvePlan(target, req.body?.presentationId) ? 204 : 409);
+  });
+
+  function closeStagedPresentation() {
+    if (!stagedPresentation) return;
+    const { target, id } = stagedPresentation;
+    stagedPresentation = undefined;
+    if (presentations.get(target)?.id !== id) return;
+    retirePlan(target);
+    const closeRevision = token();
+    revisions.set(target, closeRevision);
+    presentations.set(target, { id: closeRevision, action: 'close', expires: now() + day });
+  }
+
+  function publishPlan(target: string, screen: Screen, draft: Draft) {
+    const active = presentations.get(target);
+    if (stagedPresentation?.target === target && active?.id === stagedPresentation.id &&
+        active.expires > now() && active.plan) return active.id;
+    closeStagedPresentation();
+    retirePlan(target);
+    const revision = token();
+    plans.register({ id: revision, sessionId: draft.sessionId, profile: draft.profile, plan: draft.plan });
+    try {
+      if (screen.approvalName && enrollment) {
+        plans.attachApproval(revision, target);
+        enrollment.approval(target, screen, revision);
+      }
+    } catch {
+      plans.retire(revision);
+      throw new Error('Не удалось зарегистрировать подтверждение плана.');
+    }
+    revisions.set(target, revision);
+    presentations.set(target, { id: revision, action: 'open', expires: draft.expires,
+      plan: { title: draft.title, html: draft.html, text: draft.plan, viewed: false, approved: false } });
+    stagedPresentation = { target, id: revision };
+    return revision;
+  }
+
+  router.post('/api/codex/presentations/:source/show-staged-plan', (req, res) => {
+    const source = req.params.source;
+    const sourceScreen = Object.hasOwn(options.targets, source) ? options.targets[source] : undefined;
+    if (!sourceScreen || !authorized(req, sourceScreen.token)) return res.sendStatus(401);
+    const target = req.body?.target;
+    const screen = typeof target === 'string' && Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
+    if (!screen) return res.sendStatus(400);
+    if (!staged || staged.expires <= now()) return res.sendStatus(404);
+    try {
+      return res.json({ presentationId: publishPlan(target, screen, staged) });
+    } catch {
+      return res.sendStatus(503);
+    }
   });
 
   router.post('/dashboard/codex/approve', urlencoded({ extended: false, limit: '1kb' }), (req, res) => {
@@ -406,36 +464,39 @@ export function createCodexStatus(
     const reply = (result: object) => res.json({ jsonrpc: '2.0', id, result });
     if (method === 'initialize') return reply({ protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'human4ai-plans', version: '1.0.0' } });
     if (method === 'ping') return reply({});
-    if (method === 'tools/list') return reply({ tools: [{
-      name: 'show_plan', description: 'Показать HTML-план на экране и ожидать явное подтверждение',
-      inputSchema: { type: 'object', properties: planProperties, required: Object.keys(planProperties), additionalProperties: false },
-    }] });
-    if (method !== 'tools/call' || params?.name !== 'show_plan') return res.json({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Unknown method or tool' } });
+    if (method === 'tools/list') {
+      const { target: _target, ...draftProperties } = planProperties;
+      return reply({ tools: [{
+        name: 'show_plan', description: 'Показать HTML-план на экране и ожидать явное подтверждение',
+        inputSchema: { type: 'object', properties: planProperties, required: Object.keys(planProperties), additionalProperties: false },
+      }, {
+        name: 'stage_plan', description: 'Подготовить HTML-план. Экран для показа будет выбран отдельно.',
+        inputSchema: { type: 'object', properties: draftProperties, required: Object.keys(draftProperties), additionalProperties: false },
+      }] });
+    }
+    const tool = params?.name;
+    if (method !== 'tools/call' || (tool !== 'show_plan' && tool !== 'stage_plan')) return res.json({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Unknown method or tool' } });
     const input = params.arguments ?? {};
     const { target, sessionId, profile, plan, html } = input;
     const screen = typeof target === 'string' && Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
     const title = safeText(input.title, 120);
-    if (!screen || !title || typeof sessionId !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(sessionId) ||
-        !['codex', 'codex-sokrat'].includes(profile) || typeof plan !== 'string' || !plan.trim() || plan.length > 32000 ||
+    if ((tool === 'show_plan' && !screen) || !title || typeof sessionId !== 'string' ||
+        !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(sessionId) ||
+        !['codex', 'codex-sokrat'].includes(profile) || typeof plan !== 'string' || !plan.trim() ||
+        plan.length > 32000 || plan.includes('\0') ||
         typeof html !== 'string' || !html.trim() || html.length > 65000) {
-      return reply({ isError: true, content: [{ type: 'text', text: 'Укажите экран, ID сессии, профиль, план и HTML.' }] });
+      return reply({ isError: true, content: [{ type: 'text', text: 'Укажите ID сессии, профиль, план и HTML. Для немедленного показа выберите экран.' }] });
     }
-    const revision = token();
-    retirePlan(target);
-    plans.register({ id: revision, sessionId, profile, plan });
+    closeStagedPresentation();
+    staged = { title, html, plan, sessionId, profile, expires: now() + 30 * 60000 };
+    let result;
     try {
-      if (screen.approvalName && enrollment) {
-        plans.attachApproval(revision, target);
-        enrollment.approval(target, screen, revision);
-      }
-    } catch {
-      plans.retire(revision);
-      return reply({ isError: true, content: [{ type: 'text', text: 'Не удалось зарегистрировать подтверждение плана.' }] });
+      result = tool === 'show_plan' && screen
+        ? { presentationId: publishPlan(target, screen, staged), status: 'awaiting_approval' }
+        : { status: 'staged' };
+    } catch (error) {
+      return reply({ isError: true, content: [{ type: 'text', text: (error as Error).message }] });
     }
-    revisions.set(target, revision);
-    presentations.set(target, { id: revision, action: 'open', expires: now() + 30 * 60000,
-      plan: { title, html, text: plan, viewed: false, approved: false } });
-    const result = { presentationId: revision, status: 'awaiting_approval' };
     return reply({ content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result });
   });
   router.get('/mcp/plans', (_req, res) => res.sendStatus(405));
