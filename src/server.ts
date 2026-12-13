@@ -1,8 +1,6 @@
 import express, { NextFunction, Request, RequestHandler, Response } from 'express';
 import { config } from './config';
 import { codexStatusOptions, createCodexStatus } from './codex-status';
-import { createICloudCalendarWriter, makeICloudCalendarReader } from './icloud-calendar';
-import { createAgendaMaps } from './agenda-maps';
 import { createManagedSmartHomeRegistry, createSmartHomeRouter, smartHomeConfigFromEnv } from './smart-home';
 import { TaskStore } from './db';
 import { parseAskThreadId } from './ask-thread';
@@ -31,17 +29,6 @@ export function createServer(
   localMcpAuth?: RequestHandler,
 ) {
   const app = express();
-  const agendaFonts: Record<string, string> = {
-    'inter-latin.woff2': require.resolve('@fontsource-variable/inter/files/inter-latin-wght-normal.woff2'),
-    'inter-cyrillic.woff2': require.resolve('@fontsource-variable/inter/files/inter-cyrillic-wght-normal.woff2'),
-    'montserrat-latin.woff2': require.resolve('@fontsource-variable/montserrat/files/montserrat-latin-wght-normal.woff2'),
-    'montserrat-cyrillic.woff2': require.resolve('@fontsource-variable/montserrat/files/montserrat-cyrillic-wght-normal.woff2'),
-  };
-  app.get('/assets/agenda-fonts/:file', (req, res, next) => {
-    const file = Object.hasOwn(agendaFonts, req.params.file) ? agendaFonts[req.params.file] : undefined;
-    if (!file) return next();
-    return res.type('font/woff2').sendFile(file, { maxAge: '1h', dotfiles: 'allow' });
-  });
   const gitlab =
     gitlabWaiter ??
     new GitLabWaitService(
@@ -66,12 +53,6 @@ export function createServer(
 
   const statusOptions = codexStatusOptions(process.env, config.publicUrl);
   if (statusOptions) {
-    statusOptions.readCalendar = makeICloudCalendarReader(process.env);
-    statusOptions.calendarWriter = createICloudCalendarWriter(process.env);
-    const maps = createAgendaMaps(process.env);
-    statusOptions.agendaMaps = maps;
-    const origin = process.env.AGENDA_HOME_ADDRESS?.trim();
-    if (origin) statusOptions.agendaOrigin = () => maps.resolve(origin);
     const codexStatus = createCodexStatus(store.db, statusOptions, Date.now, smartHome && {
       async display(target, screen) {
         const url = new URL(`/api/codex/presentations/${encodeURIComponent(target)}`, config.publicUrl).href;
