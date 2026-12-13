@@ -402,15 +402,15 @@ export class DailyAgenda {
     const sync = remindersAt === undefined ? '' :
       `<span class="sync" aria-label="Последняя синхронизация напоминаний"><span class="sync-icon" aria-hidden="true">⟳</span> <time datetime="${new Date(remindersAt).toISOString()}">${dateLabel(dateAt(remindersAt), snapshot.date)}, ${clock.format(remindersAt)}</time></span>`;
     return `<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>План ${dateLabel(snapshot.date, snapshot.date)}</title>
-    <style>body{background:#131923;color:#f5f7fa;font:2.85vw/1 system-ui;padding:.3vw 1vw 0;margin:auto}main{max-width:none;margin-inline:auto}
-    header{display:flex;align-items:baseline;justify-content:space-between;gap:.65em 1.5em;flex-wrap:wrap}
-    h1,h2{color:#b6c1d5}h1{margin:0;font-weight:700;font-size:1em}h2{font-weight:400;font-size:.7em;margin:.15em 0 0}p,.sync{color:#b6c1d5}.sync{margin-left:auto;white-space:nowrap;font-size:.72em;font-variant-numeric:tabular-nums}.sync[data-mac-connected="true"] .sync-icon{color:#9ee9b0}
-    ul{padding:0;margin:0;list-style:none}li{display:grid;grid-template-columns:1.1em minmax(5.4em,auto) minmax(0,1fr);align-items:center;gap:.2em;padding:.035em 0;border-bottom:1px solid #45536a}
-    .source{display:grid;place-items:center;width:1.1em;height:1.1em;border-radius:.3em;font-size:.82em;background:#233b56;font-variant-numeric:tabular-nums}
+    <style>body{background:#131923;color:#f5f7fa;font:2.85vw/1 system-ui;padding:.65vw 1.5vw 0;margin:auto}main{max-width:none;margin-inline:auto}
+    header{display:flex;align-items:baseline;justify-content:space-between;gap:.65em 1.5em;flex-wrap:wrap;margin-bottom:.65vw}
+    h1,h2{color:#b6c1d5}h1{margin:0;font-weight:700;font-size:2.85vw}h2{font-weight:400;font-size:2vw;margin:.6vw 0 .45vw}p,.sync{color:#b6c1d5}.sync{margin-left:auto;white-space:nowrap;font-size:.72em;font-variant-numeric:tabular-nums}.sync[data-mac-connected="true"] .sync-icon{color:#9ee9b0}
+    ul{padding:0;margin:0;list-style:none}li{display:grid;grid-template-columns:1.1em minmax(5.4em,auto) minmax(0,1fr);align-items:center;line-height:1.5;gap:.3em;padding:.06em 0;border-bottom:1px solid #45536a}
+    .source{display:grid;place-items:center;width:1.1em;height:1.1em;border-radius:.3em;font-size:.82em;line-height:1;background:#233b56;font-variant-numeric:tabular-nums}
     .source.calendar{color:#c9e2ff}
     .source.reminder{background:#463821;color:#ffd88a;font-variant-numeric:tabular-nums}.time{color:#fff;font-variant-numeric:tabular-nums;font-size:.83em}.agenda-title{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .agenda-content{min-width:0}.travel{display:flex;flex-wrap:wrap;gap:0 .4em;color:#b6c1d5;font-size:.7em}.travel:empty{display:none}.travel-mode{white-space:nowrap}.travel-credit{color:#b6c1d5;font-size:.55em}
-    @media(max-width:520px){body{font-size:4vw}li{grid-template-columns:1.2em minmax(0,1fr)}.source{grid-row:span 2}.agenda-title,.agenda-content{grid-column:2}}</style>
+    @media(max-width:520px){body,h1{font-size:4vw}h2{font-size:2.8vw}li{grid-template-columns:1.2em minmax(0,1fr)}.source{grid-row:span 2}.agenda-title,.agenda-content{grid-column:2}}</style>
     <header><h1>План ${dateLabel(snapshot.date, snapshot.date)}</h1>${sync}<a class="travel-credit" href="https://www.openstreetmap.org/copyright"${[...(live?.travel.values() ?? [])].some(routes => routes.length) ? '' : ' hidden'}>© OpenStreetMap</a></header><main>
     ${snapshot.calendarAvailable === false ? '<p>Снимок календаря недоступен.</p>' : ''}
     ${today ? `<section data-agenda-section="today" aria-label="Сегодня"><ul>${today}</ul></section>` : ''}
