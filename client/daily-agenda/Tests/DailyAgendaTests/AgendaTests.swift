@@ -139,3 +139,21 @@ private func instant(_ text: String) -> Date {
     #expect(!AgendaDay.matchesReminderDeadline(timed, date: "2026-12-13", at: nil))
     #expect(!AgendaDay.matchesReminderDeadline(timed, date: "2026-12-12", at: timedAt))
 }
+
+@Test func eventLocationsAreIncludedOnlyWhenUsable() throws {
+    let time = instant("2026-12-13T08:00:00Z")
+    func event(_ title: String, location: String?) -> EventInput {
+        EventInput(title: title, start: time, end: time.addingTimeInterval(3600),
+                   allDay: false, location: location)
+    }
+    let snapshot = AgendaDay(at: time).snapshot(from: AgendaRecords(events: [
+        event("A", location: " Кофейня, 5\nВход со двора "),
+        event("B", location: "\n "),
+        event("C", location: String(repeating: "Я", count: 257)),
+        event("D", location: nil)
+    ], reminders: []))
+    let json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)) as? [String: Any])
+    let events = try #require(json["events"] as? [[String: Any]])
+    #expect(events[0]["location"] as? String == "Кофейня, 5 Вход со двора")
+    #expect(events.dropFirst().allSatisfy { $0["location"] == nil })
+}

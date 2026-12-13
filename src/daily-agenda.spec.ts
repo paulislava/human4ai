@@ -90,7 +90,7 @@ test('merges today by time and reads it aloud while earlier reminders stay in th
   expect(shown.html).not.toContain('Снимок Mac');
   const [today, overdue] = shown.html.split('<h2>Просрочено</h2>');
   expect(today).toMatch(/11:30.*Morning reminder.*12:00.*Planning meeting.*Untimed reminder/s);
-  expect(today).toContain('aria-label="Календарь"');
+  expect(today).toContain('aria-label="Событие календаря номер 1"');
   expect(today).toMatch(/aria-label="Напоминание номер 1">1<\/span>/);
   expect(today).not.toContain('🔔');
   expect(shown.html).not.toContain('Без времени');
@@ -231,4 +231,128 @@ test('sorts an untimed future reminder before timed reminders on the next local 
   const first = shown.reminderAddition({ id: 'a', title: 'tomorrow', dueDate: '2026-12-14', dueAt: null, overdue: false }, 1);
   const second = shown.reminderAddition({ id: 'b', title: 'day after', dueDate: '2026-12-15', dueAt: Date.parse('2026-12-14T19:30:00Z'), overdue: false }, 2);
   expect(first.order).toBeLessThan(second.order);
+});
+
+test('shows route durations and distances above calendar titles and updates an open agenda', async () => {
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  expect(agenda.accept({ collectedAt: now, date: '2026-12-13', events: [
+    { title: 'Встреча', startAt: now, endAt: now + 3600000, allDay: false, location: 'Екатеринбург, Малышева 1' },
+    { title: 'Без адреса', startAt: now + 3600000, endAt: now + 7200000, allDay: false },
+  ], reminders: [] })).toBe(true);
+  const shown: any = (await agenda.renderForPresentation())!;
+  expect(shown.locations()).toEqual(['Екатеринбург, Малышева 1']);
+  const before = shown.renderLive('nonce', 'revision', new Set());
+  expect(before).not.toContain('Малышева');
+  expect(before.split('<script')[0]).not.toContain('🚶');
+  const routes = [
+    { mode: 'walking' as const, distanceMeters: 1500, durationSeconds: 1200 },
+    { mode: 'transit' as const, distanceMeters: 5200, durationSeconds: 900 },
+    { mode: 'driving' as const, distanceMeters: 4200, durationSeconds: 480 },
+    { mode: 'bicycle' as const, distanceMeters: 2000, durationSeconds: 600 },
+  ];
+  const patch = shown.setTravel('Екатеринбург, Малышева 1', routes);
+  expect(patch).toHaveLength(1);
+  expect(patch[0]).toEqual({ key: expect.stringMatching(/^[a-f0-9]{64}$/), routes });
+  const html = shown.renderLive('nonce', 'revision', new Set());
+  const row = html.slice(html.indexOf('data-travel-key='));
+  expect(row).toMatch(/🚶.*20 мин.*1,5 км.*🚌.*15 мин.*5,2 км.*🚗.*8 мин.*4,2 км.*🚲.*10 мин.*2 км.*Встреча/s);
+  expect(html).not.toContain('Малышева');
+  expect(html).toContain('Пешком');
+  expect(shown.setTravel('другой адрес', routes)).toEqual([]);
+  shown.updateCalendar('create', { title: 'Новая', startAt: now + 1000, endAt: now + 2000, allDay: false, location: 'Другой адрес' });
+  expect(shown.locations()).toEqual(['Екатеринбург, Малышева 1', 'Другой адрес']);
+  expect(shown.setTravel('Другой адрес', [])).toEqual([{ key: expect.any(String), routes: [] }]);
+});
+
+test('gives calendar events independent numbers that remain stable when the open plan changes', async () => {
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  const events = [
+    { title: 'Б', startAt: now + 3600000, endAt: now + 7200000, allDay: false },
+    { title: 'А', startAt: now, endAt: now + 3600000, allDay: false },
+  ];
+  agenda.accept({ collectedAt: now, date: '2026-12-13', events, reminders: [{ title: 'Напоминание', dueAt: null, overdue: false }] });
+  const shown = (await agenda.renderForPresentation())!;
+  const html = () => shown.renderLive('nonce', 'revision', new Set());
+  expect(html()).toMatch(/aria-label="Событие календаря номер 1".*А/s);
+  expect(html()).toMatch(/aria-label="Событие календаря номер 2".*Б/s);
+  expect(html()).toMatch(/aria-label="Напоминание номер 1".*Напоминание/s);
+  shown.updateCalendar('delete', events[1]);
+  shown.updateCalendar('create', { title: 'В', startAt: now - 1000, endAt: now, allDay: false });
+  expect(html()).toMatch(/aria-label="Событие календаря номер 3".*В/s);
+  expect(html()).toMatch(/aria-label="Событие календаря номер 2".*Б/s);
+  expect(html()).toMatch(/aria-label="Напоминание номер 1".*Напоминание/s);
+});
+
+test('applies live route updates to the matching events and shows attribution', async () => {
+  const vm = await import('node:vm');
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  agenda.accept({ collectedAt: now, date: '2026-12-13', events: [
+    { title: 'Встреча', startAt: now, endAt: now + 3600000, allDay: false, location: 'Адрес' },
+  ], reminders: [] });
+  const shown: any = (await agenda.renderForPresentation())!;
+  const route = { mode: 'walking', distanceMeters: 1250, durationSeconds: 720 };
+  const patch = shown.setTravel('Адрес', [route])[0];
+  const script = /<script nonce="nonce">([\s\S]*?)<\/script>/.exec(shown.renderLive('nonce', 'revision', new Set()))![1];
+  class Element {
+    textContent = '';
+    className = '';
+    hidden = true;
+    attributes: Record<string, string> = {};
+    children: any[] = [];
+    setAttribute(name: string, value: string) { this.attributes[name] = value; }
+    append(...nodes: any[]) { this.children.push(...nodes); }
+  }
+  const target = new Element();
+  const credit = new Element();
+  let listener: any;
+  const context = {
+    document: {
+      hidden: false, body: { scrollHeight: 300 }, documentElement: { scrollHeight: 300 },
+      querySelector: (selector: string) => selector === '.travel-credit' ? credit :
+        selector === '.travel:not(:empty)' && target.children.length ? target : null,
+      querySelectorAll: (selector: string) => selector === '[data-travel-key="' + patch.key + '"]' ? [target] : [],
+      createElement: () => new Element(), createTextNode: (text: string) => ({ textContent: text }),
+      addEventListener: jest.fn(),
+    },
+    window: { innerHeight: 300, scrollY: 0, addEventListener: jest.fn() },
+    location: { protocol: 'https:', host: 'example.test' },
+    WebSocket: class { constructor() { listener = this; } send() {} close() {} },
+    MutationObserver: class { observe() {} },
+    ResizeObserver: class { observe() {} },
+    matchMedia: () => ({ matches: false, addEventListener: jest.fn() }),
+    performance: { now: () => 0 }, requestAnimationFrame: jest.fn(), cancelAnimationFrame: jest.fn(),
+    setTimeout, clearTimeout,
+  };
+  vm.runInNewContext(script, context);
+  listener.onmessage({ data: JSON.stringify({ type: 'agenda-reminders', removed: [], travel: [patch] }) });
+  expect(target.children).toHaveLength(1);
+  expect(target.children[0].attributes['aria-label']).toBe('Пешком: 12 мин · 1,3 км');
+  expect(target.children[0].children[0].textContent).toBe('🚶');
+  expect(credit.hidden).toBe(false);
+});
+
+test('retains the full supported 256-character event location for route lookup', async () => {
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  const location = 'а'.repeat(256);
+  agenda.accept({ collectedAt: now, date: '2026-12-13', events: [
+    { title: 'Встреча', startAt: now, endAt: now + 3600000, allDay: false, location },
+  ], reminders: [] });
+  const shown = (await agenda.renderForPresentation())!;
+  expect(shown.locations()).toEqual([location]);
+});
+
+test('keeps distinct calendar numbers for otherwise identical events', async () => {
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  const event = { title: 'Встреча', startAt: now, endAt: now + 3600000, allDay: false };
+  agenda.accept({ collectedAt: now, date: '2026-12-13', events: [event, event], reminders: [] });
+  const shown = (await agenda.renderForPresentation())!;
+  shown.updateCalendar('create', { ...event, title: 'Созвон', startAt: now + 1000 });
+  const html = shown.renderLive('nonce', 'revision', new Set());
+  expect([...html.matchAll(/aria-label="Событие календаря номер (\d+)"/g)].map(match => match[1]))
+    .toEqual(['1', '2', '3']);
 });

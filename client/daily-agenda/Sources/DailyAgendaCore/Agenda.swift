@@ -5,12 +5,14 @@ public struct EventInput: Sendable {
     let start: Date
     let end: Date
     let allDay: Bool
+    let location: String?
 
-    public init(title: String, start: Date, end: Date, allDay: Bool) {
+    public init(title: String, start: Date, end: Date, allDay: Bool, location: String? = nil) {
         self.title = title
         self.start = start
         self.end = end
         self.allDay = allDay
+        self.location = location
     }
 }
 
@@ -43,6 +45,7 @@ public struct AgendaRecords: Sendable {
 public struct AgendaSnapshot: Encodable, Sendable {
     public struct Event: Encodable, Sendable {
         public let title: String
+        public let location: String?
         public let startAt: Int64
         public let endAt: Int64
         public let allDay: Bool
@@ -134,7 +137,8 @@ public struct AgendaDay: Sendable {
               input.end > start || input.start == start,
               let title = displayTitle(input.title) else { return nil }
         return AgendaSnapshot.Event(
-            title: title, startAt: milliseconds(input.start), endAt: milliseconds(input.end), allDay: input.allDay
+            title: title, location: input.location.flatMap(displayLocation),
+            startAt: milliseconds(input.start), endAt: milliseconds(input.end), allDay: input.allDay
         )
     }
 
@@ -186,6 +190,12 @@ private func displayTitle(_ input: String) -> String? {
     let title = input.components(separatedBy: .controlCharacters).joined(separator: " ")
         .split(whereSeparator: \.isWhitespace).joined(separator: " ")
     return title.isEmpty ? nil : String(title.prefix(160))
+}
+
+private func displayLocation(_ input: String) -> String? {
+    let location = input.replacingOccurrences(of: #"[\x00-\x1f\x7f]+"#, with: " ", options: .regularExpression)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    return location.isEmpty || location.utf16.count > 256 ? nil : location
 }
 
 private func milliseconds(_ date: Date) -> Int64 {

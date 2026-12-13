@@ -2,6 +2,7 @@ import express, { NextFunction, Request, RequestHandler, Response } from 'expres
 import { config } from './config';
 import { codexStatusOptions, createCodexStatus } from './codex-status';
 import { createICloudCalendarWriter, makeICloudCalendarReader } from './icloud-calendar';
+import { createAgendaMaps } from './agenda-maps';
 import { createManagedSmartHomeRegistry, createSmartHomeRouter, smartHomeConfigFromEnv } from './smart-home';
 import { TaskStore } from './db';
 import { parseAskThreadId } from './ask-thread';
@@ -56,6 +57,10 @@ export function createServer(
   if (statusOptions) {
     statusOptions.readCalendar = makeICloudCalendarReader(process.env);
     statusOptions.calendarWriter = createICloudCalendarWriter(process.env);
+    const maps = createAgendaMaps(process.env);
+    statusOptions.agendaMaps = maps;
+    const origin = process.env.AGENDA_HOME_ADDRESS?.trim();
+    if (origin) statusOptions.agendaOrigin = () => maps.resolve(origin);
     const codexStatus = createCodexStatus(store.db, statusOptions, Date.now, smartHome && {
       async display(target, screen) {
         const url = new URL(`/api/codex/presentations/${encodeURIComponent(target)}`, config.publicUrl).href;

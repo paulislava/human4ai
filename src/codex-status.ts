@@ -5,9 +5,11 @@ import Database from 'better-sqlite3';
 import { Request, Response, Router, urlencoded } from 'express';
 import { PlanQueue } from './codex-plan';
 import { agendaExpiresAt, AgendaAddition, AgendaEvent, AgendaReminder, DailyAgenda, parseAgendaReminder,
-  ReminderReference, sameReminder } from './daily-agenda';
+  ReminderReference, sameReminder, TravelPatch } from './daily-agenda';
 import { agendaDayStart, parseReminderUtterance, ReminderSchedule } from './reminder-utterance';
 import type { ICloudCalendarWriter } from './icloud-calendar';
+import type { AgendaMaps, AgendaPlace, AgendaRoute } from './agenda-maps';
+import { resolveCalendarPlace } from './agenda-travel';
 
 const hour = 3600000;
 const day = 24 * hour;
@@ -49,6 +51,8 @@ type Options = {
   agendaToken?: string;
   readCalendar?: (at: Date) => Promise<AgendaEvent[]>;
   calendarWriter?: ICloudCalendarWriter;
+  agendaMaps?: AgendaMaps;
+  agendaOrigin?: () => Promise<AgendaPlace | undefined>;
   sources: Record<Source, string>;
   targets: Record<string, Screen>;
 };
@@ -57,6 +61,9 @@ type Presentation = {
   id: string; action: 'open' | 'close'; expires: number;
   dailyAgenda?: { numbers: Map<number, ReminderReference>; removed: Set<number>;
     added: AgendaAddition[]; nextNumber: number; calendarVersion: number;
+    travel: Map<string, TravelPatch>; pendingTravel: Set<string>;
+    locations: () => string[];
+    setTravel: (location: string, routes: readonly AgendaRoute[]) => TravelPatch[];
     updateCalendar: (action: 'create' | 'delete', event: AgendaEvent) => number;
     reminderAddition: (reminder: AgendaReminder & { dueDate: string }, number: number) => AgendaAddition;
     renderLive: (nonce: string, revision: string, removed: ReadonlySet<number>, added: readonly AgendaAddition[]) => string };
@@ -444,7 +451,28 @@ export function createCodexStatus(
     const daily = presentation.dailyAgenda!;
     return JSON.stringify({ type: 'agenda-reminders', removed: [...daily.removed], macConnected: agendaConnected(),
       ...(daily.added.length ? { added: daily.added } : {}),
+      ...(daily.travel.size ? { travel: [...daily.travel.values()] } : {}),
       ...(daily.calendarVersion ? { calendarVersion: daily.calendarVersion } : {}) });
+  }
+
+  function estimateTravel(presentation: Presentation, location: string, place?: AgendaPlace) {
+    const daily = presentation.dailyAgenda;
+    const maps = options.agendaMaps;
+    if (!daily || !maps || !options.agendaOrigin || daily.travel.has(location) || daily.pendingTravel.has(location)) return;
+    daily.pendingTravel.add(location);
+    const origin = options.agendaOrigin;
+    void (async () => {
+      const from = await origin();
+      if (!from || presentation.expires <= now()) return;
+      const to = place ?? await maps.resolve(location);
+      if (!to || presentation.expires <= now()) return;
+      const routes = await maps.routes(from, to);
+      if (!routes.length || presentation.expires <= now()) return;
+      const [patch] = daily.setTravel(location, routes);
+      if (!patch?.routes.length) return;
+      daily.travel.set(location, patch);
+      broadcast();
+    })().catch(() => undefined).finally(() => daily.pendingTravel.delete(location));
   }
   function broadcast() {
     let current: string | undefined;
@@ -614,10 +642,13 @@ export function createCodexStatus(
     revisions.set(target, revision);
     const time = now();
     const expires = agendaExpiresAt(time);
-    presentations.set(target, { id: revision, action: 'open', expires,
+    const presentation: Presentation = { id: revision, action: 'open', expires,
       dailyAgenda: { numbers: daily.numbers, renderLive: daily.renderLive, reminderAddition: daily.reminderAddition,
+        locations: daily.locations, setTravel: daily.setTravel, travel: new Map(), pendingTravel: new Set(),
         nextNumber: daily.nextNumber, removed: new Set(), added: [], calendarVersion: 0, updateCalendar: daily.updateCalendar },
-      speech: { speechChunks: daily.speechChunks, speechExpiresAt: new Date(Math.min(expires, time + 90000)).toISOString() } });
+      speech: { speechChunks: daily.speechChunks, speechExpiresAt: new Date(Math.min(expires, time + 90000)).toISOString() } };
+    presentations.set(target, presentation);
+    for (const location of daily.locations().slice(0, 8)) estimateTravel(presentation, location);
     return res.json({ presentationId: revision });
   });
 
@@ -715,16 +746,26 @@ export function createCodexStatus(
     if (title.length > 192) return res.sendStatus(422);
     const request: CalendarRequest = { utterance, action, target, expiresAt: time + reminderResultGrace };
     calendarRequests.set(requestKey, request);
-    const update = (event: AgendaEvent) => {
-      for (const { dailyAgenda: daily, expires } of presentations.values()) {
-        if (daily && expires > now()) daily.calendarVersion = daily.updateCalendar(action, event);
+    const update = (event: AgendaEvent, place?: AgendaPlace) => {
+      for (const presentation of presentations.values()) {
+        const daily = presentation.dailyAgenda;
+        if (!daily || presentation.expires <= now()) continue;
+        const version = daily.updateCalendar(action, event);
+        if (version === daily.calendarVersion) continue;
+        daily.calendarVersion = version;
+        if (action === 'create' && place && event.location) estimateTravel(presentation, event.location, place);
+        if (action === 'delete' && event.location && !daily.locations().includes(event.location)) daily.travel.delete(event.location);
       }
       broadcast();
     };
     void (async () => {
       if (action === 'create') {
         const startAt = schedule!.dueAt!;
-        update(await writer.create({ requestId: digest(requestKey).toString('hex'), title, startAt, endAt: startAt + hour }));
+        const maps = options.agendaMaps;
+        const entry = maps ? await resolveCalendarPlace(title, query => maps.resolve(query)) : { title };
+        const event = await writer.create({ requestId: digest(requestKey).toString('hex'), title: entry.title, startAt,
+          endAt: startAt + hour, ...(entry.place ? { location: entry.place.name } : {}) });
+        update(event, entry.place);
         request.feedback = 'Событие добавлено в календарь.';
       } else {
         const rangeStart = agendaDayStart(time, schedule?.dueDate);

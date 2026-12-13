@@ -88,7 +88,8 @@ test('discovers iCloud calendars, requests expanded occurrences, and returns onl
     ['SUMMARY:Завтра', 'DTSTART:20261213T190000Z', 'DTEND:20261213T200000Z'],
     ['SUMMARY:Весь день', 'DTSTART;VALUE=DATE:20261213', 'DESCRIPTION:private-description'],
     ['SUMMARY:Перенесено & встреча', 'RECURRENCE-ID:20261213T080000Z',
-      'DTSTART:20261213T085000Z', 'DURATION:PT30M', 'ATTENDEE:mailto:private@example.net'],
+      'DTSTART:20261213T085000Z', 'DURATION:PT30M', 'ATTENDEE:mailto:private@example.net',
+      'LOCATION:Город\\, улица\\; 5\\nВход со двора'],
     ['SUMMARY:Отменено', 'DTSTART:20261213T100000Z', 'STATUS:CANCELLED'],
     ['SUMMARY:Через полночь', 'DTSTART:20261212T180000Z', 'DTEND:20261213T082000Z'],
     ['SUMMARY:До полуночи', 'DTSTART:20261212T180000Z', 'DTEND:20261212T190000Z'],
@@ -102,7 +103,7 @@ test('discovers iCloud calendars, requests expanded occurrences, and returns onl
   await expect(reader(fetch)(now)).resolves.toEqual([
     { title: 'Через полночь', allDay: false, startAt: Date.parse('2026-12-12T18:00:00Z'), endAt: Date.parse('2026-12-13T08:20:00Z') },
     { title: 'Весь день', allDay: true, startAt: Date.parse('2026-12-12T19:00:00Z'), endAt: Date.parse('2026-12-13T19:00:00Z') },
-    { title: 'Перенесено & встреча', allDay: false, startAt: Date.parse('2026-12-13T08:50:00Z'), endAt: Date.parse('2026-12-13T09:20:00Z') },
+    { title: 'Перенесено & встреча', location: 'Город, улица; 5 Вход со двора', allDay: false, startAt: Date.parse('2026-12-13T08:50:00Z'), endAt: Date.parse('2026-12-13T09:20:00Z') },
     { title: 'Floating', allDay: false, startAt: Date.parse('2026-12-13T10:30:00Z'), endAt: Date.parse('2026-12-13T11:00:00Z') },
     { title: 'Дата со смещением', allDay: false, startAt: Date.parse('2026-12-13T17:00:00Z'), endAt: Date.parse('2026-12-13T18:00:00Z') },
   ]);
@@ -112,6 +113,7 @@ test('discovers iCloud calendars, requests expanded occurrences, and returns onl
   ]);
   const query = String(fetch.mock.calls.at(-1)?.[1]?.body);
   expect(query).toMatch(/<\w+:expand start="20261212T190000Z" end="20261213T190000Z"/);
+  expect(query).toContain('<c:prop name="LOCATION"/>');
   expect(query).not.toMatch(/description|attendee/i);
   for (const [, init] of fetch.mock.calls) {
     expect(new Headers(init?.headers).get('authorization')).toBe('Basic ' + Buffer.from('fixture@example.net:app-fixture').toString('base64'));
@@ -307,4 +309,42 @@ test('does not modify shared calendars even when the owning principal has write 
   const remove = caldavMock(...writerDiscovery(shared), multistatus(resource(href)));
   await expect(calendarWriter(remove).remove(removeInput)).resolves.toEqual({ status: 'protected' });
   expect(remove.mock.calls.at(-1)?.[1]?.method).toBe('REPORT');
+});
+
+test('serializes a location safely and checks it on an idempotent retry', async () => {
+  const location = 'Чайная, 5; вход \\ внутри';
+  const input = { ...createInput, location };
+  const fetch = caldavMock(...writerDiscovery(ownedCalendar(calendar, 'Личный')), new Response(null, { status: 201 }));
+  await expect(calendarWriter(fetch).create(input)).resolves.toEqual({ ...teaEvent, location });
+  const body = String(fetch.mock.calls.at(-1)?.[1]?.body);
+  expect(body).toContain('LOCATION:Чайная\\, 5\\; вход \\\\ внутри');
+
+  const retry = caldavMock(...writerDiscovery(ownedCalendar(calendar, 'Личный')),
+    new Response(null, { status: 412 }), new Response(body, { status: 200 }));
+  await expect(calendarWriter(retry).create(input)).resolves.toEqual({ ...teaEvent, location });
+  const different = caldavMock(...writerDiscovery(ownedCalendar(calendar, 'Личный')),
+    new Response(null, { status: 412 }), new Response(body, { status: 200 }));
+  const changed = { ...input, location: 'Другой адрес' };
+  await expect(calendarWriter(different).create(changed)).rejects.toThrow(/412/);
+});
+
+test('rejects invalid location values before issuing any CalDAV request', async () => {
+  const fetch = caldavMock();
+  for (const location of ['  ', 'Адрес'.repeat(60), 'Дом\r\nATTENDEE:mailto:private@example.net']) {
+    const input = { ...createInput, location };
+    await expect(calendarWriter(fetch).create(input)).rejects.toThrow(/invalid/i);
+  }
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+test('omits blank or oversized calendar location values without hiding the event', async () => {
+  const events = iCalendar(
+    ['SUMMARY:Север', 'DTSTART:20261213T090000Z', 'LOCATION:   '],
+    ['SUMMARY:Юг', 'DTSTART:20261213T090000Z', 'LOCATION:' + 'Адрес'.repeat(60)],
+  );
+  const fetch = caldavMock(...discovery(), multistatus(propertyResponse(calendar + 'event.ics',
+    '<cal:calendar-data><![CDATA[' + events + ']]></cal:calendar-data>')));
+  const result = await reader(fetch)(now);
+  expect(result.map(event => event.title)).toEqual(['Север', 'Юг']);
+  for (const event of result) expect(event).not.toHaveProperty('location');
 });

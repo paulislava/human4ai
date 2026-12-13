@@ -530,3 +530,62 @@ it('adds and deletes calendar events through the authenticated writer and report
     db.close();
   }
 });
+
+it('stores a place found in a voice command and delivers travel estimates to the open agenda', async () => {
+  const WebSocket = (await import('ws')).default;
+  const db = new Database(':memory:');
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const origin = { name: 'Квартира', latitude: 56.7, longitude: 60.5 };
+  const place = { name: 'площадь 1905 года', latitude: 56.8, longitude: 60.6 };
+  const routes = [{ mode: 'walking' as const, distanceMeters: 2300, durationSeconds: 1800 }];
+  const maps = { resolve: jest.fn().mockResolvedValue(place), routes: jest.fn().mockResolvedValue(routes) };
+  const create = jest.fn().mockImplementation(async ({ title, startAt, endAt, location }) =>
+    ({ title, startAt, endAt, location, allDay: false }));
+  const options = { ...opts, readCalendar: async () => [], agendaMaps: maps, agendaOrigin: async () => origin,
+    calendarWriter: { create, remove: jest.fn() } };
+  const status = createCodexStatus(db, options, () => now);
+  const server = express().use(express.json()).use(status.router).listen(0, '127.0.0.1');
+  status.attach(server);
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const target = '/api/codex/presentations/living-room';
+  const req = (path: string, method = 'GET', data?: unknown, cookie?: string) => fetch(base + path, {
+    method, redirect: 'manual', headers: { authorization: 'Bearer living', 'content-type': 'application/json',
+      ...(cookie ? { cookie } : {}) },
+    body: data === undefined ? undefined : JSON.stringify(data),
+  });
+  let socket: InstanceType<typeof WebSocket> | undefined;
+  try {
+    const opened = await (await req(target + '/daily-agenda', 'POST')).json();
+    const display = await (await req(target + '/station-command')).json();
+    const ticket = new URL(display.url);
+    const cookie = (await req(ticket.pathname + ticket.search)).headers.get('set-cookie')!.split(';')[0];
+    socket = new WebSocket(base.replace('http:', 'ws:') + '/dashboard/codex/live', { headers: { cookie, origin: opts.publicUrl } });
+    const latest: Array<{ travel?: unknown; calendarVersion?: number }> = [];
+    socket.on('message', value => latest.push(JSON.parse(String(value))));
+    await new Promise<void>(resolve => socket!.once('open', resolve));
+    socket.send('ready:' + opened.presentationId);
+    expect((await req(target + '/daily-agenda/calendar', 'POST', {
+      action: 'create', requestId: '08618b37-3a9e-4d14-90e4-91d80b17595e',
+      utterance: 'в 20:00 встречу с друзьями на площади 905 года',
+    })).status).toBe(202);
+    for (let i = 0; i < 10 && !latest.some(message => message.travel); i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ title: 'встречу с друзьями', location: place.name }));
+    expect(maps.resolve).toHaveBeenCalledWith('площади 905 года');
+    expect(maps.routes).toHaveBeenCalledWith(origin, place);
+    expect(latest).toContainEqual(expect.objectContaining({
+      calendarVersion: 1,
+      travel: [{ key: expect.stringMatching(/^[0-9a-f]{64}$/), routes }],
+    }));
+    const html = await (await req('/dashboard/codex', 'GET', undefined, cookie)).text();
+    expect(html).toContain('30 мин');
+    expect(html).not.toContain(place.name);
+  } finally {
+    socket?.terminate();
+    status.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    db.close();
+  }
+});

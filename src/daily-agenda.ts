@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { agendaDayStart } from './reminder-utterance';
+import type { AgendaRoute } from './agenda-maps';
 
 const zone = 'Asia/Yekaterinburg';
 const hour = 3600000;
@@ -12,7 +13,7 @@ const clock = new Intl.DateTimeFormat('ru-RU', { timeZone: zone, hour: '2-digit'
 const escape = (text: string) => text.replace(/[&<>"']/g, character =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]!);
 
-export interface AgendaEvent { title: string; startAt: number; endAt: number; allDay: boolean }
+export interface AgendaEvent { title: string; startAt: number; endAt: number; allDay: boolean; location?: string }
 export interface ReminderReference { reminderId: string; dueDate: string; dueAt: number | null }
 export interface AgendaReminder { id?: string; title: string; dueDate?: string; dueAt: number | null; overdue: boolean }
 interface Snapshot { collectedAt: number; date: string; events: AgendaEvent[]; reminders: AgendaReminder[]; calendarAvailable?: boolean }
@@ -42,7 +43,9 @@ function event(input: unknown): AgendaEvent | undefined {
   const title = label(row?.title);
   if (!row || !title || !time(row.startAt) || !time(row.endAt) || row.endAt < row.startAt ||
       typeof row.allDay !== 'boolean') return;
-  return { title, startAt: row.startAt, endAt: row.endAt, allDay: row.allDay };
+  const location = typeof row.location === 'string'
+    ? row.location.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 256) : '';
+  return { title, startAt: row.startAt, endAt: row.endAt, allDay: row.allDay, ...(location ? { location } : {}) };
 }
 export function parseAgendaReminder(input: unknown): AgendaReminder | undefined {
   const row = record(input);
@@ -59,10 +62,11 @@ export function parseAgendaReminder(input: unknown): AgendaReminder | undefined 
 export type AgendaAddition = {
   number: number; title: string; time: string; order: number; section: 'today' | 'overdue' | 'upcoming';
 };
+export type TravelPatch = { key: string; routes: readonly AgendaRoute[] };
 
 type TimelineItem = {
   title: string; source: 'calendar' | 'reminder'; time: string; sayTime: string; order: number; date?: string;
-  number?: number; reference?: ReminderReference;
+  number?: number; reference?: ReminderReference; travelKey?: string; calendarNumber?: number; calendarKey?: string;
 };
 
 const dateLabel = (date: string, today: string) =>
@@ -88,13 +92,19 @@ function speechClock(timestamp: number): string {
 }
 
 function timeline(snapshot: Snapshot) {
+  const occurrences = new Map<string, number>();
   const today: TimelineItem[] = snapshot.events.map(item => {
     const fromToday = dateAt(item.startAt) === snapshot.date;
     const endsToday = dateAt(item.endAt) === snapshot.date;
     const range = (fromToday ? clock.format(item.startAt) : 'До ' + clock.format(item.endAt)) +
       (fromToday && item.endAt > item.startAt ? '–' + clock.format(item.endAt) + (endsToday ? '' : ' (+1 день)') : '');
+    const fingerprint = JSON.stringify([item.title, item.startAt, item.endAt, item.allDay, item.location ?? '']);
+    const occurrence = (occurrences.get(fingerprint) ?? 0) + 1;
+    occurrences.set(fingerprint, occurrence);
     return {
       title: item.title, source: 'calendar', time: item.allDay ? 'Весь день' : range,
+      calendarKey: fingerprint + ':' + occurrence,
+      ...(item.location ? { travelKey: travelKey(item.location) } : {}),
       sayTime: item.allDay ? 'Весь день' : fromToday ? 'В ' + speechClock(item.startAt) :
         endsToday ? 'До ' + speechClock(item.endAt) : 'Весь день',
       order: item.allDay ? -Infinity : item.startAt,
@@ -119,8 +129,10 @@ function timeline(snapshot: Snapshot) {
   today.sort((a, b) => a.order - b.order || a.title.localeCompare(b.title, 'ru'));
   overdue.sort((a, b) => (b.date ?? '').localeCompare(a.date ?? '') || a.order - b.order || a.title.localeCompare(b.title, 'ru'));
   let number = 0;
+  let calendarNumber = 0;
   for (const item of [...today, ...overdue]) {
     if (item.source === 'reminder') item.number = ++number;
+    else item.calendarNumber = ++calendarNumber;
   }
   return { today, overdue };
 }
@@ -141,14 +153,39 @@ function speechChunks(lines: string[]): string[] {
   return chunks;
 }
 
-function agendaRow(item: TimelineItem, today: string, showDate = false): string {
+const travelKey = (location: string) => createHash('sha256').update(location).digest('hex');
+const travelModes: Record<AgendaRoute['mode'], { icon: string; label: string }> = {
+  walking: { icon: '🚶', label: 'Пешком' },
+  transit: { icon: '🚌', label: 'Транспорт' },
+  driving: { icon: '🚗', label: 'На автомобиле' },
+  bicycle: { icon: '🚲', label: 'На велосипеде' },
+};
+function routeText(route: AgendaRoute) {
+  const minutes = Math.max(1, Math.round(route.durationSeconds / 60));
+  const distance = route.distanceMeters < 1000
+    ? Math.round(route.distanceMeters) + ' м'
+    : (Math.round(route.distanceMeters / 100) / 10).toLocaleString('ru-RU') + ' км';
+  return `${minutes} мин · ${distance}`;
+}
+function travelHtml(routes: readonly AgendaRoute[]) {
+  return routes.map(route => {
+    const mode = travelModes[route.mode];
+    return `<span class="travel-mode" aria-label="${mode.label}: ${routeText(route)}"><span aria-hidden="true">${mode.icon}</span> ${routeText(route)}</span>`;
+  }).join('');
+}
+
+function agendaRow(item: TimelineItem, today: string, showDate = false, travel: ReadonlyMap<string, readonly AgendaRoute[]> = new Map()): string {
   const number = item.number === undefined ? '' : ` data-reminder-number="${item.number}"`;
   const source = item.number === undefined
-    ? `<span class="source calendar" role="img" aria-label="Календарь">📅</span>`
+    ? `<span class="source calendar" role="img" aria-label="Событие календаря номер ${item.calendarNumber}">📅 ${item.calendarNumber}</span>`
     : `<span class="source reminder" role="img" aria-label="Напоминание номер ${item.number}">${item.number}</span>`;
   const time = showDate && item.date ? [dateLabel(item.date, today), item.time].filter(Boolean).join(' · ') : item.time;
+  const title = `<span class="agenda-title">${escape(item.title)}</span>`;
+  const content = item.travelKey
+    ? `<span class="agenda-content"><span class="travel" data-travel-key="${item.travelKey}">${travelHtml(travel.get(item.travelKey) ?? [])}</span>${title}</span>`
+    : title;
   return `<li${number} data-agenda-order="${item.order}">${source}
-  <span class="time">${time}</span><span class="agenda-title">${escape(item.title)}</span></li>`;
+  <span class="time">${time}</span>${content}</li>`;
 }
 
 export class DailyAgenda {
@@ -267,6 +304,10 @@ export class DailyAgenda {
     const items = timeline(snapshot);
     let calendarVersion = 0;
     let events = snapshot.events;
+    const travel = new Map<string, readonly AgendaRoute[]>();
+    const calendarNumbers = new Map(items.today.filter(item => item.calendarKey)
+      .map(item => [item.calendarKey!, item.calendarNumber!]));
+    let nextCalendarNumber = calendarNumbers.size + 1;
     const spoken = items.today.map(item => item.source === 'calendar'
       ? `${item.sayTime} по календарю: ${item.title}.`
       : `Напоминание ${item.number}${item.sayTime}: ${item.title}.`);
@@ -280,6 +321,16 @@ export class DailyAgenda {
     return {
       html: this.renderSnapshot(snapshot, remindersAt, items),
       numbers,
+      locations: () => [...new Set(events.map(item => item.location).filter((location): location is string => !!location))],
+      setTravel: (location: string, routes: readonly AgendaRoute[]): TravelPatch[] => {
+        if (!events.some(item => item.location === location)) return [];
+        const key = travelKey(location);
+        const valid = routes.filter(route => Object.hasOwn(travelModes, route.mode) &&
+          Number.isFinite(route.distanceMeters) && route.distanceMeters >= 0 &&
+          Number.isFinite(route.durationSeconds) && route.durationSeconds >= 0);
+        travel.set(key, valid);
+        return [{ key, routes: valid }];
+      },
       nextNumber: items.today.filter(item => item.number !== undefined).length + items.overdue.length + 1,
       reminderAddition: (reminder: AgendaReminder & { dueDate: string }, number: number): AgendaAddition => {
         const section = reminder.dueDate === snapshot.date ? 'today' :
@@ -294,28 +345,39 @@ export class DailyAgenda {
         if (dateAt(event.startAt) > snapshot.date || dateAt(Math.max(event.startAt, event.endAt - 1)) < snapshot.date) {
           return calendarVersion;
         }
-        const matches = (item: AgendaEvent) => item.title === event.title && item.startAt === event.startAt &&
-          item.endAt === event.endAt && item.allDay === event.allDay;
-        if (action === 'create' && events.some(matches) || action === 'delete' && !events.some(matches)) return calendarVersion;
-        events = action === 'create' ? [...events, event] : events.filter(item => !matches(item));
-        items.today = [...items.today.filter(item => item.source === 'reminder'),
-          ...timeline({ ...snapshot, events, reminders: [] }).today];
+        const index = events.findIndex(item => item.title === event.title && item.startAt === event.startAt &&
+          item.endAt === event.endAt && item.allDay === event.allDay && item.location === event.location);
+        if (action === 'create' && index >= 0 || action === 'delete' && index < 0) return calendarVersion;
+        events = action === 'create' ? [...events, event] : events.filter((_, position) => position !== index);
+        const calendar = timeline({ ...snapshot, events, reminders: [] }).today;
+        for (const item of calendar) {
+          if (!item.calendarKey) continue;
+          let number = calendarNumbers.get(item.calendarKey);
+          if (!number) {
+            number = nextCalendarNumber++;
+            calendarNumbers.set(item.calendarKey, number);
+          }
+          item.calendarNumber = number;
+        }
+        items.today = [...items.today.filter(item => item.source === 'reminder'), ...calendar];
         return ++calendarVersion;
       },
       renderLive: (nonce: string, revision: string, removed: ReadonlySet<number>, added: readonly AgendaAddition[] = []) =>
-        this.renderSnapshot(snapshot, remindersAt, items, { nonce, revision, removed, added, calendarVersion }),
+        this.renderSnapshot(snapshot, remindersAt, items, { nonce, revision, removed, added, calendarVersion, travel }),
       speechChunks: speechChunks(spoken),
     };
   }
 
   private renderSnapshot(snapshot: Snapshot, remindersAt?: number, items = timeline(snapshot),
-    live?: { nonce: string; revision: string; removed: ReadonlySet<number>; added: readonly AgendaAddition[]; calendarVersion: number }) {
+    live?: { nonce: string; revision: string; removed: ReadonlySet<number>; added: readonly AgendaAddition[];
+      calendarVersion: number; travel: ReadonlyMap<string, readonly AgendaRoute[]> }) {
     const added = (section: AgendaAddition['section']) => (live?.added.filter(
       item => item.section === section && !live.removed.has(item.number),
     ) ?? []).map(item => ({ ...item, source: 'reminder' as const, sayTime: '' }));
     const shown = (item: TimelineItem) => item.number === undefined || !live?.removed.has(item.number);
     const today = [...items.today.filter(shown), ...added('today')]
-      .sort((a, b) => a.order - b.order || a.title.localeCompare(b.title, 'ru')).map(item => agendaRow(item, snapshot.date)).join('');
+      .sort((a, b) => a.order - b.order || a.title.localeCompare(b.title, 'ru'))
+      .map(item => agendaRow(item, snapshot.date, false, live?.travel)).join('');
     const upcoming = added('upcoming').sort((a, b) => a.order - b.order).map(item => agendaRow(item, snapshot.date)).join('');
     const overdue = items.overdue.filter(shown).map(item => agendaRow(item, snapshot.date, true))
       .concat(added('overdue').map(item => agendaRow(item, snapshot.date))).join('');
@@ -327,9 +389,11 @@ export class DailyAgenda {
     h1,h2{color:#b6c1d5}h1{margin:0;font-weight:700}h2{font-weight:400;font-size:1.08em;margin:1.4em 0 .35em}p,.sync{color:#b6c1d5}.sync{margin-left:auto;white-space:nowrap;font-size:.72em;font-variant-numeric:tabular-nums}.sync[data-mac-connected="true"] .sync-icon{color:#9ee9b0}
     ul{padding:0;margin:0;list-style:none}li{display:grid;grid-template-columns:2em minmax(7em,auto) minmax(0,1fr);align-items:center;gap:.65em;padding:.5em 0;border-bottom:1px solid #45536a}
     .source{display:grid;place-items:center;width:2em;height:2em;border-radius:.55em;font-size:.82em;background:#233b56}
+    .source.calendar{display:flex;justify-content:center;gap:.12em;white-space:nowrap}
     .source.reminder{background:#463821;color:#ffd88a;font-variant-numeric:tabular-nums}.time{color:#fff;font-variant-numeric:tabular-nums;font-size:.83em}.agenda-title{overflow-wrap:anywhere}
-    @media(max-width:520px){li{grid-template-columns:2em minmax(0,1fr)}.source{grid-row:span 2}.agenda-title{grid-column:2}}</style>
-    <header><h1>План ${dateLabel(snapshot.date, snapshot.date)}</h1>${sync}</header><main>
+    .agenda-content{min-width:0}.agenda-content .agenda-title{display:block}.travel{display:flex;flex-wrap:wrap;gap:.3em .8em;color:#b6c1d5;font-size:.7em}.travel:empty{display:none}.travel-mode{white-space:nowrap}.travel-credit{color:#b6c1d5;font-size:.55em}
+    @media(max-width:520px){li{grid-template-columns:2em minmax(0,1fr)}.source{grid-row:span 2}.agenda-title,.agenda-content{grid-column:2}}</style>
+    <header><h1>План ${dateLabel(snapshot.date, snapshot.date)}</h1>${sync}<a class="travel-credit" href="https://www.openstreetmap.org/copyright"${[...(live?.travel.values() ?? [])].some(routes => routes.length) ? '' : ' hidden'}>© OpenStreetMap</a></header><main>
     ${snapshot.calendarAvailable === false ? '<p>Снимок календаря недоступен.</p>' : ''}
     ${today ? `<section data-agenda-section="today" aria-label="Сегодня"><ul>${today}</ul></section>` : ''}
     ${!today && snapshot.calendarAvailable !== false ? (remindersAt === undefined ? '<p data-agenda-empty>На сегодня нет запланированных событий.</p>' : '<p data-agenda-empty>На сегодня нет запланированных событий и напоминаний.</p>') : ''}
@@ -462,6 +526,38 @@ function agendaLiveScript(nonce: string, revision: string, calendarVersion: numb
             { duration: 320, easing: 'ease-out' });
         }
       }
+      function applyTravel(patches) {
+        const modes = {
+          walking: ['🚶', 'Пешком'], transit: ['🚌', 'Транспорт'],
+          driving: ['🚗', 'На автомобиле'], bicycle: ['🚲', 'На велосипеде']
+        };
+        for (const patch of patches) {
+          if (!/^[a-f0-9]{64}$/.test(patch.key) || !Array.isArray(patch.routes)) continue;
+          for (const target of document.querySelectorAll('[data-travel-key="' + patch.key + '"]')) {
+            target.textContent = '';
+            for (const route of patch.routes) {
+              const mode = modes[route.mode];
+              if (!mode || !Number.isFinite(route.distanceMeters) || route.distanceMeters < 0 ||
+                  !Number.isFinite(route.durationSeconds) || route.durationSeconds < 0) continue;
+              const minutes = Math.max(1, Math.round(route.durationSeconds / 60));
+              const distance = route.distanceMeters < 1000
+                ? Math.round(route.distanceMeters) + ' м'
+                : (Math.round(route.distanceMeters / 100) / 10).toLocaleString('ru-RU') + ' км';
+              const text = minutes + ' мин · ' + distance;
+              const cell = document.createElement('span');
+              cell.className = 'travel-mode';
+              cell.setAttribute('aria-label', mode[1] + ': ' + text);
+              const icon = document.createElement('span');
+              icon.setAttribute('aria-hidden', 'true');
+              icon.textContent = mode[0];
+              cell.append(icon, document.createTextNode(' ' + text));
+              target.append(cell);
+            }
+          }
+        }
+        const credit = document.querySelector('.travel-credit');
+        if (credit) credit.hidden = !document.querySelector('.travel:not(:empty)');
+      }
       function connect() {
         if (document.hidden || socket) return;
         const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/dashboard/codex/live');
@@ -473,6 +569,7 @@ function agendaLiveScript(nonce: string, revision: string, calendarVersion: numb
           if (message.calendarVersion > ${calendarVersion}) { location.reload(); return; }
           if (Array.isArray(message.removed)) message.removed.forEach(remove);
           if (Array.isArray(message.added)) message.added.filter(item => !message.removed?.includes(item.number)).forEach(add);
+          if (Array.isArray(message.travel)) applyTravel(message.travel);
           const sync = document.querySelector('.sync');
           if (sync) {
             sync.dataset.macConnected = String(message.macConnected === true);

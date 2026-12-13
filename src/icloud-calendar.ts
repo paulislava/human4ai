@@ -13,11 +13,13 @@ const agendaZone = 'Asia/Yekaterinburg';
 const maxDocumentBytes = 2 * 1024 * 1024;
 const maxCalendars = 48;
 const eventsPerDay = 300;
+const maxLocationLength = 256;
 const maxRedirects = 3;
 const props = 'xmlns:d="' + dav + '" xmlns:c="' + caldav + '"';
 
 export interface AgendaEvent {
   title: string;
+  location?: string;
   startAt: number;
   endAt: number;
   allDay: boolean;
@@ -335,7 +337,7 @@ const davDate = (epoch: number) => new Date(epoch).toISOString().replace(/[:-]|\
 
 function reportQuery(start: number, end: number, withEtag = false) {
   const window = `start="${davDate(start)}" end="${davDate(end)}"`;
-  const fieldList = ['SUMMARY', 'STATUS', 'DTSTART', 'DTEND', 'DURATION', 'RRULE', 'RDATE', 'EXRULE', 'EXDATE'];
+  const fieldList = ['SUMMARY', 'LOCATION', 'STATUS', 'DTSTART', 'DTEND', 'DURATION', 'RRULE', 'RDATE', 'EXRULE', 'EXDATE'];
   const fields = fieldList.map(field => `<c:prop name="${field}"/>`).join('');
   return `<c:calendar-query ${props}><d:prop>${withEtag ? '<d:getetag/>' : ''}<c:calendar-data>`
     + `<c:comp name="VCALENDAR"><c:comp name="VEVENT">${fields}</c:comp></c:comp><c:expand ${window}/>`
@@ -352,6 +354,12 @@ function eventDate(property: ICalProperty) {
     throw new CalendarReadError('Invalid iCloud Calendar event date');
   }
   return date;
+}
+
+function calendarLocation(value: unknown) {
+  if (typeof value !== 'string') return;
+  const location = value.replace(/[\x00-\x1f\x7f]+/gu, ' ').trim();
+  return location && location.length <= maxLocationLength ? location : undefined;
 }
 
 function normalizeEvent(component: Component, start: number, end: number): AgendaEvent | undefined {
@@ -375,7 +383,8 @@ function normalizeEvent(component: Component, start: number, end: number): Agend
     throw new CalendarReadError('Invalid iCloud Calendar event dates');
   }
   if (startAt >= end || (endAt <= start && startAt !== start)) return;
-  return { title, startAt, endAt, allDay: startDate.isDate };
+  const location = calendarLocation(component.getFirstPropertyValue('location'));
+  return { title, startAt, endAt, allDay: startDate.isDate, ...(location ? { location } : {}) };
 }
 
 function readEvents(text: string, start: number, end: number) {
@@ -460,6 +469,7 @@ export function makeICloudCalendarReader(
 interface CreateEventInput {
   requestId: string;
   title: string;
+  location?: string;
   startAt: number;
   endAt: number;
 }
@@ -508,6 +518,7 @@ function serializedEvent(event: AgendaEvent, uid: string) {
   item.addPropertyWithValue('uid', uid);
   item.addPropertyWithValue('dtstamp', ICAL.Time.fromJSDate(new Date(), true));
   item.addPropertyWithValue('summary', event.title);
+  if (event.location) item.addPropertyWithValue('location', event.location);
   item.addPropertyWithValue('dtstart', ICAL.Time.fromJSDate(new Date(event.startAt), true));
   item.addPropertyWithValue('dtend', ICAL.Time.fromJSDate(new Date(event.endAt), true));
   calendar.addSubcomponent(item);
@@ -529,7 +540,7 @@ function standaloneEvent(data: string) {
 
 function sameEvent(first: AgendaEvent | undefined, second: AgendaEvent) {
   return first !== undefined && first.title === second.title && first.startAt === second.startAt &&
-    first.endAt === second.endAt && first.allDay === second.allDay;
+    first.endAt === second.endAt && first.allDay === second.allDay && first.location === second.location;
 }
 
 async function calendarForCreate(read: DavReader, name?: string) {
@@ -552,14 +563,16 @@ async function calendarForCreate(read: DavReader, name?: string) {
 
 async function createEvent(read: DavReader, request: CalendarRequest, input: CreateEventInput, name?: string) {
   const { requestId, title, startAt, endAt } = input;
+  const location = calendarLocation(input.location);
   if (!/^[a-z0-9-]{16,128}$/i.test(requestId) || !validTitle(title) ||
-      !validEpoch(startAt) || !validEpoch(endAt) || endAt <= startAt || startAt % 1000 || endAt % 1000) {
+      !validEpoch(startAt) || !validEpoch(endAt) || endAt <= startAt || startAt % 1000 || endAt % 1000 ||
+      (input.location !== undefined && (!location || /[\x00-\x1f\x7f]/u.test(input.location)))) {
     throw new CalendarReadError('Invalid iCloud Calendar event');
   }
   const calendar = await calendarForCreate(read, name);
   const uid = 'human4ai-' + createHash('sha256').update(requestId).digest('hex');
   const resource = childResource(collectionPath(calendar) + uid + '.ics', calendar);
-  const event: AgendaEvent = { title, startAt, endAt, allDay: false };
+  const event: AgendaEvent = { title, startAt, endAt, allDay: false, ...(location ? { location } : {}) };
   const response = await request(resource, 'PUT',
     { 'Content-Type': 'text/calendar; charset=utf-8', 'If-None-Match': '*' }, serializedEvent(event, uid));
   void response.body?.cancel().catch(() => undefined);

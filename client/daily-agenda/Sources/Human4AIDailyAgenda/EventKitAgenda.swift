@@ -36,9 +36,9 @@ struct EventKitAgenda {
             if event.isAllDay {
                 guard let first = day.floatingDate(start, in: eventKitTimeZone),
                       let last = day.floatingDate(end, in: eventKitTimeZone) else { return nil }
-                return EventInput(title: title, start: first, end: last, allDay: true)
+                return EventInput(title: title, start: first, end: last, allDay: true, location: event.location)
             }
-            return EventInput(title: title, start: start, end: end, allDay: false)
+            return EventInput(title: title, start: start, end: end, allDay: false, location: event.location)
         } ?? []
         let reminderPredicate = store.predicateForIncompleteReminders(
             withDueDateStarting: nil, ending: end, calendars: reminderCalendars
