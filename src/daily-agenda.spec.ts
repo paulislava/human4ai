@@ -98,10 +98,10 @@ test('merges today by time and reads it aloud while earlier reminders stay in th
   expect(shown.html).toMatch(/body\{[^}]*padding:[^;]* 0;/);
   expect(shown.html).toContain('h1{margin:0;font-weight:700;');
   expect(shown.html).toContain('h2{font-weight:400;');
-  expect(shown.html).toMatch(/h1\{[^}]*font-size:8\.55vw/);
+  expect(shown.html).toMatch(/h1\{[^}]*font-size:4\.275vw/);
   expect(shown.html).toMatch(/h2\{[^}]*font-size:2vw[^}]*margin:[^;]* \.45vw/);
   expect(shown.html).toMatch(/header\{[^}]*margin-bottom:\.65vw/);
-  expect(shown.html).toMatch(/li\{[^}]*line-height:1\.5[^}]*padding:\.06em 0/);
+  expect(shown.html).toMatch(/li\{[^}]*line-height:1\.5[^}]*padding:\.12em 0/);
   expect(shown.html).not.toContain('<strong>');
   expect(shown.html.match(/font-weight:700/g)).toEqual(['font-weight:700']);
   expect(shown.html).toContain('.time{color:#fff;');
@@ -423,10 +423,10 @@ test('sizes the plan headings and uses the installed Cyrillic-aware font familie
   const html = (await agenda.renderForPresentation())!.html;
   expect(html).toContain('font-family:Inter');
   expect(html).toContain('font-family:Montserrat');
-  expect(html).toContain('font-size:8.55vw');
-  expect(html).toContain('font-size:4vw;margin-top:4vw');
-  expect(html).toContain('font-size:12vw');
-  expect(html).toContain('font-size:5.6vw;margin-top:5.6vw');
+  expect(html).toContain('font-size:4.275vw');
+  expect(html).toContain('font-size:2.6667vw;margin-top:4vw');
+  expect(html).toContain('font-size:6vw');
+  expect(html).toContain('font-size:3.7333vw;margin-top:5.6vw');
   for (const family of ['inter', 'montserrat']) {
     for (const subset of ['latin', 'cyrillic']) {
       expect(html).toContain('/assets/agenda-fonts/' + family + '-' + subset + '.woff2');
