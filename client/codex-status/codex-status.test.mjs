@@ -1,5 +1,7 @@
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -193,6 +195,129 @@ test('uploads a snapshot to the source-specific PUT endpoint using a bearer toke
     }, snapshot);
     assert.deepEqual(requests, [['PUT', '/api/codex/snapshots/desktop', 'Bearer fixture-token', snapshot]]);
   } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+
+test('watch mode fetches an authenticated refresh and uploads a fresh snapshot without waiting five hours', async () => {
+  const home = makeProfile('watch-profile', [], [], []);
+  const directory = join(folder, 'watch');
+  mkdirSync(directory);
+  writeFileSync(join(directory, 'last-collection'), String(Date.now()));
+  const requests = [];
+  const refreshId = 'a'.repeat(64);
+  let uploaded;
+  const complete = new Promise(resolve => { uploaded = resolve; });
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    requests.push([req.method, req.url, req.headers.authorization, body && JSON.parse(body)]);
+    if (req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ refreshId }));
+    } else {
+      res.writeHead(204).end();
+      uploaded();
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const settings = join(directory, 'settings.json');
+  writeFileSync(settings, JSON.stringify({
+    source: 'mac', endpoint: 'http://127.0.0.1:' + server.address().port,
+    token: 'fixture-token', profileRoots: [home],
+  }));
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./run-collector.mjs', import.meta.url)), settings, '--watch']);
+  try {
+    await Promise.race([
+      complete,
+      once(child, 'exit').then(([code]) => { throw new Error('Collector exited before refresh: ' + code); }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Refresh timed out')), 3000)),
+    ]);
+    assert.equal(requests[0][0], 'GET');
+    assert.equal(requests[0][1], '/api/codex/snapshots/mac/refresh');
+    assert.equal(requests[0][2], 'Bearer fixture-token');
+    assert.equal(requests[1][0], 'PUT');
+    assert.equal(requests[1][1], '/api/codex/snapshots/mac');
+    assert.equal(requests[1][2], 'Bearer fixture-token');
+    assert.equal(requests[1][3].refreshId, refreshId);
+    assert.deepEqual(requests[1][3].sessions, []);
+  } finally {
+    child.kill();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+
+test('watch mode retries a failed upload with the same pending refresh', { timeout: 15000 }, async () => {
+  const home = makeProfile('watch-retry-profile', [], [], []);
+  const directory = join(folder, 'watch-retry');
+  mkdirSync(directory);
+  writeFileSync(join(directory, 'last-collection'), String(Date.now()));
+  const refreshId = 'b'.repeat(64);
+  const uploads = [];
+  let done;
+  const completed = new Promise(resolve => { done = resolve; });
+  const server = createServer(async (req, res) => {
+    if (req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ refreshId }));
+      return;
+    }
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    uploads.push(JSON.parse(body));
+    res.writeHead(uploads.length === 1 ? 503 : 204).end();
+    if (uploads.length === 2) done();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const settings = join(directory, 'settings.json');
+  writeFileSync(settings, JSON.stringify({
+    source: 'desktop', endpoint: 'http://127.0.0.1:' + server.address().port,
+    token: 'fixture-token', profileRoots: [home],
+  }));
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./run-collector.mjs', import.meta.url)), settings, '--watch']);
+  try {
+    await Promise.race([
+      completed,
+      once(child, 'exit').then(([code]) => { throw new Error('Collector exited before retry: ' + code); }),
+    ]);
+    assert.deepEqual(uploads.map(snapshot => snapshot.refreshId), [refreshId, refreshId]);
+  } finally {
+    child.kill();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('watch mode retains scheduled collection against an older server', { timeout: 5000 }, async () => {
+  const home = makeProfile('watch-legacy-profile', [], [], []);
+  const directory = join(folder, 'watch-legacy');
+  mkdirSync(directory);
+  const methods = [];
+  let done;
+  const completed = new Promise(resolve => { done = resolve; });
+  const server = createServer(async (req, res) => {
+    methods.push(req.method);
+    for await (const _ of req) { /* consume body */ }
+    res.writeHead(req.method === 'GET' ? 404 : 204).end();
+    if (req.method === 'PUT') done();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const settings = join(directory, 'settings.json');
+  writeFileSync(settings, JSON.stringify({
+    source: 'mac', endpoint: 'http://127.0.0.1:' + server.address().port,
+    token: 'fixture-token', profileRoots: [home],
+  }));
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./run-collector.mjs', import.meta.url)), settings, '--watch']);
+  try {
+    await Promise.race([
+      completed,
+      once(child, 'exit').then(([code]) => { throw new Error('Collector exited before scheduled upload: ' + code); }),
+    ]);
+    assert.deepEqual(methods, ['GET', 'PUT']);
+  } finally {
+    child.kill();
     await new Promise(resolve => server.close(resolve));
   }
 });

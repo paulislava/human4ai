@@ -139,6 +139,7 @@ export function createCodexStatus(
   const prune = db.prepare('DELETE FROM codex_status_snapshots WHERE collected_at <= ?');
   prune.run(now() - day);
   const presentations = new Map<string, Presentation>();
+  const pendingRefresh = new Map<Source, { id: string; expires: number }>();
   const requests = new Map<string, { at: number; action: string; result: object }>();
   const tickets = new Map<string, { target: string; id: string; expires: number }>();
   const cookies = new Map<string, { target: string; id: string; expires: number }>();
@@ -210,6 +211,16 @@ export function createCodexStatus(
     next();
   });
 
+  router.get('/api/codex/snapshots/:source/refresh', (req, res) => {
+    const source = req.params.source;
+    if ((source !== 'mac' && source !== 'desktop') || !authorized(req, options.sources[source])) {
+      return res.sendStatus(401);
+    }
+    const refresh = pendingRefresh.get(source);
+    if (!refresh || refresh.expires <= now()) return res.sendStatus(204);
+    return res.json({ refreshId: refresh.id });
+  });
+
   router.put('/api/codex/snapshots/:source', (req, res) => {
     const source = req.params.source;
     if ((source !== 'mac' && source !== 'desktop') || !authorized(req, options.sources[source])) {
@@ -227,7 +238,11 @@ export function createCodexStatus(
     const result = db.prepare(`INSERT INTO codex_status_snapshots VALUES (?, ?, ?)
       ON CONFLICT(source) DO UPDATE SET collected_at=excluded.collected_at, sessions=excluded.sessions
       WHERE excluded.collected_at > codex_status_snapshots.collected_at`).run(source, collectedAt, JSON.stringify(sessions));
-    if (result.changes) broadcast();
+    if (result.changes) {
+      const refresh = pendingRefresh.get(source);
+      if (refresh && data.refreshId === refresh.id) pendingRefresh.delete(source);
+      broadcast();
+    }
     return res.sendStatus(204);
   });
 
@@ -278,6 +293,12 @@ export function createCodexStatus(
     if (action === 'close' && stagedPresentation?.target === target) {
       staged = undefined;
       stagedPresentation = undefined;
+    }
+    if (action === 'open') {
+      for (const source of ['mac', 'desktop'] as const) {
+        if (!options.sources[source]) continue;
+        pendingRefresh.set(source, { id: token(), expires: time + 10 * 60000 });
+      }
     }
     revisions.set(target, id);
     presentations.set(target, { id, action, expires: time + (action === 'open' ? hour : day),
@@ -606,8 +627,7 @@ const formatTime = (time: number) => new Intl.DateTimeFormat('ru-RU', {
 type Report = ReturnType<ReturnType<typeof createCodexStatus>['report']>;
 function render(report: Report, nonce: string, version: string): string {
   const latestSync = Math.max(0, ...report.sources.map(source => source.collectedAt ?? 0));
-  const sync = latestSync ? `<div class="sync" aria-label="Последняя синхронизация">
-    <span aria-hidden="true">⟳</span> <time datetime="${new Date(latestSync).toISOString()}">${formatTime(latestSync)}</time></div>` : '';
+  const sync = latestSync ? `<span aria-hidden="true">⟳</span> <time datetime="${new Date(latestSync).toISOString()}">${formatTime(latestSync)}</time>` : '';
   const rows = report.sessions.map(row => {
     const status = state(row);
     const tone = isProblem(row) ? 'issue' : status === 'complete' ? 'success' : status === 'active' || status === 'in_progress' ? 'active' : '';
@@ -618,19 +638,78 @@ function render(report: Report, nonce: string, version: string): string {
     const turnDetails = row.turnStatus || turnTime ? '<br>Последний ход' +
       (row.turnStatus ? ' · ' + labels[row.turnStatus] : '') + turnTime : '';
     const reason = isProblem(row) ? '<br>Причина · ' + (reasons[row.stopReason ?? ''] ?? 'не указана') : '';
-    return `<details><summary><span>${escape(row.title)}<small>${sourceLabel(row.source)} · ${escape(row.profile)}${row.project ? ' · ' + escape(row.project) : ''}</small></span><span class="${tone}">${labels[status]}</span>${elapsed ? '<span>' + elapsed + '</span>' : ''}</summary><div class="meta">ID ${escape(row.id)} · ${formatTime(row.lastActivityAt)}${goalDetails}${turnDetails}${reason}</div></details>`;
+    return `<details data-session="${escape(row.id)}"><summary><span>${escape(row.title)}<small>${sourceLabel(row.source)} · ${escape(row.profile)}${row.project ? ' · ' + escape(row.project) : ''}</small></span><span class="${tone}">${labels[status]}</span>${elapsed ? '<span>' + elapsed + '</span>' : ''}</summary><div class="meta">ID ${escape(row.id)} · ${formatTime(row.lastActivityAt)}${goalDetails}${turnDetails}${reason}</div></details>`;
   }).join('');
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Статус Codex</title><style>
-  :root{color-scheme:dark;font:clamp(16px,2.2vw,27px)/1.4 system-ui;background:#131923;color:#f5f7fa}body{max-width:64rem;margin:auto;padding:clamp(1rem,4vw,3rem)}header{display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;column-gap:1rem}header p{margin-bottom:0}.sync{margin-inline-start:auto;padding-top:.45rem;color:rgba(255,255,255,.56);font-size:.75rem;white-space:nowrap}h1{font-size:2rem;margin:0}p,small,.meta{color:#bac7d8}small{display:block}.metrics{display:flex;flex-wrap:wrap;gap:1.25rem;margin:1.2rem 0}.metrics strong{display:block;font-size:1.65rem}details{border-bottom:1px solid #3d4b5e;padding:.55rem 0}summary{display:grid;grid-template-columns:minmax(0,2fr) 1fr auto;gap:.6rem;cursor:pointer;overflow-wrap:anywhere}summary:focus-visible{outline:2px solid #9ed1ff}.meta{padding:.4rem 0}.success{color:#9ee9b0}.issue{color:#ffc5a4}.active{color:#9ed1ff}@media(max-width:550px){summary{grid-template-columns:minmax(0,1fr) auto}summary span:first-child{grid-column:1/-1}}</style></head><body>
-  <header><div><h1>Статус Codex</h1><p>Последние 24 часа · ${formatTime(report.to)}</p></div>${sync}</header>
-  <div class="metrics"><div><strong>${report.sessions.length}</strong>Сессий</div><div><strong>${report.counts.completed}</strong>Целей выполнено</div><div><strong>${report.counts.active}</strong>Активных</div><div><strong>${report.counts.stopped}</strong>Остановленных</div></div>
-  ${report.sources.map(item => `<p>${sourceLabel(item.source)} · ${item.collectedAt === null ? 'нет данных' : formatTime(item.collectedAt) + (item.stale ? ' · данные устарели' : '')}</p>`).join('')}
-  <main>${rows || '<p>Сессий за этот период нет.</p>'}</main><script nonce="${nonce}">
-  (() => { const version = ${JSON.stringify(version)}; let retry; function connect() {
-    const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/dashboard/codex/live');
-    ws.onmessage = event => { const message = JSON.parse(event.data); if (message.version !== version) location.reload(); };
-    ws.onclose = event => { if (event.code !== 1008) retry = setTimeout(connect, 2000); };
-  } connect(); window.addEventListener('beforeunload', () => clearTimeout(retry)); })();
+  :root{color-scheme:dark;font:clamp(16px,2.2vw,27px)/1.4 system-ui;background:#131923;color:#f5f7fa}body{max-width:64rem;margin:auto;padding:clamp(1rem,4vw,3rem)}header{display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;column-gap:1rem}header p{margin-bottom:0}.sync:empty{display:none}.sync{margin-inline-start:auto;padding-top:.45rem;color:rgba(255,255,255,.56);font-size:.75rem;white-space:nowrap}h1{font-size:2rem;margin:0}p,small,.meta{color:#bac7d8}small{display:block}.metrics{display:flex;flex-wrap:wrap;gap:1.25rem;margin:1.2rem 0}.metrics strong{display:block;font-size:1.65rem}details{border-bottom:1px solid #3d4b5e;padding:.55rem 0}summary{display:grid;grid-template-columns:minmax(0,2fr) 1fr auto;gap:.6rem;cursor:pointer;overflow-wrap:anywhere}summary:focus-visible{outline:2px solid #9ed1ff}.meta{padding:.4rem 0}.success{color:#9ee9b0}.issue{color:#ffc5a4}.active{color:#9ed1ff}@media(max-width:550px){summary{grid-template-columns:minmax(0,1fr) auto}summary span:first-child{grid-column:1/-1}}</style></head><body>
+  <header><div><h1>Статус Codex</h1><p>Последние 24 часа</p></div><div id="status-sync" class="sync" aria-label="Последняя синхронизация">${sync}</div></header>
+  <div id="status-metrics" class="metrics"><div><strong>${report.sessions.length}</strong>Сессий</div><div><strong>${report.counts.completed}</strong>Целей выполнено</div><div><strong>${report.counts.active}</strong>Активных</div><div><strong>${report.counts.stopped}</strong>Остановленных</div></div>
+  <div id="status-sources">${report.sources.map(item => `<p>${sourceLabel(item.source)} · ${item.collectedAt === null ? 'нет данных' : formatTime(item.collectedAt) + (item.stale ? ' · данные устарели' : '')}</p>`).join('')}</div>
+  <main id="status-sessions">${rows || '<p>Сессий за этот период нет.</p>'}</main><script nonce="${nonce}">
+  (() => {
+    let version = ${JSON.stringify(version)}, wanted = version, updating = false, updateRetry, socketRetry;
+    const sections = ['status-sync', 'status-metrics', 'status-sources', 'status-sessions'];
+    const motion = matchMedia('(prefers-reduced-motion: reduce)');
+    const appearance = new Map(sections.map(id => [id, document.getElementById(id).innerHTML]));
+
+    async function replaceSection(documentWithUpdate, id) {
+      const element = document.getElementById(id);
+      const next = documentWithUpdate.getElementById(id);
+      const html = next.innerHTML;
+      if (appearance.get(id) === html) return;
+      if (!motion.matches && element.animate) {
+        await element.animate({ opacity: [1, 0] }, { duration: 120 }).finished;
+      }
+      const expanded = new Set(Array.from(element.querySelectorAll('details[open]'), row => row.dataset.session));
+      const focused = document.activeElement?.closest('details')?.dataset.session;
+      let nextFocus;
+      for (const row of next.querySelectorAll('details')) {
+        row.open = expanded.has(row.dataset.session);
+        if (row.dataset.session === focused) nextFocus = row.querySelector('summary');
+      }
+      appearance.set(id, html);
+      element.replaceChildren(...next.childNodes);
+      nextFocus?.focus({ preventScroll: true });
+      if (!motion.matches && element.animate) {
+        await element.animate({ opacity: [0, 1] }, { duration: 180 }).finished;
+      }
+    }
+
+    async function refresh() {
+      if (updating || wanted === version) return;
+      clearTimeout(updateRetry);
+      updating = true;
+      const requested = wanted;
+      try {
+        const response = await fetch('/dashboard/codex', { cache: 'no-store' });
+        if (response.status === 401) return;
+        if (!response.ok) throw new Error('Status unavailable');
+        const updated = new DOMParser().parseFromString(await response.text(), 'text/html');
+        if (!sections.every(id => updated.getElementById(id))) return;
+        await Promise.all(sections.map(id => replaceSection(updated, id)));
+        version = requested;
+        if (wanted !== version) updateRetry = setTimeout(refresh, 0);
+      } catch {
+        updateRetry = setTimeout(refresh, 2000);
+      } finally {
+        updating = false;
+      }
+    }
+
+    function connect() {
+      const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/dashboard/codex/live');
+      ws.onmessage = event => { wanted = JSON.parse(event.data).version; refresh(); };
+      ws.onclose = event => {
+        if (event.code !== 1008) socketRetry = setTimeout(connect, 2000);
+        else clearTimeout(updateRetry);
+      };
+    }
+    connect();
+    window.addEventListener('pagehide', () => {
+      clearTimeout(socketRetry);
+      clearTimeout(updateRetry);
+    });
+  })();
   </script></body></html>`;
 }
 

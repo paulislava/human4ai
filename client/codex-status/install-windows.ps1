@@ -117,12 +117,11 @@ $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powersh
 $taskArgs = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $runner + '"'
 $collectorAction = New-ScheduledTaskAction -Execute $powershell -Argument ($taskArgs + ' collector')
 $startup = New-ScheduledTaskTrigger -AtStartup
-$regular = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Hours 5)
 $collectorPrincipal = New-ScheduledTaskPrincipal -UserId $user.Name -LogonType S4U -RunLevel Limited
 $collectorSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries `
-  -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5) `
+  -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
   -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 15)
-Register-ScheduledTask -TaskName $collectorTask -Trigger @($startup, $regular) -Action $collectorAction `
+Register-ScheduledTask -TaskName $collectorTask -Trigger $startup -Action $collectorAction `
   -Settings $collectorSettings -Principal $collectorPrincipal -Force | Out-Null
 
 $officeAction = New-ScheduledTaskAction -Execute $powershell -Argument ($taskArgs + ' office')

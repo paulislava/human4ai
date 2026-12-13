@@ -85,7 +85,7 @@ function writeSettings(path, settings) {
 }
 const xml = value => value.replace(/[&<>]/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;'})[character]);
 const string = value => '<string>' + xml(value) + '</string>';
-function writeAgent(path, name, program, settings, log, schedule) {
+function writeAgent(path, name, program, settings, log, schedule, argument = '') {
   writeFileSync(path, `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -97,6 +97,7 @@ function writeAgent(path, name, program, settings, log, schedule) {
     ${string(node)}
     ${string(join(directory, program))}
     ${string(settings)}
+    ${argument ? string(argument) : ''}
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -114,8 +115,8 @@ if (writeSettings(config, { source: 'mac', endpoint: origin, token, profileRoots
   rmSync(join(directory, 'last-collection'), { force: true });
 }
 writeAgent(plist, label, 'run-collector.mjs', config, 'collector', `
-  <key>StartInterval</key><integer>18000</integer>
-  <key>StartCalendarInterval</key><dict><key>Minute</key><integer>0</integer></dict>`);
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>`, '--watch');
 if (codexPath) {
   const executorConfig = join(directory, 'executor-settings.json');
   writeSettings(executorConfig, { endpoint: origin, executionToken, executionModel, codexPath, profileRoots });

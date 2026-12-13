@@ -159,14 +159,24 @@ it('streams accepted snapshots only to an authorized current status window', asy
   await new Promise<void>(resolve => server.once('listening', resolve));
   const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
   const put = (snapshot: unknown, source: keyof typeof opts.sources = 'mac') => fetch(base + '/api/codex/snapshots/' + source, { method: 'PUT', headers: { authorization: 'Bearer ' + opts.sources[source], 'content-type': 'application/json' }, body: JSON.stringify(snapshot) });
+  const refresh = (source: string, key: string) => fetch(base + '/api/codex/snapshots/' + source + '/refresh', {
+    headers: { authorization: 'Bearer ' + key },
+  });
   let ws: InstanceType<typeof WebSocket> | undefined;
   try {
     expect((await put({ collectedAt: now - 5 * 3600000 + 1, sessions: [
       { id: 'old', title: 'Уходящая сессия', profile: 'codex', lastActivityAt: now - 24 * 3600000 + 1 },
     ] })).status).toBe(204);
+    expect((await refresh('mac', 'mac-collector')).status).toBe(204);
     const desktopSync = now - 3600000;
     expect((await put({ collectedAt: desktopSync, sessions: [] }, 'desktop')).status).toBe(204);
     const opened = await (await fetch(base + '/api/codex/presentations/living-room', { method: 'POST', headers: { authorization: 'Bearer living', 'content-type': 'application/json' }, body: JSON.stringify({ action: 'open', requestId: 'live' }) })).json();
+    expect((await refresh('mac', 'desktop-collector')).status).toBe(401);
+    const macRefresh = await (await refresh('mac', 'mac-collector')).json();
+    const desktopRefresh = await (await refresh('desktop', 'desktop-collector')).json();
+    expect(macRefresh.refreshId).toMatch(/^[a-f0-9]{64}$/);
+    expect(desktopRefresh.refreshId).toMatch(/^[a-f0-9]{64}$/);
+    expect(macRefresh.refreshId).not.toBe(desktopRefresh.refreshId);
     const url = new URL(opened.url);
     const ticket = await fetch(base + url.pathname + url.search, { redirect: 'manual' });
     const cookie = ticket.headers.get('set-cookie')!.split(';')[0];
@@ -174,6 +184,7 @@ it('streams accepted snapshots only to an authorized current status window', asy
     const page = await fetch(base + '/dashboard/codex', { headers: { cookie } });
     expect(page.headers.get('content-security-policy')).toContain("connect-src 'self' wss://human4ai.example");
     const html = await page.text();
+    expect(html).toContain('Уходящая сессия');
     expect(html).toContain('/dashboard/codex/live');
     expect(html.match(/<header>[\s\S]*?<\/header>/)?.[0]).toContain(`<time datetime="${new Date(desktopSync).toISOString()}"`);
     const noCookie = connect('https://human4ai.example', '');
@@ -187,9 +198,19 @@ it('streams accepted snapshots only to an authorized current status window', asy
     now += 2;
     expect(JSON.parse(await aging)).toMatchObject({ type: 'update' });
     expect(await (await fetch(base + '/dashboard/codex', { headers: { cookie } })).text()).not.toContain('Уходящая сессия');
+    await fetch(base + '/api/codex/presentations/office', { method: 'POST', headers: { authorization: 'Bearer office', 'content-type': 'application/json' }, body: JSON.stringify({ action: 'open', requestId: 'office-live' }) });
+    const nextMacRefresh = await (await refresh('mac', 'mac-collector')).json();
+    const nextDesktopRefresh = await (await refresh('desktop', 'desktop-collector')).json();
+    expect(nextMacRefresh.refreshId).not.toBe(macRefresh.refreshId);
+    expect(nextDesktopRefresh.refreshId).not.toBe(desktopRefresh.refreshId);
     const message = new Promise<string>(resolve => ws!.once('message', data => resolve(data.toString())));
     now += 1;
-    expect((await put({ collectedAt: now, sessions: [{ id: 'live', title: 'Новый статус', profile: 'codex', lastActivityAt: now }] })).status).toBe(204);
+    expect((await put({ ...macRefresh, collectedAt: now, sessions: [{ id: 'live', title: 'Новый статус', profile: 'codex', lastActivityAt: now }] })).status).toBe(204);
+    expect(await (await refresh('mac', 'mac-collector')).json()).toEqual(nextMacRefresh);
+    expect(await (await refresh('desktop', 'desktop-collector')).json()).toEqual(nextDesktopRefresh);
+    now += 1;
+    expect((await put({ ...nextMacRefresh, collectedAt: now, sessions: [] })).status).toBe(204);
+    expect((await refresh('mac', 'mac-collector')).status).toBe(204);
     expect(JSON.parse(await message)).toMatchObject({ type: 'update' });
     const updatedPage = await fetch(base + '/dashboard/codex', { headers: { cookie } });
     expect((await updatedPage.text()).match(/<header>[\s\S]*?<\/header>/)?.[0]).toContain(`<time datetime="${new Date(now).toISOString()}"`);
