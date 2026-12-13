@@ -158,12 +158,14 @@ it('streams accepted snapshots only to an authorized current status window', asy
   status.attach(server);
   await new Promise<void>(resolve => server.once('listening', resolve));
   const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
-  const put = (snapshot: unknown) => fetch(base + '/api/codex/snapshots/mac', { method: 'PUT', headers: { authorization: 'Bearer mac-collector', 'content-type': 'application/json' }, body: JSON.stringify(snapshot) });
+  const put = (snapshot: unknown, source: keyof typeof opts.sources = 'mac') => fetch(base + '/api/codex/snapshots/' + source, { method: 'PUT', headers: { authorization: 'Bearer ' + opts.sources[source], 'content-type': 'application/json' }, body: JSON.stringify(snapshot) });
   let ws: InstanceType<typeof WebSocket> | undefined;
   try {
     expect((await put({ collectedAt: now - 5 * 3600000 + 1, sessions: [
       { id: 'old', title: 'Уходящая сессия', profile: 'codex', lastActivityAt: now - 24 * 3600000 + 1 },
     ] })).status).toBe(204);
+    const desktopSync = now - 3600000;
+    expect((await put({ collectedAt: desktopSync, sessions: [] }, 'desktop')).status).toBe(204);
     const opened = await (await fetch(base + '/api/codex/presentations/living-room', { method: 'POST', headers: { authorization: 'Bearer living', 'content-type': 'application/json' }, body: JSON.stringify({ action: 'open', requestId: 'live' }) })).json();
     const url = new URL(opened.url);
     const ticket = await fetch(base + url.pathname + url.search, { redirect: 'manual' });
@@ -171,7 +173,9 @@ it('streams accepted snapshots only to an authorized current status window', asy
     const connect = (origin: string, value = cookie) => new WebSocket(base.replace('http:', 'ws:') + '/dashboard/codex/live', { headers: { origin, cookie: value } });
     const page = await fetch(base + '/dashboard/codex', { headers: { cookie } });
     expect(page.headers.get('content-security-policy')).toContain("connect-src 'self' wss://human4ai.example");
-    expect(await page.text()).toContain('/dashboard/codex/live');
+    const html = await page.text();
+    expect(html).toContain('/dashboard/codex/live');
+    expect(html.match(/<header>[\s\S]*?<\/header>/)?.[0]).toContain(`<time datetime="${new Date(desktopSync).toISOString()}"`);
     const noCookie = connect('https://human4ai.example', '');
     await expect(new Promise((resolve, reject) => { noCookie.once('open', resolve); noCookie.once('error', reject); })).rejects.toThrow();
     const bad = connect('https://other.example');
@@ -187,6 +191,8 @@ it('streams accepted snapshots only to an authorized current status window', asy
     now += 1;
     expect((await put({ collectedAt: now, sessions: [{ id: 'live', title: 'Новый статус', profile: 'codex', lastActivityAt: now }] })).status).toBe(204);
     expect(JSON.parse(await message)).toMatchObject({ type: 'update' });
+    const updatedPage = await fetch(base + '/dashboard/codex', { headers: { cookie } });
+    expect((await updatedPage.text()).match(/<header>[\s\S]*?<\/header>/)?.[0]).toContain(`<time datetime="${new Date(now).toISOString()}"`);
     const closed = new Promise<void>(resolve => ws!.once('close', () => resolve()));
     await fetch(base + '/api/codex/presentations/living-room', { method: 'POST', headers: { authorization: 'Bearer living', 'content-type': 'application/json' }, body: JSON.stringify({ action: 'close', requestId: 'close-live' }) });
     await closed;

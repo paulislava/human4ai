@@ -605,6 +605,9 @@ const formatTime = (time: number) => new Intl.DateTimeFormat('ru-RU', {
 }).format(time);
 type Report = ReturnType<ReturnType<typeof createCodexStatus>['report']>;
 function render(report: Report, nonce: string, version: string): string {
+  const latestSync = Math.max(0, ...report.sources.map(source => source.collectedAt ?? 0));
+  const sync = latestSync ? `<div class="sync" aria-label="Последняя синхронизация">
+    <span aria-hidden="true">⟳</span> <time datetime="${new Date(latestSync).toISOString()}">${formatTime(latestSync)}</time></div>` : '';
   const rows = report.sessions.map(row => {
     const status = state(row);
     const tone = isProblem(row) ? 'issue' : status === 'complete' ? 'success' : status === 'active' || status === 'in_progress' ? 'active' : '';
@@ -618,8 +621,8 @@ function render(report: Report, nonce: string, version: string): string {
     return `<details><summary><span>${escape(row.title)}<small>${sourceLabel(row.source)} · ${escape(row.profile)}${row.project ? ' · ' + escape(row.project) : ''}</small></span><span class="${tone}">${labels[status]}</span>${elapsed ? '<span>' + elapsed + '</span>' : ''}</summary><div class="meta">ID ${escape(row.id)} · ${formatTime(row.lastActivityAt)}${goalDetails}${turnDetails}${reason}</div></details>`;
   }).join('');
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Статус Codex</title><style>
-  :root{color-scheme:dark;font:clamp(16px,2.2vw,27px)/1.4 system-ui;background:#131923;color:#f5f7fa}body{max-width:64rem;margin:auto;padding:clamp(1rem,4vw,3rem)}h1{font-size:2rem;margin:0}p,small,.meta{color:#bac7d8}small{display:block}.metrics{display:flex;flex-wrap:wrap;gap:1.25rem;margin:1.2rem 0}.metrics strong{display:block;font-size:1.65rem}details{border-bottom:1px solid #3d4b5e;padding:.55rem 0}summary{display:grid;grid-template-columns:minmax(0,2fr) 1fr auto;gap:.6rem;cursor:pointer;overflow-wrap:anywhere}summary:focus-visible{outline:2px solid #9ed1ff}.meta{padding:.4rem 0}.success{color:#9ee9b0}.issue{color:#ffc5a4}.active{color:#9ed1ff}@media(max-width:550px){summary{grid-template-columns:minmax(0,1fr) auto}summary span:first-child{grid-column:1/-1}}</style></head><body>
-  <header><h1>Статус Codex</h1><p>Последние 24 часа · ${formatTime(report.to)}</p></header>
+  :root{color-scheme:dark;font:clamp(16px,2.2vw,27px)/1.4 system-ui;background:#131923;color:#f5f7fa}body{max-width:64rem;margin:auto;padding:clamp(1rem,4vw,3rem)}header{display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;column-gap:1rem}header p{margin-bottom:0}.sync{margin-inline-start:auto;padding-top:.45rem;color:rgba(255,255,255,.56);font-size:.75rem;white-space:nowrap}h1{font-size:2rem;margin:0}p,small,.meta{color:#bac7d8}small{display:block}.metrics{display:flex;flex-wrap:wrap;gap:1.25rem;margin:1.2rem 0}.metrics strong{display:block;font-size:1.65rem}details{border-bottom:1px solid #3d4b5e;padding:.55rem 0}summary{display:grid;grid-template-columns:minmax(0,2fr) 1fr auto;gap:.6rem;cursor:pointer;overflow-wrap:anywhere}summary:focus-visible{outline:2px solid #9ed1ff}.meta{padding:.4rem 0}.success{color:#9ee9b0}.issue{color:#ffc5a4}.active{color:#9ed1ff}@media(max-width:550px){summary{grid-template-columns:minmax(0,1fr) auto}summary span:first-child{grid-column:1/-1}}</style></head><body>
+  <header><div><h1>Статус Codex</h1><p>Последние 24 часа · ${formatTime(report.to)}</p></div>${sync}</header>
   <div class="metrics"><div><strong>${report.sessions.length}</strong>Сессий</div><div><strong>${report.counts.completed}</strong>Целей выполнено</div><div><strong>${report.counts.active}</strong>Активных</div><div><strong>${report.counts.stopped}</strong>Остановленных</div></div>
   ${report.sources.map(item => `<p>${sourceLabel(item.source)} · ${item.collectedAt === null ? 'нет данных' : formatTime(item.collectedAt) + (item.stale ? ' · данные устарели' : '')}</p>`).join('')}
   <main>${rows || '<p>Сессий за этот период нет.</p>'}</main><script nonce="${nonce}">
