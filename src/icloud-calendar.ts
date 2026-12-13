@@ -1,3 +1,6 @@
+import axios from 'axios';
+import { Readable } from 'node:stream';
+import { SocksProxyAgent } from 'socks-proxy-agent';
 import ICAL from 'ical.js';
 import { SaxesParser } from 'saxes';
 
@@ -141,7 +144,34 @@ function links(property?: Element) {
 type DavReader = (url: URL, method: 'PROPFIND' | 'REPORT', depth: '0' | '1', body: string) =>
   Promise<{ url: URL; responses: Element[] }>;
 
-function davReader(fetcher: typeof fetch, authorization: string, signal: AbortSignal): DavReader {
+type DavFetch = (url: URL, options: {
+  method: 'PROPFIND' | 'REPORT'; body: string; signal: AbortSignal; redirect: 'manual'; headers: Record<string, string>;
+}) => Promise<Response>;
+
+function socksFetch(proxy: string): DavFetch {
+  const endpoint = new URL(proxy);
+  if (endpoint.protocol !== 'socks5h:' || !['127.0.0.1', '[::1]'].includes(endpoint.hostname) ||
+      !endpoint.port || endpoint.username || endpoint.password || endpoint.pathname || endpoint.search || endpoint.hash) {
+    throw new CalendarReadError('Invalid iCloud Calendar SOCKS endpoint');
+  }
+  const agent = new SocksProxyAgent(endpoint);
+  return async (url, { method, body, signal, headers }) => {
+    const response = await axios.request<Readable>({
+      url: url.href, method, data: body, signal, headers, httpsAgent: agent, proxy: false,
+      maxRedirects: 0, validateStatus: () => true, responseType: 'stream',
+    });
+    const responseHeaders = new Headers();
+    if (typeof response.headers.location === 'string') responseHeaders.set('location', response.headers.location);
+    if (response.status !== 207) {
+      response.data.destroy();
+      return new Response(null, { status: response.status, headers: responseHeaders });
+    }
+    const stream = Readable.toWeb(response.data) as ReadableStream<Uint8Array>;
+    return new Response(stream, { status: response.status, headers: responseHeaders });
+  };
+}
+
+function davReader(fetcher: DavFetch, authorization: string, signal: AbortSignal): DavReader {
   return async (url, method, depth, body) => {
     for (let redirects = 0; redirects <= maxRedirects; redirects += 1) {
       // Apple can redirect discovery to an account shard. Recheck every hop before attaching the credential.
@@ -345,11 +375,13 @@ async function readDay(read: DavReader, at: Date) {
 
 export function makeICloudCalendarReader(
   env: NodeJS.ProcessEnv,
-  { fetch: fetcher = globalThis.fetch, timeoutMs = 7000 }: ReaderOptions = {},
+  { fetch: fetcher, timeoutMs = 7000 }: ReaderOptions = {},
 ): ((at: Date) => Promise<AgendaEvent[]>) | undefined {
   const username = env.ICLOUD_CALENDAR_USERNAME?.trim();
   const password = env.ICLOUD_CALENDAR_APP_PASSWORD?.trim();
   if (!username || !password) return;
+  const proxy = env.ICLOUD_CALENDAR_SOCKS_PROXY?.trim();
+  let transport: DavFetch | undefined = fetcher;
   return async at => {
     if (/[:\x00-\x20\x7f]/.test(username) || /[\x00-\x20\x7f]/.test(password)) {
       throw new CalendarReadError('Invalid iCloud Calendar credentials');
@@ -358,7 +390,8 @@ export function makeICloudCalendarReader(
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      return await readDay(davReader(fetcher, authorization, controller.signal), at);
+      transport ??= proxy ? socksFetch(proxy) : globalThis.fetch;
+      return await readDay(davReader(transport, authorization, controller.signal), at);
     } catch (error) {
       if (controller.signal.aborted) throw new CalendarReadError('iCloud Calendar request timed out');
       if (error instanceof CalendarReadError) throw error;

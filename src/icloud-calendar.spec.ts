@@ -1,3 +1,6 @@
+import axios from 'axios';
+import { Readable } from 'node:stream';
+import { SocksProxyAgent } from 'socks-proxy-agent';
 import { makeICloudCalendarReader as makeReader } from './icloud-calendar';
 const settings = { ICLOUD_CALENDAR_USERNAME: 'fixture@example.net', ICLOUD_CALENDAR_APP_PASSWORD: 'app-fixture' };
 const now = new Date('2026-12-13T08:00:00Z');
@@ -51,6 +54,34 @@ function iCalendar(...events: string[][]) {
     'END:VCALENDAR',
   ].join('\r\n');
 }
+
+test('uses the local SOCKS route for iCloud only and validates redirect targets before following them', async () => {
+  const request = jest.spyOn(axios, 'request');
+  const direct = jest.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 401 }));
+  try {
+    for (const response of [new Response(null, { status: 302, headers: { location: shard + '/' } }),
+      ...discovery(), multistatus('')]) {
+      request.mockResolvedValueOnce({
+        status: response.status, headers: Object.fromEntries(response.headers), data: Readable.from([Buffer.from(await response.text())]),
+      });
+    }
+    request.mockResolvedValueOnce({
+      status: 302, headers: { location: 'https://other.example.net/' }, data: Readable.from([]),
+    });
+    const read = makeReader({ ...settings, ICLOUD_CALENDAR_SOCKS_PROXY: 'socks5h://127.0.0.1:14838' })!;
+    await expect(read(now)).resolves.toEqual([]);
+    await expect(read(now)).rejects.toThrow('Untrusted iCloud Calendar URL');
+    expect(request.mock.calls.map(([config]) => config.url)).toEqual([
+      api, shard + '/', shard + principal, shard + home, shard + calendar, api,
+    ]);
+    for (const [config] of request.mock.calls) {
+      expect(config).toMatchObject({ maxRedirects: 0, proxy: false, httpsAgent: expect.any(SocksProxyAgent) });
+    }
+  } finally {
+    direct.mockRestore();
+    request.mockRestore();
+  }
+});
 
 test('discovers iCloud calendars, requests expanded occurrences, and returns only overlapping event metadata', async () => {
   const events = iCalendar(
