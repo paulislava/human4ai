@@ -379,7 +379,7 @@ export function createSmartHomeRouter(config: SmartHomeConfig, options: {
   router.use(`${base}/oauth`, (_req, res, next) => {
     res.set({
       'Cache-Control': 'no-store',
-      'Content-Security-Policy': "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+      'Content-Security-Policy': `default-src 'none'; form-action 'self' ${yandexRedirect}; frame-ancestors 'none'; base-uri 'none'`,
       'Referrer-Policy': 'no-referrer',
       'X-Content-Type-Options': 'nosniff',
     });

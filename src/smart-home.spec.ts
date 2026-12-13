@@ -117,6 +117,9 @@ test('Yandex account linking requires a one-use pairing code and refresh and unl
   expect(invalidState.status).toBe(400);
   const login = await fetch(authUrl, { redirect: 'manual' });
   expect(login.status).toBe(200);
+  const formAction = (response: Response) => response.headers.get('Content-Security-Policy')
+    ?.split(';').map(directive => directive.trim()).find(directive => directive.startsWith('form-action '));
+  expect(formAction(login)).toBe(`form-action 'self' ${redirectUri}`);
   const hiddenFlow = /name="flow" value="([^"]+)"/.exec(await login.text())?.[1];
   expect(hiddenFlow).toBeTruthy();
   const cookie = login.headers.get('Set-Cookie')?.split(';')[0];
@@ -127,6 +130,9 @@ test('Yandex account linking requires a one-use pairing code and refresh and unl
   });
   expect((await post(authUrl, { flow: hiddenFlow!, pairing_code: pairing }, false)).status).toBe(400);
   expect((await post(authUrl, { flow: 'wrong', pairing_code: pairing })).status).toBe(400);
+  const retry = await post(authUrl, { flow: hiddenFlow!, pairing_code: 'incorrect' });
+  expect(retry.status).toBe(400);
+  expect(formAction(retry)).toBe(`form-action 'self' ${redirectUri}`);
   const linked = await post(authUrl, { flow: hiddenFlow!, pairing_code: pairing });
   expect(linked.status).toBe(303);
   const callback = new URL(linked.headers.get('Location')!);
