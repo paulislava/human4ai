@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { Request, Response, Router, urlencoded } from 'express';
 import { PlanQueue } from './codex-plan';
+import { DailyAgenda } from './daily-agenda';
 
 const hour = 3600000;
 const day = 24 * hour;
@@ -35,12 +36,14 @@ type Options = {
   readToken: string;
   planToken?: string;
   executionToken?: string;
+  agendaToken?: string;
   sources: Record<Source, string>;
   targets: Record<string, Screen>;
 };
 type Draft = { title: string; html: string; plan: string; sessionId: string; profile: string; expires: number };
 type Presentation = {
   id: string; action: 'open' | 'close'; expires: number;
+  agenda?: true;
   plan?: { title: string; html: string; text: string; viewed: boolean; approved: boolean };
 };
 const token = () => randomBytes(32).toString('hex');
@@ -106,11 +109,12 @@ export function codexStatusOptions(env: NodeJS.ProcessEnv, publicUrl: string): O
   const planToken = env.CODEX_PLAN_MCP_TOKEN || undefined;
   const executionToken = env.CODEX_PLAN_EXECUTION_TOKEN || undefined;
   if (Boolean(planToken) !== Boolean(executionToken)) throw new Error('Incomplete Codex plan configuration');
-  const keys = [readToken, planToken ?? '', executionToken ?? '', ...Object.values(sources), ...Object.values(targets).map(target => target.token)].filter(Boolean);
+  const agendaToken = env.DAILY_AGENDA_INGEST_TOKEN || undefined;
+  const keys = [readToken, planToken ?? '', executionToken ?? '', agendaToken ?? '', ...Object.values(sources), ...Object.values(targets).map(target => target.token)].filter(Boolean);
   if (!publicUrl.startsWith('https://') || keys.some(key => !/^\S{32,}$/.test(key)) || new Set(keys).size !== keys.length) {
     throw new Error('Invalid Codex status configuration');
   }
-  return { publicUrl, readToken, planToken, executionToken, sources, targets };
+  return { publicUrl, readToken, planToken, executionToken, agendaToken, sources, targets };
 }
 
 export function createCodexStatus(
@@ -122,6 +126,7 @@ export function createCodexStatus(
 ) {
   const router = Router();
   const plans = new PlanQueue(db, now);
+  const agenda = new DailyAgenda(now, db, options.agendaToken);
   db.exec(`CREATE TABLE IF NOT EXISTS codex_status_snapshots (
     source TEXT PRIMARY KEY, collected_at INTEGER NOT NULL, sessions TEXT NOT NULL
   )`);
@@ -158,6 +163,7 @@ export function createCodexStatus(
   const retention = setInterval(() => {
     if (!db.open) { clearInterval(retention); return; }
     prune.run(now() - day);
+    agenda.prune();
     if (staged && staged.expires <= now()) staged = undefined;
     for (const [target, item] of presentations) {
       if (item.expires <= now()) retirePlan(target);
@@ -192,7 +198,7 @@ export function createCodexStatus(
     };
   };
 
-  router.use(['/api/codex', '/dashboard/codex', '/mcp/codex-status', '/mcp/plans'], (_req, res, next) => {
+  router.use(['/api/codex', '/dashboard/codex', '/mcp/codex-status', '/mcp/plans', '/api/daily-agenda'], (_req, res, next) => {
     res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' });
     next();
   });
@@ -249,6 +255,10 @@ export function createCodexStatus(
     if (requests.size >= 512) return res.sendStatus(429);
     const id = token();
     retirePlan(target);
+    if (action === 'close' && stagedPresentation?.target === target) {
+      staged = undefined;
+      stagedPresentation = undefined;
+    }
     revisions.set(target, id);
     presentations.set(target, { id, action, expires: time + (action === 'open' ? hour : day) });
     for (const [key, item] of cookies) if (item.target === target) cookies.delete(key);
@@ -394,6 +404,23 @@ export function createCodexStatus(
     return revision;
   }
 
+  router.put('/api/daily-agenda/snapshot', (req, res) => {
+    if (!authorized(req, options.agendaToken)) return res.sendStatus(401);
+    return res.sendStatus(agenda.accept(req.body) ? 204 : 400);
+  });
+
+  router.post('/api/codex/presentations/:target/daily-agenda', (req, res) => {
+    const target = req.params.target;
+    const screen = Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
+    if (!screen || !authorized(req, screen.token)) return res.sendStatus(401);
+    if (!agenda.render()) return res.status(404).json({ error: 'daily_agenda_unavailable' });
+    retirePlan(target);
+    const revision = token();
+    revisions.set(target, revision);
+    presentations.set(target, { id: revision, action: 'open', expires: now() + 15 * 60000, agenda: true });
+    return res.json({ presentationId: revision });
+  });
+
   router.post('/api/codex/presentations/:source/show-staged-plan', (req, res) => {
     const source = req.params.source;
     const sourceScreen = Object.hasOwn(options.targets, source) ? options.targets[source] : undefined;
@@ -424,6 +451,10 @@ export function createCodexStatus(
     if (!presentation || presentation.expires <= now()) return res.sendStatus(401);
     res.set('Referrer-Policy', 'same-origin');
     res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    if (presentation.agenda) {
+      const html = agenda.render();
+      return html ? res.type('html').send(html) : res.sendStatus(404);
+    }
     if (presentation.plan) {
       presentation.plan.viewed = true;
       return res.type('html').send(renderPlan(presentation.id, presentation.plan));

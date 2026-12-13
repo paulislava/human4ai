@@ -61,7 +61,7 @@ it('registers a display and only queues an explicitly approved plan after the ex
     retireApproval: jest.fn(),
   };
   const status = createCodexStatus(db, {
-    ...opts, planToken: 'planner', executionToken: 'executor',
+    ...opts, planToken: 'planner', executionToken: 'executor', agendaToken: 'agenda',
     targets: { ...opts.targets, office: { ...opts.targets.office, deviceName: 'Example display', room: 'Office', approvalName: 'Approve' } },
   }, async () => {}, Date.now, enrollment);
   const server = express().use(express.json()).use(status.router).listen(0, '127.0.0.1');
@@ -76,6 +76,19 @@ it('registers a display and only queues an explicitly approved plan after the ex
   const target = '/api/codex/presentations/office';
   const queue = '/api/codex/plans/execution';
   try {
+    const time = Date.now();
+    const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Yekaterinburg' }).format(time);
+    const daily = { collectedAt: time, date, events: [], reminders: [{ title: 'Test reminder', dueAt: null, overdue: false }] };
+    expect((await request('/api/daily-agenda/snapshot', 'reader', 'PUT', daily)).status).toBe(401);
+    expect((await request('/api/daily-agenda/snapshot', 'agenda', 'PUT', daily)).status).toBe(204);
+    expect((await request(target + '/daily-agenda', 'living', 'POST', {})).status).toBe(401);
+    expect((await request(target + '/daily-agenda', 'office', 'POST', {})).status).toBe(200);
+    const agendaCommand = await (await request(target + '/command', 'desktop-collector')).json();
+    const agendaOpen = new URL(agendaCommand.url);
+    const agendaTicket = await fetch(base + agendaOpen.pathname + agendaOpen.search, { redirect: 'manual' });
+    const agendaCookie = agendaTicket.headers.get('set-cookie')!.split(';')[0];
+    expect(await (await request('/dashboard/codex', '', 'GET', undefined, { cookie: agendaCookie })).text()).toContain('Test reminder');
+    expect((await request(target + '/approve', 'office', 'POST', { presentationId: agendaCommand.revision })).status).toBe(409);
     expect((await request(target + '/device', 'living', 'PUT')).status).toBe(401);
     expect(await (await request(target + '/device', 'office', 'PUT')).json()).toEqual({ deviceId: 'device-1' });
     const prompt = { title: 'Example', target: 'office', html: '<h2>Test plan</h2>', plan: 'Do approved task',
