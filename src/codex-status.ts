@@ -255,13 +255,7 @@ export function createCodexStatus(
     const sources = report.sources.filter(source => source.stale).map(source =>
       source.collectedAt === null ? `Данные ${sourceLabel(source.source)} недоступны.` :
         `Данные ${sourceLabel(source.source)} за ${formatTime(source.collectedAt)}.`);
-    const sessions = report.sessions.slice(0, 6).map(row => {
-      const elapsed = goalTime(row);
-      return `${row.title.slice(0, 75)}. ${labels[state(row)]}.` +
-        (elapsed ? ` Длительность: ${elapsed}.` : '') +
-        (isProblem(row) ? ` Причина: ${reasons[row.stopReason ?? ''] ?? 'не указана'}.` : '');
-    });
-    return ['Статус Кодекса за последние сутки.', summary, ...sources, ...sessions].join(' ').slice(0, 1200);
+    return ['Статус Кодекса за последние сутки.', summary, ...sources].join(' ');
   }
 
   router.post('/api/codex/presentations/:target', (req, res) => {

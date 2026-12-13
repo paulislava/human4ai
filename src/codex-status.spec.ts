@@ -42,10 +42,13 @@ it('isolates collectors and readers and refreshes the rolling activity window', 
     const command = await (await request(station, 'living')).json();
     expect(command).toMatchObject({ revision: open.presentationId, action: 'open' });
     expect(command.speechText).toContain('Статус Кодекса за последние сутки.');
-    expect(command.speechText).toContain('Причина: не указана.');
+    expect(command.speechText).toContain('Сессий: 3. Целей выполнено: 1. Активных: 0. Проблемных: 1.');
+    expect(command.speechText).not.toContain('Причина:');
     expect(command.speechText).not.toContain('Длительность: нет данных');
     expect(command.speechText).not.toContain('2 мин');
-    expect(command.speechText).toContain('Известная цель. Цель выполнена. Длительность: 0 с.');
+    expect(command.speechText).not.toContain('Известная цель');
+    expect(command.speechText).not.toContain('Только ход');
+    expect(command.speechText).not.toContain('Длительность:');
     expect(Date.parse(command.speechExpiresAt)).toBeGreaterThan(now);
     expect((await request(station + '?after=' + open.presentationId, 'living')).status).toBe(204);
     now += 90001;
