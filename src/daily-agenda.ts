@@ -244,9 +244,11 @@ export class DailyAgenda {
     const spoken = items.today.map(item => item.source === 'calendar'
       ? `${item.sayTime} по календарю: ${item.title}.`
       : `Напоминание ${item.number}${item.sayTime}: ${item.title}.`);
-    if (snapshot.calendarAvailable === false) spoken.push('Календарь недоступен.');
-    if (remindersAt === undefined) spoken.push('Напоминания недоступны.');
-    if (!spoken.length) spoken.push('На сегодня ничего не запланировано.');
+    if (!spoken.length) {
+      if (snapshot.calendarAvailable === false) spoken.push('Календарь недоступен.');
+      if (remindersAt === undefined) spoken.push('Напоминания недоступны.');
+      if (!spoken.length) spoken.push('На сегодня ничего не запланировано.');
+    }
     const numbers = new Map<number, ReminderReference>();
     for (const item of [...items.today, ...items.overdue]) if (item.number && item.reference) numbers.set(item.number, item.reference);
     return {
@@ -254,7 +256,7 @@ export class DailyAgenda {
       numbers,
       renderLive: (nonce: string, revision: string, removed: ReadonlySet<number>) =>
         this.renderSnapshot(snapshot, remindersAt, items, { nonce, revision, removed }),
-      speechChunks: speechChunks(['План дня.', ...spoken]),
+      speechChunks: speechChunks(spoken),
     };
   }
 
@@ -265,15 +267,15 @@ export class DailyAgenda {
     const overdue = items.overdue.filter(shown).map(item => agendaRow(item, snapshot.date, true)).join('');
     const sync = remindersAt === undefined ? '' :
       `<span class="sync" aria-label="Последняя синхронизация напоминаний"><span class="sync-icon" aria-hidden="true">⟳</span> <time datetime="${new Date(remindersAt).toISOString()}">${dateLabel(dateAt(remindersAt), snapshot.date)}, ${clock.format(remindersAt)}</time></span>`;
-    return `<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>План дня</title>
+    return `<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>План ${dateLabel(snapshot.date, snapshot.date)}</title>
     <style>body{background:#131923;color:#f5f7fa;font:clamp(16px,2.1vw,26px)/1.4 system-ui;padding:clamp(1rem,4vw,3rem);margin:auto}main{max-width:62rem;margin-inline:auto}
     header{display:flex;align-items:baseline;justify-content:space-between;gap:.65em 1.5em;flex-wrap:wrap}
-    h1{margin:0}h2{font-size:1.08em;margin:1.4em 0 .35em}p,.time,.sync{color:#b6c1d5}.sync{margin-left:auto;white-space:nowrap;font-size:.72em;font-variant-numeric:tabular-nums}.sync[data-mac-connected="true"] .sync-icon{color:#9ee9b0}
+    h1,h2{color:#b6c1d5}h1{margin:0}h2{font-size:1.08em;margin:1.4em 0 .35em}p,.sync{color:#b6c1d5}.sync{margin-left:auto;white-space:nowrap;font-size:.72em;font-variant-numeric:tabular-nums}.sync[data-mac-connected="true"] .sync-icon{color:#9ee9b0}
     ul{padding:0;margin:0;list-style:none}li{display:grid;grid-template-columns:2em minmax(7em,auto) minmax(0,1fr);align-items:center;gap:.65em;padding:.5em 0;border-bottom:1px solid #45536a}
     .source{display:grid;place-items:center;width:2em;height:2em;border-radius:.55em;font-size:.82em;background:#233b56}
-    .source.reminder{background:#463821;color:#ffd88a;font-weight:700;font-variant-numeric:tabular-nums}.time{font-variant-numeric:tabular-nums;font-size:.83em}strong{overflow-wrap:anywhere}
+    .source.reminder{background:#463821;color:#ffd88a;font-weight:700;font-variant-numeric:tabular-nums}.time{color:#fff;font-variant-numeric:tabular-nums;font-size:.83em}strong{overflow-wrap:anywhere}
     @media(max-width:520px){li{grid-template-columns:2em minmax(0,1fr)}.source{grid-row:span 2}strong{grid-column:2}}</style>
-    <header><h1>План дня ${dateLabel(snapshot.date, snapshot.date)}</h1>${sync}</header><main>
+    <header><h1>План ${dateLabel(snapshot.date, snapshot.date)}</h1>${sync}</header><main>
     ${snapshot.calendarAvailable === false ? '<p>Снимок календаря недоступен.</p>' : ''}
     ${today ? `<section aria-label="Сегодня"><ul>${today}</ul></section>` : ''}
     ${!today && snapshot.calendarAvailable !== false ? (remindersAt === undefined ? '<p>На сегодня нет запланированных событий.</p>' : '<p>На сегодня нет запланированных событий и напоминаний.</p>') : ''}

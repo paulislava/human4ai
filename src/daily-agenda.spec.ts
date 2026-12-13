@@ -85,7 +85,7 @@ test('merges today by time and reads it aloud while earlier reminders stay in th
     ],
   })).toBe(true);
   const shown = (await agenda.renderForPresentation())!;
-  expect(shown.html).toContain('<h1>План дня 13.12</h1>');
+  expect(shown.html).toContain('<h1>План 13.12</h1>');
   expect(shown.html).toMatch(/aria-label="Последняя синхронизация напоминаний"[^>]*>.*13\.12, 13:00/s);
   expect(shown.html).not.toContain('Снимок Mac');
   const [today, overdue] = shown.html.split('<h2>Просрочено</h2>');
@@ -94,10 +94,12 @@ test('merges today by time and reads it aloud while earlier reminders stay in th
   expect(today).toMatch(/aria-label="Напоминание номер 1">1<\/span>/);
   expect(today).not.toContain('🔔');
   expect(shown.html).not.toContain('Без времени');
+  expect(shown.html).toContain('h1,h2{color:#b6c1d5}');
+  expect(shown.html).toContain('.time{color:#fff;');
   expect(today).not.toContain('Earlier reminder');
   expect(overdue).toMatch(/12\.12<\/span><strong>Earlier reminder.*12\.12\.2025.*Last year.*Legacy old reminder/s);
   expect(shown.speechChunks.join(' ')).toBe(
-    'План дня. Напоминание 1 в 11 30: Morning reminder. В 12 0 0 по календарю: Planning meeting. ' +
+    'Напоминание 1 в 11 30: Morning reminder. В 12 0 0 по календарю: Planning meeting. ' +
     'Напоминание 2: Untimed reminder.',
   );
 });
@@ -110,7 +112,7 @@ test('announces the end of an event carried over from the previous day', async (
     { title: 'Night shift', startAt: Date.parse('2026-12-12T18:00:00Z'), endAt: Date.parse('2026-12-13T02:00:00Z'), allDay: false },
   ]))!;
   expect(shown.html).toContain('До 07:00');
-  expect(shown.speechChunks.join(' ')).toContain('До 7 0 0 по календарю: Night shift.');
+  expect(shown.speechChunks.join(' ')).toBe('До 7 0 0 по календарю: Night shift.');
 });
 
 
@@ -126,7 +128,7 @@ test('speaks the calendar and reminder directly with zeros pronounced separately
     ],
   });
   expect((await agenda.renderForPresentation())?.speechChunks).toEqual([
-    'План дня. В 13 0 0 по календарю: Встреча. Напоминание 1 в 16 0 0: Позвонить. ' +
+    'В 13 0 0 по календарю: Встреча. Напоминание 1 в 16 0 0: Позвонить. ' +
     'Напоминание 2 в 16 0 5: Забрать заказ.',
   ]);
 });
