@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import ICAL from 'ical.js';
@@ -6,6 +7,7 @@ import { SaxesParser } from 'saxes';
 
 const dav = 'DAV:';
 const caldav = 'urn:ietf:params:xml:ns:caldav';
+const calendarServer = 'http://calendarserver.org/ns/';
 const origin = new URL('https://caldav.icloud.com/');
 const agendaZone = 'Asia/Yekaterinburg';
 const maxDocumentBytes = 2 * 1024 * 1024;
@@ -145,7 +147,8 @@ type DavReader = (url: URL, method: 'PROPFIND' | 'REPORT', depth: '0' | '1', bod
   Promise<{ url: URL; responses: Element[] }>;
 
 type DavFetch = (url: URL, options: {
-  method: 'PROPFIND' | 'REPORT'; body: string; signal: AbortSignal; redirect: 'manual'; headers: Record<string, string>;
+  method: 'PROPFIND' | 'REPORT' | 'GET' | 'PUT' | 'DELETE'; body?: string;
+  signal: AbortSignal; redirect: 'manual'; headers: Record<string, string>;
 }) => Promise<Response>;
 
 function socksFetch(proxy: string): DavFetch {
@@ -161,8 +164,11 @@ function socksFetch(proxy: string): DavFetch {
       maxRedirects: 0, validateStatus: () => true, responseType: 'stream',
     });
     const responseHeaders = new Headers();
-    if (typeof response.headers.location === 'string') responseHeaders.set('location', response.headers.location);
-    if (response.status !== 207) {
+    for (const name of ['location', 'etag']) {
+      const value = response.headers[name];
+      if (typeof value === 'string') responseHeaders.set(name, value);
+    }
+    if (response.status !== 207 && !(method === 'GET' && response.status === 200)) {
       response.data.destroy();
       return new Response(null, { status: response.status, headers: responseHeaders });
     }
@@ -199,17 +205,48 @@ function davReader(fetcher: DavFetch, authorization: string, signal: AbortSignal
 
 const propfind = (body: string) => `<d:propfind ${props}><d:prop>${body}</d:prop></d:propfind>`;
 
-async function findCalendars(read: DavReader) {
+type Calendar = { url: URL; name?: string; canCreate?: boolean; canDelete?: boolean };
+
+function sameResource(first: URL, second: URL) {
+  return first.origin === second.origin && first.pathname.replace(/\/$/, '') === second.pathname.replace(/\/$/, '');
+}
+
+function calendarRights(nodes: Element[], resourceType: Element, url: URL, principal: URL) {
+  const invite = property(nodes, calendarServer, 'invite');
+  if (resourceType.children.some(node => node.namespace === calendarServer &&
+      ['shared-owner', 'shared', 'subscribed'].includes(node.name)) ||
+      property(nodes, calendarServer, 'shared-url') || invite?.children.length) return;
+  const ownerProperty = property(nodes, dav, 'owner');
+  const owner = ownerProperty && child(ownerProperty, dav, 'href')?.text.trim();
+  const privileges = property(nodes, dav, 'current-user-privilege-set');
+  if (!owner || !privileges) return;
+  const ownerURL = appleURL(owner, url);
+  // iCloud can serve the principal path on the shard hosting this calendar.
+  const calendarPrincipal = new URL(principal.pathname, url);
+  if (!sameResource(ownerURL, principal) && !sameResource(ownerURL, calendarPrincipal)) return;
+  const grants = children(privileges, dav, 'privilege');
+  const has = (name: string) => grants.some(grant => child(grant, dav, name));
+  return { canCreate: has('all') || has('bind'), canDelete: has('all') || has('unbind') };
+}
+
+async function findCalendars(read: DavReader, writable = false) {
   const root = await read(origin, 'PROPFIND', '0', propfind('<d:current-user-principal/>'));
   const principalLinks = links(property(root.responses.flatMap(row => successfulProperties(row)), dav, 'current-user-principal'));
   if (principalLinks.length !== 1) throw new CalendarReadError('Ambiguous iCloud Calendar principal');
-  const principal = await read(appleURL(principalLinks[0], root.url), 'PROPFIND', '0', propfind('<c:calendar-home-set/>'));
-  const homes = links(property(principal.responses.flatMap(row => successfulProperties(row)), caldav, 'calendar-home-set'));
+  const principal = await read(appleURL(principalLinks[0], root.url), 'PROPFIND', '0',
+    propfind('<c:calendar-home-set/>' + (writable ? '<c:schedule-inbox-URL/>' : '')));
+  const principalProperties = principal.responses.flatMap(row => successfulProperties(row));
+  const homes = links(property(principalProperties, caldav, 'calendar-home-set'));
+  const inboxProperty = property(principalProperties, caldav, 'schedule-inbox-URL');
+  const inboxHref = inboxProperty && child(inboxProperty, dav, 'href')?.text.trim();
+  const inbox = inboxHref ? appleURL(inboxHref, principal.url) : undefined;
   if (homes.length > 4) throw new CalendarReadError('Too many iCloud Calendar homes');
-  const calendars = new Map<string, URL>();
+  const calendars = new Map<string, Calendar>();
   for (const home of homes) {
     const collection = await read(appleURL(home, principal.url), 'PROPFIND', '1',
-      propfind('<d:resourcetype/><c:supported-calendar-component-set/>'));
+      propfind('<d:resourcetype/><c:supported-calendar-component-set/>'
+        + (writable ? '<d:displayname/><d:owner/><d:current-user-privilege-set/>'
+          + '<cs:invite xmlns:cs="' + calendarServer + '"/><cs:shared-url xmlns:cs="' + calendarServer + '"/>' : '')));
     const homePath = collection.url.pathname.replace(/\/$/, '');
     let confirmedHome = false;
     for (const row of collection.responses) {
@@ -226,12 +263,14 @@ async function findCalendars(read: DavReader) {
       if (!child(resourceType, caldav, 'calendar')) continue;
       const supported = property(nodes, caldav, 'supported-calendar-component-set');
       if (supported && !children(supported, caldav, 'comp').some(comp => comp.attributes.get('name') === 'VEVENT')) continue;
-      calendars.set(url.href, url);
+      const name = writable ? property(nodes, dav, 'displayname')?.text.trim() : undefined;
+      const rights = writable ? calendarRights(nodes, resourceType, url, principal.url) : undefined;
+      calendars.set(url.href, { url, name, ...rights });
       if (calendars.size > maxCalendars) throw new CalendarReadError('Too many iCloud calendars');
     }
     if (!confirmedHome) throw new CalendarReadError('Missing iCloud Calendar home collection response');
   }
-  return [...calendars.values()];
+  return { calendars: [...calendars.values()], inbox };
 }
 
 type Time = InstanceType<typeof ICAL.Time>;
@@ -294,11 +333,11 @@ function eventTime(value: Time, timeZone?: string) {
 
 const davDate = (epoch: number) => new Date(epoch).toISOString().replace(/[:-]|\.000/g, '');
 
-function reportQuery(start: number, end: number) {
+function reportQuery(start: number, end: number, withEtag = false) {
   const window = `start="${davDate(start)}" end="${davDate(end)}"`;
   const fieldList = ['SUMMARY', 'STATUS', 'DTSTART', 'DTEND', 'DURATION', 'RRULE', 'RDATE', 'EXRULE', 'EXDATE'];
   const fields = fieldList.map(field => `<c:prop name="${field}"/>`).join('');
-  return `<c:calendar-query ${props}><d:prop><c:calendar-data>`
+  return `<c:calendar-query ${props}><d:prop>${withEtag ? '<d:getetag/>' : ''}<c:calendar-data>`
     + `<c:comp name="VCALENDAR"><c:comp name="VEVENT">${fields}</c:comp></c:comp><c:expand ${window}/>`
     + '</c:calendar-data></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">'
     + `<c:time-range ${window}/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`;
@@ -357,11 +396,11 @@ function readEvents(text: string, start: number, end: number) {
 
 async function readDay(read: DavReader, at: Date) {
   const { start, end } = dayWindow(at);
-  const calendars = await findCalendars(read);
+  const { calendars } = await findCalendars(read);
   const body = reportQuery(start, end);
   const events: AgendaEvent[] = [];
   for (let offset = 0; offset < calendars.length; offset += 6) {
-    const reports = await Promise.all(calendars.slice(offset, offset + 6).map(url => read(url, 'REPORT', '1', body)));
+    const reports = await Promise.all(calendars.slice(offset, offset + 6).map(({ url }) => read(url, 'REPORT', '1', body)));
     for (const report of reports) {
       for (const row of report.responses) {
         const data = property(successfulProperties(row, true), caldav, 'calendar-data')?.text;
@@ -373,16 +412,16 @@ async function readDay(read: DavReader, at: Date) {
   return events.sort((a, b) => a.startAt - b.startAt || a.endAt - b.endAt || a.title.localeCompare(b.title)).slice(0, eventsPerDay);
 }
 
-export function makeICloudCalendarReader(
+function calendarConnection(
   env: NodeJS.ProcessEnv,
-  { fetch: fetcher, timeoutMs = 7000 }: ReaderOptions = {},
-): ((at: Date) => Promise<AgendaEvent[]>) | undefined {
+  { fetch: fetcher, timeoutMs = 7000 }: ReaderOptions,
+) {
   const username = env.ICLOUD_CALENDAR_USERNAME?.trim();
   const password = env.ICLOUD_CALENDAR_APP_PASSWORD?.trim();
   if (!username || !password) return;
   const proxy = env.ICLOUD_CALENDAR_SOCKS_PROXY?.trim();
   let transport: DavFetch | undefined = fetcher;
-  return async at => {
+  return async <T>(use: (read: DavReader, request: CalendarRequest) => Promise<T>): Promise<T> => {
     if (/[:\x00-\x20\x7f]/.test(username) || /[\x00-\x20\x7f]/.test(password)) {
       throw new CalendarReadError('Invalid iCloud Calendar credentials');
     }
@@ -391,7 +430,11 @@ export function makeICloudCalendarReader(
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
       transport ??= proxy ? socksFetch(proxy) : globalThis.fetch;
-      return await readDay(davReader(transport, authorization, controller.signal), at);
+      const read = davReader(transport, authorization, controller.signal);
+      const request: CalendarRequest = (url, method, headers, body) => transport!(appleURL(url.href, origin), {
+        method, body, signal: controller.signal, redirect: 'manual', headers: { Authorization: authorization, ...headers },
+      });
+      return await use(read, request);
     } catch (error) {
       if (controller.signal.aborted) throw new CalendarReadError('iCloud Calendar request timed out');
       if (error instanceof CalendarReadError) throw error;
@@ -400,5 +443,210 @@ export function makeICloudCalendarReader(
       clearTimeout(timeout);
       controller.abort();
     }
+  };
+}
+
+type CalendarRequest = (url: URL, method: 'GET' | 'PUT' | 'DELETE', headers?: Record<string, string>, body?: string) =>
+  Promise<Response>;
+
+export function makeICloudCalendarReader(
+  env: NodeJS.ProcessEnv,
+  options: ReaderOptions = {},
+): ((at: Date) => Promise<AgendaEvent[]>) | undefined {
+  const connect = calendarConnection(env, options);
+  return connect && (at => connect(read => readDay(read, at)));
+}
+
+interface CreateEventInput {
+  requestId: string;
+  title: string;
+  startAt: number;
+  endAt: number;
+}
+interface RemoveEventInput {
+  title: string;
+  rangeStart: number;
+  rangeEnd: number;
+  startAt?: number;
+}
+
+export interface ICloudCalendarWriter {
+  create(input: CreateEventInput): Promise<AgendaEvent>;
+  remove(input: RemoveEventInput): Promise<
+    { status: 'deleted'; event: AgendaEvent } | { status: 'not_found' | 'ambiguous' | 'protected' }
+  >;
+}
+
+const validEpoch = (value: number) => Number.isSafeInteger(value) && value >= 0 && value < Date.UTC(10000, 0, 1);
+const validTitle = (value: string) =>
+  typeof value === 'string' && value.trim() === value && value.length > 0 && value.length <= 192 && !/[\x00-\x1f\x7f]/u.test(value);
+const titleKey = (value: string) => value.trim().normalize('NFC').toLocaleLowerCase('ru-RU');
+const ifMatchTag = (value?: string | null) => !!value && /^"[\x21\x23-\x7e]{1,512}"$/.test(value);
+
+function collectionPath(url: URL) {
+  return url.pathname.replace(/\/?$/, '/');
+}
+
+function childResource(href: string, calendar: URL) {
+  const path = collectionPath(calendar);
+  const url = appleURL(href, new URL(path, calendar));
+  if (url.origin !== calendar.origin || !url.pathname.startsWith(path)) {
+    throw new CalendarReadError('Invalid iCloud Calendar event URL');
+  }
+  const name = decodeURIComponent(url.pathname.slice(path.length));
+  if (!name || name === '.' || name === '..' || /[/\\%]/u.test(name)) {
+    throw new CalendarReadError('Invalid iCloud Calendar event URL');
+  }
+  return url;
+}
+
+function serializedEvent(event: AgendaEvent, uid: string) {
+  const calendar = new ICAL.Component('vcalendar');
+  calendar.addPropertyWithValue('version', '2.0');
+  calendar.addPropertyWithValue('prodid', '-//Human4AI//Calendar//RU');
+  const item = new ICAL.Component('vevent');
+  item.addPropertyWithValue('uid', uid);
+  item.addPropertyWithValue('dtstamp', ICAL.Time.fromJSDate(new Date(), true));
+  item.addPropertyWithValue('summary', event.title);
+  item.addPropertyWithValue('dtstart', ICAL.Time.fromJSDate(new Date(event.startAt), true));
+  item.addPropertyWithValue('dtend', ICAL.Time.fromJSDate(new Date(event.endAt), true));
+  calendar.addSubcomponent(item);
+  return calendar.toString() + '\r\n';
+}
+
+function standaloneEvent(data: string) {
+  const calendar = new ICAL.Component(ICAL.parse(data.trim()));
+  if (calendar.name !== 'vcalendar' || calendar.hasProperty('method')) return;
+  const items = calendar.getAllSubcomponents('vevent');
+  if (items.length !== 1 || calendar.getAllSubcomponents().some(item => !['vevent', 'vtimezone'].includes(item.name))) return;
+  const item = items[0];
+  if ([
+    'rrule', 'rdate', 'exrule', 'exdate', 'recurrence-id', 'organizer', 'attendee',
+    'x-apple-organizer', 'x-apple-attendee',
+  ].some(name => item.hasProperty(name))) return;
+  return item;
+}
+
+function sameEvent(first: AgendaEvent | undefined, second: AgendaEvent) {
+  return first !== undefined && first.title === second.title && first.startAt === second.startAt &&
+    first.endAt === second.endAt && first.allDay === second.allDay;
+}
+
+async function calendarForCreate(read: DavReader, name?: string) {
+  const { calendars, inbox } = await findCalendars(read, true);
+  const eligible = calendars.filter(calendar => calendar.canCreate && (!name || calendar.name === name));
+  if (!name && eligible.length > 1 && inbox) {
+    const report = await read(inbox, 'PROPFIND', '0', propfind('<c:schedule-default-calendar-URL/>'));
+    const nodes = report.responses.flatMap(row => successfulProperties(row));
+    const defaultCalendar = property(nodes, caldav, 'schedule-default-calendar-URL');
+    const href = defaultCalendar && child(defaultCalendar, dav, 'href')?.text.trim();
+    if (href) {
+      const url = appleURL(href, report.url);
+      const defaults = eligible.filter(candidate => sameResource(candidate.url, url));
+      if (defaults.length === 1) return defaults[0].url;
+    }
+  }
+  if (eligible.length !== 1) throw new CalendarReadError('iCloud Calendar requires one writable personal calendar');
+  return eligible[0].url;
+}
+
+async function createEvent(read: DavReader, request: CalendarRequest, input: CreateEventInput, name?: string) {
+  const { requestId, title, startAt, endAt } = input;
+  if (!/^[a-z0-9-]{16,128}$/i.test(requestId) || !validTitle(title) ||
+      !validEpoch(startAt) || !validEpoch(endAt) || endAt <= startAt || startAt % 1000 || endAt % 1000) {
+    throw new CalendarReadError('Invalid iCloud Calendar event');
+  }
+  const calendar = await calendarForCreate(read, name);
+  const uid = 'human4ai-' + createHash('sha256').update(requestId).digest('hex');
+  const resource = childResource(collectionPath(calendar) + uid + '.ics', calendar);
+  const event: AgendaEvent = { title, startAt, endAt, allDay: false };
+  const response = await request(resource, 'PUT',
+    { 'Content-Type': 'text/calendar; charset=utf-8', 'If-None-Match': '*' }, serializedEvent(event, uid));
+  void response.body?.cancel().catch(() => undefined);
+  if (response.status === 201 || response.status === 204) return event;
+  if (response.status === 412) {
+    // A retry must prove that the reserved resource already stores the same event.
+    const existing = await request(resource, 'GET');
+    if (existing.status === 200) {
+      const item = standaloneEvent(await readDocument(existing));
+      if (item?.getFirstPropertyValue('uid') === uid && item.getFirstPropertyValue('summary') === title &&
+          sameEvent(normalizeEvent(item, startAt, endAt), event)) return event;
+    } else {
+      void existing.body?.cancel().catch(() => undefined);
+    }
+  }
+  throw new CalendarReadError('iCloud Calendar create returned HTTP ' + response.status);
+}
+
+type EventCandidate = { event: AgendaEvent; calendar: Calendar; href: string; etag?: string };
+
+async function eventsForRemoval(read: DavReader, input: RemoveEventInput) {
+  const { title, rangeStart, rangeEnd, startAt } = input;
+  if (!validTitle(title) || !validEpoch(rangeStart) || !validEpoch(rangeEnd) || rangeEnd <= rangeStart ||
+      rangeEnd - rangeStart > 31 * 86400000 || rangeStart % 1000 || rangeEnd % 1000 ||
+      (startAt !== undefined && (!validEpoch(startAt) || startAt < rangeStart || startAt >= rangeEnd))) {
+    throw new CalendarReadError('Invalid iCloud Calendar search');
+  }
+  const { calendars } = await findCalendars(read, true);
+  const body = reportQuery(rangeStart, rangeEnd, true);
+  const matches: EventCandidate[] = [];
+  for (let offset = 0; offset < calendars.length; offset += 6) {
+    const reports = await Promise.all(calendars.slice(offset, offset + 6).map(async calendar => {
+      const report = await read(calendar.url, 'REPORT', '1', body);
+      if (!sameResource(report.url, calendar.url)) throw new CalendarReadError('Unexpected iCloud Calendar search redirect');
+      return { calendar, rows: report.responses };
+    }));
+    for (const { calendar, rows } of reports) {
+      for (const row of rows) {
+        const data = successfulProperties(row);
+        const content = property(data, caldav, 'calendar-data')?.text;
+        const href = child(row, dav, 'href')?.text.trim();
+        if (!href || !content?.trim()) throw new CalendarReadError('Missing iCloud Calendar event resource');
+        const etag = property(data, dav, 'getetag')?.text.trim();
+        for (const event of readEvents(content, rangeStart, rangeEnd)) {
+          if (titleKey(event.title) === titleKey(title) && (startAt === undefined || event.startAt === startAt)) {
+            matches.push({ event, calendar, href, etag });
+            if (matches.length > 1) return matches;
+          }
+        }
+      }
+    }
+  }
+  return matches;
+}
+
+async function removeEvent(
+  read: DavReader, request: CalendarRequest, input: RemoveEventInput,
+): ReturnType<ICloudCalendarWriter['remove']> {
+  const matches = await eventsForRemoval(read, input);
+  if (!matches.length) return { status: 'not_found' };
+  if (matches.length > 1) return { status: 'ambiguous' };
+  const { calendar, href, etag, event } = matches[0];
+  if (!calendar.canDelete || !etag || !ifMatchTag(etag)) return { status: 'protected' };
+  const url = childResource(href, calendar.url);
+  const full = await request(url, 'GET');
+  if (full.status !== 200 || full.headers.get('etag') !== etag) {
+    void full.body?.cancel().catch(() => undefined);
+    return { status: 'protected' };
+  }
+  const item = standaloneEvent(await readDocument(full));
+  const title = item?.getFirstPropertyValue('summary');
+  if (!item || typeof title !== 'string' || titleKey(title) !== titleKey(input.title) ||
+      !sameEvent(normalizeEvent(item, input.rangeStart, input.rangeEnd), event)) return { status: 'protected' };
+  const deleted = await request(url, 'DELETE', { 'If-Match': etag });
+  void deleted.body?.cancel().catch(() => undefined);
+  if ([403, 404, 412].includes(deleted.status)) return { status: 'protected' };
+  if (deleted.status !== 200 && deleted.status !== 204) {
+    throw new CalendarReadError('iCloud Calendar delete returned HTTP ' + deleted.status);
+  }
+  return { status: 'deleted', event };
+}
+
+export function createICloudCalendarWriter(env: NodeJS.ProcessEnv, options: ReaderOptions = {}): ICloudCalendarWriter | undefined {
+  const connect = calendarConnection(env, options);
+  const name = env.ICLOUD_CALENDAR_WRITE_NAME?.trim();
+  return connect && {
+    create: input => connect((read, request) => createEvent(read, request, input, name)),
+    remove: input => connect((read, request) => removeEvent(read, request, input)),
   };
 }

@@ -1,7 +1,7 @@
 import axios from 'axios';
 import { Readable } from 'node:stream';
 import { SocksProxyAgent } from 'socks-proxy-agent';
-import { makeICloudCalendarReader as makeReader } from './icloud-calendar';
+import { createICloudCalendarWriter, makeICloudCalendarReader as makeReader } from './icloud-calendar';
 const settings = { ICLOUD_CALENDAR_USERNAME: 'fixture@example.net', ICLOUD_CALENDAR_APP_PASSWORD: 'app-fixture' };
 const now = new Date('2026-12-13T08:00:00Z');
 const api = 'https://caldav.icloud.com/';
@@ -186,4 +186,125 @@ test('requires both configured credential components and bounds the live request
   const fetch = jest.fn<ReturnType<typeof globalThis.fetch>, Parameters<typeof globalThis.fetch>>((_, init) =>
     new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(new Error('fixture-timeout')))));
   await expect(reader(fetch, 25)(now)).rejects.toThrow(/timed out/i);
+});
+
+const createInput = {
+  requestId: '9e7897cf-1ea9-4c73-a0d1-943285e62a19',
+  title: 'Чай, книги; дорога',
+  startAt: Date.parse('2026-12-13T09:00:00Z'),
+  endAt: Date.parse('2026-12-13T10:00:00Z'),
+};
+const teaEvent = { title: createInput.title, startAt: createInput.startAt, endAt: createInput.endAt, allDay: false };
+const removeInput = {
+  title: createInput.title, rangeStart: Date.parse('2026-12-12T19:00:00Z'), rangeEnd: Date.parse('2026-12-13T19:00:00Z'),
+};
+const eventData = iCalendar(['SUMMARY:Чай\\, книги\\; дорога', 'DTSTART:20261213T090000Z', 'DTEND:20261213T100000Z']);
+const collectionType = '<dav:resourcetype><dav:collection/><cal:calendar/></dav:resourcetype>';
+
+function ownedCalendar(href: string, name: string, owner = principal, permissions = '<dav:bind/><dav:unbind/>') {
+  return propertyResponse(href, collectionType + '<dav:displayname>' + name + '</dav:displayname>' +
+    '<dav:owner><dav:href>' + owner + '</dav:href></dav:owner><dav:current-user-privilege-set><dav:privilege>' +
+    permissions + '</dav:privilege></dav:current-user-privilege-set>');
+}
+
+function writerDiscovery(...calendars: string[]) {
+  return [
+    ...discovery().slice(0, 2),
+    multistatus(propertyResponse(home, '<dav:resourcetype><dav:collection/></dav:resourcetype>') + calendars.join('')),
+  ];
+}
+
+function resource(href: string, data = eventData, etag = '"current"') {
+  return propertyResponse(href, '<dav:getetag>' + etag + '</dav:getetag><cal:calendar-data><![CDATA[' +
+    data + ']]></cal:calendar-data>');
+}
+
+function calendarWriter(fetch: typeof globalThis.fetch, extra: NodeJS.ProcessEnv = {}) {
+  return createICloudCalendarWriter({ ...settings, ...extra }, { fetch })!;
+}
+
+test('creates a standalone UTC event with a stable resource and a precondition', async () => {
+  const fetch = caldavMock(...writerDiscovery(ownedCalendar(calendar, 'Личный')), new Response(null, { status: 201 }));
+  await expect(calendarWriter(fetch).create(createInput)).resolves.toEqual(teaEvent);
+  const [url, request] = fetch.mock.calls.at(-1)!;
+  expect(String(url)).toMatch(new RegExp('^' + shard + calendar + '[a-zA-Z0-9-]+[.]ics$'));
+  expect(request?.method).toBe('PUT');
+  expect(new Headers(request?.headers).get('if-none-match')).toBe('*');
+  expect(String(request?.body)).toMatch(/SUMMARY:Чай\\, книги\\; дорога/);
+  expect(String(request?.body)).toContain('DTSTART:20261213T090000Z');
+  expect(String(request?.body)).toContain('DTEND:20261213T100000Z');
+  expect(String(request?.body)).not.toMatch(/ATTENDEE|ORGANIZER/);
+
+  const retry = caldavMock(...writerDiscovery(ownedCalendar(calendar, 'Личный')),
+    new Response(null, { status: 412 }), new Response(String(request?.body), { status: 200 }));
+  await expect(calendarWriter(retry).create(createInput)).resolves.toEqual(teaEvent);
+  expect(retry.mock.calls.slice(-2).map(([target, config]) => [String(target), config?.method])).toEqual([
+    [String(url), 'PUT'], [String(url), 'GET'],
+  ]);
+});
+
+test('requires a unique writable target or an explicitly named owned calendar', async () => {
+  const other = ownedCalendar(home + 'other/', 'Другой');
+  const ambiguous = caldavMock(...writerDiscovery(ownedCalendar(calendar, 'Личный'), other));
+  await expect(calendarWriter(ambiguous).create(createInput)).rejects.toThrow(/calendar/i);
+  expect(ambiguous.mock.calls.some(([, request]) => request?.method === 'PUT')).toBe(false);
+  const named = caldavMock(...writerDiscovery(ownedCalendar(calendar, 'Личный'), other),
+    new Response(null, { status: 201 }));
+  await expect(calendarWriter(named, { ICLOUD_CALENDAR_WRITE_NAME: 'Другой' }).create(createInput)).resolves.toEqual(teaEvent);
+  expect(String(named.mock.calls.at(-1)?.[0])).toContain(home + 'other/');
+});
+
+test('deletes a unique standalone owned event only with the last observed strong ETag', async () => {
+  const href = calendar + 'tea.ics';
+  const fetch = caldavMock(...writerDiscovery(ownedCalendar(calendar, 'Личный')),
+    multistatus(resource(href)), new Response(eventData, { headers: { etag: '"current"' } }),
+    new Response(null, { status: 204 }));
+  await expect(calendarWriter(fetch).remove(removeInput)).resolves.toEqual({ status: 'deleted', event: teaEvent });
+  expect(fetch.mock.calls.slice(-3).map(([url, request]) => [String(url), request?.method])).toEqual([
+    [shard + calendar, 'REPORT'], [shard + href, 'GET'], [shard + href, 'DELETE'],
+  ]);
+  expect(new Headers(fetch.mock.calls.at(-1)?.[1]?.headers).get('if-match')).toBe('"current"');
+});
+
+test('leaves ambiguous, invited, recurring, and stale events intact', async () => {
+  const href = calendar + 'tea.ics';
+  const ambiguous = caldavMock(...writerDiscovery(ownedCalendar(calendar, 'Личный')),
+    multistatus(resource(href) + resource(calendar + 'duplicate.ics')));
+  await expect(calendarWriter(ambiguous).remove(removeInput)).resolves.toEqual({ status: 'ambiguous' });
+  expect(ambiguous.mock.calls.at(-1)?.[1]?.method).toBe('REPORT');
+
+  for (const line of ['RRULE:FREQ=DAILY', 'ATTENDEE:mailto:example@example.net']) {
+    const data = eventData.replace('END:VEVENT', line + '\r\nEND:VEVENT');
+    const fetch = caldavMock(...writerDiscovery(ownedCalendar(calendar, 'Личный')),
+      multistatus(resource(href)), new Response(data, { headers: { etag: '"current"' } }));
+    await expect(calendarWriter(fetch).remove(removeInput)).resolves.toEqual({ status: 'protected' });
+    expect(fetch.mock.calls.at(-1)?.[1]?.method).toBe('GET');
+  }
+  const stale = caldavMock(...writerDiscovery(ownedCalendar(calendar, 'Личный')),
+    multistatus(resource(href)), new Response(eventData, { headers: { etag: '"new"' } }));
+  await expect(calendarWriter(stale).remove(removeInput)).resolves.toEqual({ status: 'protected' });
+  expect(stale.mock.calls.at(-1)?.[1]?.method).toBe('GET');
+});
+
+test('recognizes an account owner principal on the different shard serving its calendar home', async () => {
+  const homeShard = 'https://p124-caldav.icloud.com';
+  const initial = discovery()[0];
+  const discoveredHome = multistatus(propertyResponse(principal,
+    '<cal:calendar-home-set><dav:href>' + homeShard + home + '</dav:href></cal:calendar-home-set>'));
+  const found = writerDiscovery(ownedCalendar(calendar, 'Календарь'))[2];
+  const fetch = caldavMock(initial, discoveredHome, found, new Response(null, { status: 201 }));
+  await expect(calendarWriter(fetch).create(createInput)).resolves.toEqual(teaEvent);
+  expect(String(fetch.mock.calls.at(-1)?.[0])).toContain(homeShard + calendar);
+});
+
+test('does not modify shared calendars even when the owning principal has write privileges', async () => {
+  const href = calendar + 'tea.ics';
+  const shared = ownedCalendar(calendar, 'Совместный').replace('<cal:calendar/>',
+    '<cal:calendar/><cs:shared-owner xmlns:cs="http://calendarserver.org/ns/"/>');
+  const create = caldavMock(...writerDiscovery(shared));
+  await expect(calendarWriter(create).create(createInput)).rejects.toThrow(/calendar/i);
+  expect(create.mock.calls.at(-1)?.[1]?.method).toBe('PROPFIND');
+  const remove = caldavMock(...writerDiscovery(shared), multistatus(resource(href)));
+  await expect(calendarWriter(remove).remove(removeInput)).resolves.toEqual({ status: 'protected' });
+  expect(remove.mock.calls.at(-1)?.[1]?.method).toBe('REPORT');
 });

@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { agendaDayStart } from './reminder-utterance';
 
 const zone = 'Asia/Yekaterinburg';
 const hour = 3600000;
@@ -13,7 +14,7 @@ const escape = (text: string) => text.replace(/[&<>"']/g, character =>
 
 export interface AgendaEvent { title: string; startAt: number; endAt: number; allDay: boolean }
 export interface ReminderReference { reminderId: string; dueDate: string; dueAt: number | null }
-interface AgendaReminder { id?: string; title: string; dueDate?: string; dueAt: number | null; overdue: boolean }
+export interface AgendaReminder { id?: string; title: string; dueDate?: string; dueAt: number | null; overdue: boolean }
 interface Snapshot { collectedAt: number; date: string; events: AgendaEvent[]; reminders: AgendaReminder[]; calendarAvailable?: boolean }
 
 function record(input: unknown): Record<string, unknown> | undefined {
@@ -43,7 +44,7 @@ function event(input: unknown): AgendaEvent | undefined {
       typeof row.allDay !== 'boolean') return;
   return { title, startAt: row.startAt, endAt: row.endAt, allDay: row.allDay };
 }
-function reminder(input: unknown): AgendaReminder | undefined {
+export function parseAgendaReminder(input: unknown): AgendaReminder | undefined {
   const row = record(input);
   const title = label(row?.title);
   if (!row || !title || (row.dueAt !== null && !time(row.dueAt)) || typeof row.overdue !== 'boolean') return;
@@ -54,6 +55,10 @@ function reminder(input: unknown): AgendaReminder | undefined {
   if (id !== undefined && (typeof id !== 'string' || !id || id.length > 512 || /[\x00-\x1f\x7f]/.test(id) || !dueDate)) return;
   return { id, title, dueAt: row.dueAt, overdue: row.overdue, ...(dueDate === undefined ? {} : { dueDate }) };
 }
+
+export type AgendaAddition = {
+  number: number; title: string; time: string; order: number; section: 'today' | 'overdue' | 'upcoming';
+};
 
 type TimelineItem = {
   title: string; source: 'calendar' | 'reminder'; time: string; sayTime: string; order: number; date?: string;
@@ -142,7 +147,7 @@ function agendaRow(item: TimelineItem, today: string, showDate = false): string 
     ? `<span class="source calendar" role="img" aria-label="Календарь">📅</span>`
     : `<span class="source reminder" role="img" aria-label="Напоминание номер ${item.number}">${item.number}</span>`;
   const time = showDate && item.date ? [dateLabel(item.date, today), item.time].filter(Boolean).join(' · ') : item.time;
-  return `<li${number}>${source}
+  return `<li${number} data-agenda-order="${item.order}">${source}
   <span class="time">${time}</span><span class="agenda-title">${escape(item.title)}</span></li>`;
 }
 
@@ -196,7 +201,7 @@ export class DailyAgenda {
         !Array.isArray(row.events) || !Array.isArray(row.reminders) ||
         row.events.length > 300 || row.reminders.length > 300) return false;
     const events = row.events.map(event);
-    const reminders = row.reminders.map(reminder);
+    const reminders = row.reminders.map(parseAgendaReminder);
     if (events.some(item => !item) || reminders.some(item => !item)) return false;
     if (!this.snapshot || row.collectedAt > this.snapshot.collectedAt) {
       const previous = this.snapshot?.date === row.date ? this.snapshot : undefined;
@@ -241,6 +246,13 @@ export class DailyAgenda {
     if (reminders.length !== snapshot.reminders.length) this.store({ ...snapshot, reminders });
   }
 
+  addReminder(reminder: AgendaReminder) {
+    const snapshot = this.currentSnapshot();
+    if (!snapshot || !reminder.dueDate || reminder.dueDate > snapshot.date ||
+        snapshot.reminders.length >= 300 || snapshot.reminders.some(item => item.id === reminder.id)) return;
+    this.store({ ...snapshot, reminders: [...snapshot.reminders, reminder] });
+  }
+
   private currentSnapshot() {
     if (!this.snapshot || this.snapshot.date !== dateAt(this.now())) this.prune();
     return this.snapshot;
@@ -253,6 +265,8 @@ export class DailyAgenda {
 
   private present(snapshot: Snapshot, remindersAt?: number) {
     const items = timeline(snapshot);
+    let calendarVersion = 0;
+    let events = snapshot.events;
     const spoken = items.today.map(item => item.source === 'calendar'
       ? `${item.sayTime} по календарю: ${item.title}.`
       : `Напоминание ${item.number}${item.sayTime}: ${item.title}.`);
@@ -266,17 +280,45 @@ export class DailyAgenda {
     return {
       html: this.renderSnapshot(snapshot, remindersAt, items),
       numbers,
-      renderLive: (nonce: string, revision: string, removed: ReadonlySet<number>) =>
-        this.renderSnapshot(snapshot, remindersAt, items, { nonce, revision, removed }),
+      nextNumber: items.today.filter(item => item.number !== undefined).length + items.overdue.length + 1,
+      reminderAddition: (reminder: AgendaReminder & { dueDate: string }, number: number): AgendaAddition => {
+        const section = reminder.dueDate === snapshot.date ? 'today' :
+          reminder.dueDate > snapshot.date ? 'upcoming' : 'overdue';
+        const time = reminder.dueAt === null ? '' : clock.format(reminder.dueAt);
+        return { number, title: reminder.title, section,
+          order: reminder.dueAt ?? (agendaDayStart(this.now(), reminder.dueDate) + 24 * hour - 1),
+          time: section === 'today' ? time : [dateLabel(reminder.dueDate, snapshot.date), time].filter(Boolean).join(' · '),
+        };
+      },
+      updateCalendar: (action: 'create' | 'delete', event: AgendaEvent) => {
+        if (dateAt(event.startAt) > snapshot.date || dateAt(Math.max(event.startAt, event.endAt - 1)) < snapshot.date) {
+          return calendarVersion;
+        }
+        const matches = (item: AgendaEvent) => item.title === event.title && item.startAt === event.startAt &&
+          item.endAt === event.endAt && item.allDay === event.allDay;
+        if (action === 'create' && events.some(matches) || action === 'delete' && !events.some(matches)) return calendarVersion;
+        events = action === 'create' ? [...events, event] : events.filter(item => !matches(item));
+        items.today = [...items.today.filter(item => item.source === 'reminder'),
+          ...timeline({ ...snapshot, events, reminders: [] }).today];
+        return ++calendarVersion;
+      },
+      renderLive: (nonce: string, revision: string, removed: ReadonlySet<number>, added: readonly AgendaAddition[] = []) =>
+        this.renderSnapshot(snapshot, remindersAt, items, { nonce, revision, removed, added, calendarVersion }),
       speechChunks: speechChunks(spoken),
     };
   }
 
   private renderSnapshot(snapshot: Snapshot, remindersAt?: number, items = timeline(snapshot),
-    live?: { nonce: string; revision: string; removed: ReadonlySet<number> }) {
+    live?: { nonce: string; revision: string; removed: ReadonlySet<number>; added: readonly AgendaAddition[]; calendarVersion: number }) {
+    const added = (section: AgendaAddition['section']) => (live?.added.filter(
+      item => item.section === section && !live.removed.has(item.number),
+    ) ?? []).map(item => ({ ...item, source: 'reminder' as const, sayTime: '' }));
     const shown = (item: TimelineItem) => item.number === undefined || !live?.removed.has(item.number);
-    const today = items.today.filter(shown).map(item => agendaRow(item, snapshot.date)).join('');
-    const overdue = items.overdue.filter(shown).map(item => agendaRow(item, snapshot.date, true)).join('');
+    const today = [...items.today.filter(shown), ...added('today')]
+      .sort((a, b) => a.order - b.order || a.title.localeCompare(b.title, 'ru')).map(item => agendaRow(item, snapshot.date)).join('');
+    const upcoming = added('upcoming').sort((a, b) => a.order - b.order).map(item => agendaRow(item, snapshot.date)).join('');
+    const overdue = items.overdue.filter(shown).map(item => agendaRow(item, snapshot.date, true))
+      .concat(added('overdue').map(item => agendaRow(item, snapshot.date))).join('');
     const sync = remindersAt === undefined ? '' :
       `<span class="sync" aria-label="Последняя синхронизация напоминаний"><span class="sync-icon" aria-hidden="true">⟳</span> <time datetime="${new Date(remindersAt).toISOString()}">${dateLabel(dateAt(remindersAt), snapshot.date)}, ${clock.format(remindersAt)}</time></span>`;
     return `<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>План ${dateLabel(snapshot.date, snapshot.date)}</title>
@@ -289,19 +331,70 @@ export class DailyAgenda {
     @media(max-width:520px){li{grid-template-columns:2em minmax(0,1fr)}.source{grid-row:span 2}.agenda-title{grid-column:2}}</style>
     <header><h1>План ${dateLabel(snapshot.date, snapshot.date)}</h1>${sync}</header><main>
     ${snapshot.calendarAvailable === false ? '<p>Снимок календаря недоступен.</p>' : ''}
-    ${today ? `<section aria-label="Сегодня"><ul>${today}</ul></section>` : ''}
-    ${!today && snapshot.calendarAvailable !== false ? (remindersAt === undefined ? '<p>На сегодня нет запланированных событий.</p>' : '<p>На сегодня нет запланированных событий и напоминаний.</p>') : ''}
-    ${overdue ? `<section><h2>Просрочено</h2><ul>${overdue}</ul></section>` : ''}
-    </main>${live ? agendaLiveScript(live.nonce, live.revision) : ''}</html>`;
+    ${today ? `<section data-agenda-section="today" aria-label="Сегодня"><ul>${today}</ul></section>` : ''}
+    ${!today && snapshot.calendarAvailable !== false ? (remindersAt === undefined ? '<p data-agenda-empty>На сегодня нет запланированных событий.</p>' : '<p data-agenda-empty>На сегодня нет запланированных событий и напоминаний.</p>') : ''}
+    ${upcoming ? `<section data-agenda-section="upcoming"><h2>Предстоящие</h2><ul>${upcoming}</ul></section>` : ''}
+    ${overdue ? `<section data-agenda-section="overdue"><h2>Просрочено</h2><ul>${overdue}</ul></section>` : ''}
+    </main>${live ? agendaLiveScript(live.nonce, live.revision, live.calendarVersion) : ''}</html>`;
   }
 }
 
 
-function agendaLiveScript(nonce: string, revision: string) {
+function agendaLiveScript(nonce: string, revision: string, calendarVersion: number) {
   return `<script nonce="${nonce}">
     (() => {
       let socket;
       let retry;
+      const motion = matchMedia('(prefers-reduced-motion: reduce)');
+      let scrollFrame;
+      let scrollDirection = 1;
+      let previousFrame = performance.now();
+      let resumeAt = previousFrame + 1000;
+      function scrollLimit() {
+        return Math.max(document.documentElement.scrollHeight, document.body.scrollHeight) - window.innerHeight;
+      }
+      function scrollStep(now) {
+        scrollFrame = undefined;
+        if (document.hidden || motion.matches || scrollLimit() <= 0) return;
+        const elapsed = Math.max(0, now - Math.max(previousFrame, resumeAt));
+        previousFrame = now;
+        if (elapsed) {
+          const limit = scrollLimit();
+          const position = Math.max(0, Math.min(limit,
+            window.scrollY + scrollDirection * window.innerHeight * elapsed / 3000));
+          window.scrollTo(0, position);
+          if (position <= 0 || position >= limit) {
+            scrollDirection = position <= 0 ? 1 : -1;
+            resumeAt = now + 1000;
+          }
+        }
+        scrollFrame = requestAnimationFrame(scrollStep);
+      }
+      function updateScroll() {
+        if (document.hidden || motion.matches || scrollLimit() <= 0) {
+          if (scrollFrame !== undefined) cancelAnimationFrame(scrollFrame);
+          scrollFrame = undefined;
+          return;
+        }
+        if (scrollFrame === undefined) {
+          previousFrame = performance.now();
+          resumeAt = previousFrame + 1000;
+          scrollFrame = requestAnimationFrame(scrollStep);
+        }
+      }
+      function pauseForInput() {
+        previousFrame = performance.now();
+        resumeAt = previousFrame + 3000;
+        updateScroll();
+      }
+      window.addEventListener('wheel', pauseForInput, { passive: true });
+      window.addEventListener('touchstart', pauseForInput, { passive: true });
+      window.addEventListener('keydown', pauseForInput);
+      window.addEventListener('resize', updateScroll);
+      motion.addEventListener?.('change', updateScroll);
+      new MutationObserver(updateScroll).observe(document.body, { childList: true, subtree: true });
+      if (typeof ResizeObserver !== 'undefined') new ResizeObserver(updateScroll).observe(document.body);
+      updateScroll();
       function remove(number) {
         if (!Number.isInteger(number) || number < 1 || number > 300) return;
         const row = document.querySelector('[data-reminder-number="' + number + '"]');
@@ -321,6 +414,50 @@ function agendaLiveScript(nonce: string, revision: string) {
         animation.onfinish = finish;
         animation.oncancel = finish;
       }
+      function add(item) {
+        if (!Number.isInteger(item.number) || item.number < 1 || item.number > 300 ||
+            !Number.isFinite(item.order) || typeof item.title !== 'string' || typeof item.time !== 'string' ||
+            !['today', 'overdue', 'upcoming'].includes(item.section) ||
+            document.querySelector('[data-reminder-number="' + item.number + '"]')) return;
+        const main = document.querySelector('main');
+        let section = main.querySelector('[data-agenda-section="' + item.section + '"]');
+        if (!section) {
+          section = document.createElement('section');
+          section.dataset.agendaSection = item.section;
+          if (item.section === 'today') {
+            section.setAttribute('aria-label', 'Сегодня');
+            main.querySelector('[data-agenda-empty]')?.remove();
+            main.prepend(section);
+          } else {
+            const heading = document.createElement('h2');
+            heading.textContent = item.section === 'upcoming' ? 'Предстоящие' : 'Просрочено';
+            section.append(heading);
+            main.insertBefore(section, item.section === 'upcoming' ? main.querySelector('[data-agenda-section="overdue"]') : null);
+          }
+          section.append(document.createElement('ul'));
+        }
+        const row = document.createElement('li');
+        row.dataset.reminderNumber = String(item.number);
+        row.dataset.agendaOrder = String(item.order);
+        for (const [className, value] of [
+          ['source reminder', String(item.number)], ['time', item.time], ['agenda-title', item.title]
+        ]) {
+          const cell = document.createElement('span');
+          cell.className = className;
+          cell.textContent = value;
+          row.append(cell);
+        }
+        const source = row.firstElementChild;
+        source.setAttribute('role', 'img');
+        source.setAttribute('aria-label', 'Напоминание номер ' + item.number);
+        const list = section.querySelector('ul');
+        const next = [...list.children].find(child => Number(child.dataset.agendaOrder) > item.order);
+        list.insertBefore(row, next ?? null);
+        if (row.animate && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          row.animate([{ opacity: 0, transform: 'translateX(-1rem)' }, { opacity: 1, transform: 'translateX(0)' }],
+            { duration: 320, easing: 'ease-out' });
+        }
+      }
       function connect() {
         if (document.hidden || socket) return;
         const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/dashboard/codex/live');
@@ -329,7 +466,9 @@ function agendaLiveScript(nonce: string, revision: string) {
         ws.onmessage = event => {
           const message = JSON.parse(event.data);
           if (message.type !== 'agenda-reminders') return;
+          if (message.calendarVersion > ${calendarVersion}) { location.reload(); return; }
           if (Array.isArray(message.removed)) message.removed.forEach(remove);
+          if (Array.isArray(message.added)) message.added.filter(item => !message.removed?.includes(item.number)).forEach(add);
           const sync = document.querySelector('.sync');
           if (sync) {
             sync.dataset.macConnected = String(message.macConnected === true);
@@ -354,7 +493,10 @@ function agendaLiveScript(nonce: string, revision: string) {
         if (ws) ws.close();
       }
       connect();
-      document.addEventListener('visibilitychange', () => document.hidden ? disconnect() : connect());
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) disconnect(); else connect();
+        updateScroll();
+      });
       window.addEventListener('pagehide', disconnect);
       window.addEventListener('pageshow', connect);
     })();

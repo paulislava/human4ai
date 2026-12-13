@@ -72,6 +72,54 @@ struct EventKitAgenda {
         return .completed
     }
 
+    func createReminder(_ job: ReminderCreationJob, allowCreate: Bool) async throws -> CreatedReminder? {
+        guard Self.hasAccess(to: .reminder), let due = job.dueComponents else {
+            throw AgendaReadError.accessUnavailable
+        }
+        let calendars = try iCloudCalendars(for: .reminder).filter(\.allowsContentModifications)
+        guard !calendars.isEmpty, let marker = URL(string: "human4ai-reminder://create/" + job.id) else {
+            throw AgendaReadError.iCloudSourceUnavailable
+        }
+        let predicate = store.predicateForReminders(in: calendars)
+        let existingID: String? = try await withCheckedThrowingContinuation { continuation in
+            store.fetchReminders(matching: predicate) { reminders in
+                guard let reminders else {
+                    continuation.resume(throwing: AgendaReadError.readFailed)
+                    return
+                }
+                continuation.resume(returning: reminders.first { $0.url == marker }?.calendarItemIdentifier)
+            }
+        }
+        let reminder: EKReminder
+        if let existingID {
+            guard let existing = store.calendarItem(withIdentifier: existingID) as? EKReminder,
+                  existing.title == job.title,
+                  AgendaDay.matchesReminderDeadline(existing.dueDateComponents, date: job.dueDate, at: job.dueAt)
+            else { return nil }
+            reminder = existing
+        } else {
+            guard allowCreate, Date().timeIntervalSince1970 < Double(job.expiresAt) / 1000 else { return nil }
+            reminder = EKReminder(eventStore: store)
+            let defaultCalendar = store.defaultCalendarForNewReminders()
+            reminder.calendar = calendars.first { $0.calendarIdentifier == defaultCalendar?.calendarIdentifier } ?? calendars[0]
+            reminder.title = job.title
+            reminder.dueDateComponents = due
+            reminder.url = marker
+            if let at = job.dueAt {
+                reminder.addAlarm(EKAlarm(absoluteDate: Date(timeIntervalSince1970: Double(at) / 1000)))
+            }
+            try store.save(reminder, commit: true)
+        }
+        let now = Date()
+        let today = AgendaDay(at: now)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Yekaterinburg")!
+        let overdue = job.dueAt.map { Double($0) / 1000 < now.timeIntervalSince1970 }
+            ?? (calendar.date(from: due).map { $0 < today.start } ?? false)
+        return CreatedReminder(id: reminder.calendarItemIdentifier, title: job.title,
+                               dueDate: job.dueDate, dueAt: job.dueAt, overdue: overdue)
+    }
+
     private func checkAccess() throws {
         guard Self.hasAccess(to: .event), Self.hasAccess(to: .reminder) else {
             throw AgendaReadError.accessUnavailable

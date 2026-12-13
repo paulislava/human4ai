@@ -136,3 +136,98 @@ test('speaks the calendar and reminder directly with zeros pronounced separately
     'Напоминание 2 в шестнадцать ноль пять: Забрать заказ.',
   ]);
 });
+
+test('scrolls the agenda at one third of the screen per second with one-second pauses at both edges', async () => {
+  const vm = await import('node:vm');
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  agenda.accept({ collectedAt: now, date: '2026-12-13', events: [], reminders: [] });
+  const presentation = (await agenda.renderForPresentation())!;
+  const html = presentation.renderLive('nonce', 'revision', new Set());
+  const script = /<script nonce="nonce">([\s\S]*?)<\/script>/.exec(html)![1];
+  let timestamp = 0;
+  let nextFrame = 1;
+  let scrollPosition = 0;
+  const frames = new Map<number, FrameRequestCallback>();
+  const documentListeners = new Map<string, EventListener>();
+  const windowListeners = new Map<string, EventListener>();
+  const observer = { observe: jest.fn(), disconnect: jest.fn() };
+  let contentChanged: () => void = () => undefined;
+  const document = {
+    hidden: false,
+    documentElement: { scrollHeight: 1200 },
+    body: { scrollHeight: 1200 },
+    querySelector: jest.fn(() => null),
+    addEventListener: (name: string, callback: EventListener) => documentListeners.set(name, callback),
+  };
+  const window = {
+    innerHeight: 300,
+    get scrollY() { return scrollPosition; },
+    scrollTo: (_x: number, y: number) => { scrollPosition = y; },
+    addEventListener: (name: string, callback: EventListener) => windowListeners.set(name, callback),
+  };
+  const context = {
+    document, window, location: { protocol: 'https:', host: 'example.test' },
+    WebSocket: class { send() {} close() {} },
+    MutationObserver: class {
+      constructor(callback: () => void) { contentChanged = callback; }
+      observe = observer.observe; disconnect = observer.disconnect;
+    },
+    ResizeObserver: class { observe = observer.observe; disconnect = observer.disconnect; },
+    matchMedia: () => ({ matches: false, addEventListener: jest.fn() }),
+    requestAnimationFrame: (callback: FrameRequestCallback) => {
+      const id = nextFrame++;
+      frames.set(id, callback);
+      return id;
+    },
+    cancelAnimationFrame: (id: number) => frames.delete(id),
+    performance: { now: () => timestamp },
+    setTimeout, clearTimeout,
+  };
+  vm.runInNewContext(script, context);
+  const advance = (milliseconds: number) => {
+    const count = Math.ceil(milliseconds / 50);
+    for (let index = 0; index < count; index++) {
+      timestamp += milliseconds / count;
+      const scheduled = [...frames.values()];
+      frames.clear();
+      scheduled.forEach(callback => callback(timestamp));
+    }
+  };
+  advance(1000);
+  expect(scrollPosition).toBe(0);
+  advance(1000);
+  expect(scrollPosition).toBeCloseTo(100, 0);
+  advance(8000);
+  expect(scrollPosition).toBeCloseTo(900, 0);
+  advance(1000);
+  expect(scrollPosition).toBeCloseTo(900, 0);
+  advance(1000);
+  expect(scrollPosition).toBeCloseTo(800, 0);
+  windowListeners.get('wheel')?.({} as Event);
+  scrollPosition = 450;
+  advance(500);
+  expect(scrollPosition).toBe(450);
+  document.hidden = true;
+  documentListeners.get('visibilitychange')?.({} as Event);
+  expect(frames.size).toBe(0);
+  document.documentElement.scrollHeight = 300;
+  document.body.scrollHeight = 300;
+  document.hidden = false;
+  documentListeners.get('visibilitychange')?.({} as Event);
+  expect(frames.size).toBe(0);
+  document.documentElement.scrollHeight = 1200;
+  document.body.scrollHeight = 1200;
+  contentChanged();
+  expect(frames.size).toBe(1);
+});
+
+test('sorts an untimed future reminder before timed reminders on the next local day', async () => {
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  agenda.accept({ collectedAt: now, date: '2026-12-13', events: [], reminders: [] });
+  const shown = (await agenda.renderForPresentation())!;
+  const first = shown.reminderAddition({ id: 'a', title: 'tomorrow', dueDate: '2026-12-14', dueAt: null, overdue: false }, 1);
+  const second = shown.reminderAddition({ id: 'b', title: 'day after', dueDate: '2026-12-15', dueAt: Date.parse('2026-12-14T19:30:00Z'), overdue: false }, 2);
+  expect(first.order).toBeLessThan(second.order);
+});

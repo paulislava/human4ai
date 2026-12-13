@@ -398,3 +398,135 @@ it('reads connection status and refreshes the agenda over the authenticated Mac 
     db.close();
   }
 }, 8500);
+
+it('publishes a new reminder only after an authenticated Mac confirms creation', async () => {
+  const WebSocket = (await import('ws')).default;
+  const db = new Database(':memory:');
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const date = '2026-12-13';
+  const status = createCodexStatus(db, { ...opts, agendaToken: 'agenda' }, () => now);
+  const server = express().use(express.json()).use(status.router).listen(0, '127.0.0.1');
+  status.attach(server);
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const req = (path: string, key = '', method = 'GET', data?: unknown, cookie?: string) => fetch(base + path, {
+    method, redirect: 'manual', headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json',
+      ...(cookie ? { cookie } : {}) },
+    body: data === undefined ? undefined : JSON.stringify(data),
+  });
+  const target = '/api/codex/presentations/living-room';
+  const queue = '/api/daily-agenda/reminders/creations';
+  const create = (requestId: string, utterance: string, key = 'living') =>
+    req(target + '/daily-agenda/reminders', key, 'POST', { requestId, utterance });
+  let socket: InstanceType<typeof WebSocket> | undefined;
+  try {
+    const reminder = { id: 'test-existing', title: 'Прочитать книгу', dueDate: date, dueAt: now + 5000, overdue: false };
+    expect((await req('/api/daily-agenda/snapshot', 'agenda', 'PUT', { collectedAt: now, date, events: [], reminders: [reminder] })).status).toBe(204);
+    const opened = await (await req(target + '/daily-agenda', 'living', 'POST')).json();
+    const command = await (await req(target + '/station-command', 'living')).json();
+    const ticket = new URL(command.url);
+    const cookie = (await req(ticket.pathname + ticket.search)).headers.get('set-cookie')!.split(';')[0];
+    const dashboard = () => req('/dashboard/codex', '', 'GET', undefined, cookie).then(response => response.text());
+    socket = new WebSocket(base.replace('http:', 'ws:') + '/dashboard/codex/live', { headers: { cookie, origin: opts.publicUrl } });
+    const nextMessage = () => new Promise<any>(resolve => socket!.once('message', data => resolve(JSON.parse(data.toString()))));
+    const ready = nextMessage();
+    await new Promise<void>(resolve => socket!.once('open', resolve));
+    socket.send('ready:' + opened.presentationId);
+    expect(await ready).toMatchObject({ removed: [] });
+
+    const requestId = '08618b37-3a9e-4d14-90e4-91d80b17595e';
+    const title = 'Купить чай <зелёный>';
+    const utterance = 'в 16:00 ' + title;
+    expect((await create(requestId, utterance, 'office')).status).toBe(401);
+    expect((await create(requestId, '31 февраля ' + title)).status).toBe(422);
+    expect((await create(requestId, utterance)).status).toBe(202);
+    expect((await create(requestId, utterance)).status).toBe(202);
+    expect((await create(requestId, 'в 16:00 Купить кофе')).status).toBe(409);
+    expect((await req(queue + '/next', 'living')).status).toBe(401);
+    const job = await (await req(queue + '/next', 'agenda')).json();
+    expect(job).toMatchObject({ title, dueDate: date, dueAt: now + 3 * 3600000 });
+    expect(await dashboard()).not.toContain('Купить чай');
+    const reminderResult = { id: 'test-created', title, dueDate: job.dueDate, dueAt: job.dueAt, overdue: false };
+    const result = (key: string, reminder: unknown) => req(queue + '/' + job.id + '/result', key, 'POST', { status: 'created', reminder });
+    expect((await result('living', reminderResult)).status).toBe(401);
+    expect((await result('agenda', { ...reminderResult, title: 'Несовпадающее название' })).status).toBe(400);
+    const update = nextMessage();
+    expect((await result('agenda', reminderResult)).status).toBe(204);
+    expect(await update).toMatchObject({ type: 'agenda-reminders', added: [{ number: 2, title, section: 'today' }] });
+    expect((await result('agenda', reminderResult)).status).toBe(204);
+    expect((await req(queue + '/next', 'agenda')).status).toBe(204);
+    const html = await dashboard();
+    expect(html).toMatch(/data-reminder-number="1"[^>]*>.*Прочитать книгу/s);
+    expect(html).toMatch(/data-reminder-number="2"[^>]*>.*Купить чай &lt;зелёный&gt;/s);
+    expect(html).not.toContain('test-created');
+    expect((await req(target + '/daily-agenda/reminders/2/complete', 'living', 'POST', opened)).status).toBe(202);
+
+    const futureId = '08618b37-3a9e-4d14-90e4-91d80b17595f';
+    expect((await create(futureId, 'завтра Купить хлеб')).status).toBe(202);
+    const future = await (await req(queue + '/next', 'agenda')).json();
+    expect(future).toMatchObject({ title: 'Купить хлеб', dueDate: '2026-12-14', dueAt: null });
+    const futureUpdate = nextMessage();
+    expect((await req(queue + '/' + future.id + '/result', 'agenda', 'POST', { status: 'created',
+      reminder: { id: 'test-future', title: future.title, dueDate: future.dueDate, dueAt: null, overdue: false },
+    })).status).toBe(204);
+    expect(await futureUpdate).toMatchObject({ added: [{ number: 2 }, { number: 3, title: 'Купить хлеб', section: 'upcoming' }] });
+    expect(await dashboard()).toMatch(/Предстоящие.*14\.12.*Купить хлеб/s);
+  } finally {
+    socket?.terminate();
+    status.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    db.close();
+  }
+});
+
+it('adds and deletes calendar events through the authenticated writer and reports the outcome to the requesting station', async () => {
+  const db = new Database(':memory:');
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const event = { title: 'Встреча', startAt: now + 2 * 3600000, endAt: now + 3 * 3600000, allDay: false };
+  const create = jest.fn().mockResolvedValue(event);
+  const remove = jest.fn().mockResolvedValueOnce({ status: 'ambiguous' }).mockResolvedValueOnce({ status: 'deleted', event });
+  const options = { ...opts, readCalendar: async () => [], calendarWriter: { create, remove } };
+  const status = createCodexStatus(db, options, () => now);
+  const server = express().use(express.json()).use(status.router).listen(0, '127.0.0.1');
+  status.attach(server);
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const req = (path: string, key = '', method = 'GET', data?: unknown, cookie?: string) => fetch(base + path, {
+    method, redirect: 'manual', headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json',
+      ...(cookie ? { cookie } : {}) },
+    body: data === undefined ? undefined : JSON.stringify(data),
+  });
+  const target = '/api/codex/presentations/living-room';
+  const requestId = '08618b37-3a9e-4d14-90e4-91d80b17595e';
+  const send = (action: string, utterance: string, id = requestId, key = 'living') =>
+    req(target + '/daily-agenda/calendar', key, 'POST', { action, utterance, requestId: id });
+  try {
+    const opened = await (await req(target + '/daily-agenda', 'living', 'POST')).json();
+    const display = await (await req(target + '/station-command', 'living')).json();
+    const ticket = new URL(display.url);
+    const cookie = (await req(ticket.pathname + ticket.search)).headers.get('set-cookie')!.split(';')[0];
+    const dashboard = () => req('/dashboard/codex', '', 'GET', undefined, cookie).then(response => response.text());
+    const poll = () => req(target + '/station-command?signals=1&after=' + opened.presentationId, 'living');
+    expect((await send('create', 'в 15:00 Встреча', requestId, 'office')).status).toBe(401);
+    expect((await send('create', 'завтра Встреча')).status).toBe(422);
+    expect((await send('create', 'в 15:00 Встреча')).status).toBe(202);
+    expect((await send('create', 'в 15:00 Встреча')).status).toBe(202);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ title: event.title, startAt: event.startAt, endAt: event.endAt }));
+    expect(await dashboard()).toContain('Встреча');
+    expect(await (await poll()).json()).toMatchObject({ signal: 'calendar-feedback', speechText: 'Событие добавлено в календарь.' });
+    expect((await poll()).status).toBe(204);
+    expect((await send('delete', 'Встреча', '08618b37-3a9e-4d14-90e4-91d80b17595f')).status).toBe(202);
+    expect(remove).toHaveBeenCalledWith(expect.objectContaining({ title: 'Встреча' }));
+    expect(await dashboard()).toContain('Встреча');
+    expect(await (await poll()).json()).toMatchObject({ signal: 'calendar-feedback', speechText: 'Нашла несколько событий. Уточните дату и время.' });
+    expect((await send('delete', 'сегодня в 15:00 Встреча', '08618b37-3a9e-4d14-90e4-91d80b175950')).status).toBe(202);
+    expect(remove).toHaveBeenLastCalledWith(expect.objectContaining({ title: 'Встреча', startAt: event.startAt }));
+    expect(await dashboard()).not.toContain('Встреча');
+    expect(await (await poll()).json()).toMatchObject({ signal: 'calendar-feedback', speechText: 'Событие удалено из календаря.' });
+  } finally {
+    status.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    db.close();
+  }
+});

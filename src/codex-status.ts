@@ -4,7 +4,10 @@ import WebSocket, { WebSocketServer } from 'ws';
 import Database from 'better-sqlite3';
 import { Request, Response, Router, urlencoded } from 'express';
 import { PlanQueue } from './codex-plan';
-import { agendaExpiresAt, AgendaEvent, DailyAgenda, ReminderReference, sameReminder } from './daily-agenda';
+import { agendaExpiresAt, AgendaAddition, AgendaEvent, AgendaReminder, DailyAgenda, parseAgendaReminder,
+  ReminderReference, sameReminder } from './daily-agenda';
+import { agendaDayStart, parseReminderUtterance, ReminderSchedule } from './reminder-utterance';
+import type { ICloudCalendarWriter } from './icloud-calendar';
 
 const hour = 3600000;
 const day = 24 * hour;
@@ -45,6 +48,7 @@ type Options = {
   executionToken?: string;
   agendaToken?: string;
   readCalendar?: (at: Date) => Promise<AgendaEvent[]>;
+  calendarWriter?: ICloudCalendarWriter;
   sources: Record<Source, string>;
   targets: Record<string, Screen>;
 };
@@ -52,7 +56,10 @@ type Draft = { title: string; html: string; plan: string; sessionId: string; pro
 type Presentation = {
   id: string; action: 'open' | 'close'; expires: number;
   dailyAgenda?: { numbers: Map<number, ReminderReference>; removed: Set<number>;
-    renderLive: (nonce: string, revision: string, removed: ReadonlySet<number>) => string };
+    added: AgendaAddition[]; nextNumber: number; calendarVersion: number;
+    updateCalendar: (action: 'create' | 'delete', event: AgendaEvent) => number;
+    reminderAddition: (reminder: AgendaReminder & { dueDate: string }, number: number) => AgendaAddition;
+    renderLive: (nonce: string, revision: string, removed: ReadonlySet<number>, added: readonly AgendaAddition[]) => string };
   speech?: ({ speechText: string } | { speechChunks: string[] }) & { speechExpiresAt: string };
   plan?: { title: string; html: string; text: string; viewed: boolean; approved: boolean };
 };
@@ -61,7 +68,15 @@ type ReminderJob = {
   id: string; target: string; reminder: ReminderReference; expires: number; delivered: boolean;
   result?: CompletionResult; soundUntil?: number;
 };
+type ReminderCreationJob = ReminderSchedule & {
+  id: string; requestKey: string; utterance: string; expiresAt: number; delivered: boolean; result?: 'created' | 'failed';
+};
+type CalendarRequest = {
+  utterance: string; action: 'create' | 'delete'; target: string; expiresAt: number; feedback?: string;
+};
 const token = () => randomBytes(32).toString('hex');
+const validVoiceRequestId = (id: unknown): id is string =>
+  typeof id === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
 const digest = (value: string) => createHash('sha256').update(value).digest();
 function authorized(req: Request, secret?: string): boolean {
   return matchesBearer(req.header('authorization'), secret);
@@ -158,6 +173,8 @@ export function createCodexStatus(
   prune.run(now() - day);
   const presentations = new Map<string, Presentation>();
   const reminderJobs = new Map<string, ReminderJob>();
+  const reminderCreations = new Map<string, ReminderCreationJob>();
+  const calendarRequests = new Map<string, CalendarRequest>();
   const agendaLive = new WebSocketServer({ noServer: true, maxPayload: 1024 });
   let agendaClient: { socket: WebSocket; alive: boolean } | undefined;
   let agendaRefresh: { id: string; ready: Promise<void>; finish: () => void } | undefined;
@@ -311,6 +328,7 @@ export function createCodexStatus(
     const target = req.params.target;
     const config = Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
     if (!config || !authorized(req, config.token)) return res.status(401).json({ error: 'unauthorized' });
+    res.set('Cache-Control', 'no-store');
     const action = req.body?.action;
     const requestId = req.header('idempotency-key') ?? req.body?.requestId;
     if ((action !== 'open' && action !== 'close') || typeof requestId !== 'string' ||
@@ -354,13 +372,20 @@ export function createCodexStatus(
     const target = req.params.target;
     const config = Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
     if (!config || !authorized(req, config.token)) return res.status(401).json({ error: 'unauthorized' });
+    res.set('Cache-Control', 'no-store');
     if (req.query.signals === '1') {
       const time = now();
       for (const job of reminderJobs.values()) {
         if (job.target === target && job.soundUntil !== undefined && job.soundUntil > time) {
           delete job.soundUntil;
-          res.set('Cache-Control', 'no-store');
           return res.json({ signal: 'reminder-completed' });
+        }
+      }
+      for (const request of calendarRequests.values()) {
+        if (request.target === target && request.feedback && request.expiresAt > time) {
+          const speechText = request.feedback;
+          delete request.feedback;
+          return res.json({ signal: 'calendar-feedback', speechText });
         }
       }
     }
@@ -416,7 +441,10 @@ export function createCodexStatus(
     return digest(JSON.stringify({ sources: report.sources, sessions: report.sessions.map(item => item.id) })).toString('hex');
   }
   function agendaMessage(presentation: Presentation) {
-    return JSON.stringify({ type: 'agenda-reminders', removed: [...presentation.dailyAgenda!.removed], macConnected: agendaConnected() });
+    const daily = presentation.dailyAgenda!;
+    return JSON.stringify({ type: 'agenda-reminders', removed: [...daily.removed], macConnected: agendaConnected(),
+      ...(daily.added.length ? { added: daily.added } : {}),
+      ...(daily.calendarVersion ? { calendarVersion: daily.calendarVersion } : {}) });
   }
   function broadcast() {
     let current: string | undefined;
@@ -587,7 +615,8 @@ export function createCodexStatus(
     const time = now();
     const expires = agendaExpiresAt(time);
     presentations.set(target, { id: revision, action: 'open', expires,
-      dailyAgenda: { numbers: daily.numbers, renderLive: daily.renderLive, removed: new Set() },
+      dailyAgenda: { numbers: daily.numbers, renderLive: daily.renderLive, reminderAddition: daily.reminderAddition,
+        nextNumber: daily.nextNumber, removed: new Set(), added: [], calendarVersion: 0, updateCalendar: daily.updateCalendar },
       speech: { speechChunks: daily.speechChunks, speechExpiresAt: new Date(Math.min(expires, time + 90000)).toISOString() } });
     return res.json({ presentationId: revision });
   });
@@ -598,6 +627,122 @@ export function createCodexStatus(
       if (Math.max(job.expires + (job.delivered ? reminderResultGrace : 0), job.soundUntil ?? 0) <= time) reminderJobs.delete(id);
     }
   }
+
+  function pruneReminderCreations() {
+    const time = now();
+    for (const [id, job] of reminderCreations) {
+      if (job.expiresAt + reminderResultGrace <= time) reminderCreations.delete(id);
+    }
+  }
+
+  router.post('/api/codex/presentations/:target/daily-agenda/reminders', (req, res) => {
+    const target = req.params.target;
+    const screen = Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
+    if (!screen || !authorized(req, screen.token)) return res.sendStatus(401);
+    if (!options.agendaToken) return res.sendStatus(503);
+    const { requestId, utterance } = req.body ?? {};
+    if (!validVoiceRequestId(requestId)) return res.sendStatus(400);
+    pruneReminderCreations();
+    const requestKey = target + ':' + requestId;
+    const prior = [...reminderCreations.values()].find(job => job.requestKey === requestKey);
+    if (prior) return res.sendStatus(prior.utterance === utterance ? 202 : 409);
+    const schedule = parseReminderUtterance(utterance, now());
+    if (!schedule) return res.sendStatus(422);
+    if (reminderCreations.size >= 300) return res.sendStatus(429);
+    const id = token();
+    reminderCreations.set(id, { ...schedule, id, requestKey, utterance, expiresAt: now() + reminderStartWindow, delivered: false });
+    return res.sendStatus(202);
+  });
+
+  router.get('/api/daily-agenda/reminders/creations/next', (req, res) => {
+    if (!authorized(req, options.agendaToken)) return res.sendStatus(401);
+    res.set('Cache-Control', 'no-store');
+    pruneReminderCreations();
+    for (const job of reminderCreations.values()) {
+      if (job.result || (!job.delivered && job.expiresAt <= now())) continue;
+      job.delivered = true;
+      const { id, title, dueDate, dueAt, expiresAt } = job;
+      return res.json({ id, title, dueDate, dueAt, expiresAt });
+    }
+    return res.sendStatus(204);
+  });
+
+  router.post('/api/daily-agenda/reminders/creations/:id/result', (req, res) => {
+    if (!authorized(req, options.agendaToken)) return res.sendStatus(401);
+    const result = req.body?.status;
+    if (result !== 'created' && result !== 'failed') return res.sendStatus(400);
+    const job = reminderCreations.get(req.params.id);
+    if (!job?.delivered || job.expiresAt + reminderResultGrace <= now()) return res.sendStatus(409);
+    if (job.result) return res.sendStatus(job.result === result ? 204 : 409);
+    if (result === 'created') {
+      const reminder = parseAgendaReminder(req.body.reminder);
+      if (!reminder?.id || !reminder.dueDate || reminder.title !== job.title || reminder.dueDate !== job.dueDate ||
+          reminder.dueAt !== job.dueAt) return res.sendStatus(400);
+      agenda.addReminder(reminder);
+      for (const presentation of presentations.values()) {
+        const daily = presentation.dailyAgenda;
+        if (!daily || presentation.expires <= now() || daily.nextNumber > 300 ||
+            [...daily.numbers.values()].some(reference => reference.reminderId === reminder.id)) continue;
+        const number = daily.nextNumber++;
+        daily.numbers.set(number, { reminderId: reminder.id, dueDate: reminder.dueDate, dueAt: reminder.dueAt });
+        daily.added.push(daily.reminderAddition({ ...reminder, dueDate: reminder.dueDate }, number));
+      }
+      broadcast();
+    }
+    job.result = result;
+    return res.sendStatus(204);
+  });
+
+  router.post('/api/codex/presentations/:target/daily-agenda/calendar', (req, res) => {
+    const target = req.params.target;
+    const screen = Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
+    if (!screen || !authorized(req, screen.token)) return res.sendStatus(401);
+    const writer = options.calendarWriter;
+    if (!writer) return res.sendStatus(503);
+    const { action, requestId, utterance } = req.body ?? {};
+    if (!validVoiceRequestId(requestId) || (action !== 'create' && action !== 'delete') ||
+        typeof utterance !== 'string' || !utterance.trim() || utterance.length > 512 ||
+        /[\x00-\x1f\x7f]/u.test(utterance)) return res.sendStatus(400);
+    const time = now();
+    for (const [key, request] of calendarRequests) if (request.expiresAt <= time) calendarRequests.delete(key);
+    const requestKey = target + ':' + requestId;
+    const prior = calendarRequests.get(requestKey);
+    if (prior) return res.sendStatus(prior.action === action && prior.utterance === utterance ? 202 : 409);
+    if (calendarRequests.size >= 300) return res.sendStatus(429);
+    const schedule = parseReminderUtterance(utterance, time, action === 'delete');
+    if (action === 'create' && schedule?.dueAt == null) return res.sendStatus(422);
+    const title = schedule?.title ?? utterance.trim();
+    if (title.length > 192) return res.sendStatus(422);
+    const request: CalendarRequest = { utterance, action, target, expiresAt: time + reminderResultGrace };
+    calendarRequests.set(requestKey, request);
+    const update = (event: AgendaEvent) => {
+      for (const { dailyAgenda: daily, expires } of presentations.values()) {
+        if (daily && expires > now()) daily.calendarVersion = daily.updateCalendar(action, event);
+      }
+      broadcast();
+    };
+    void (async () => {
+      if (action === 'create') {
+        const startAt = schedule!.dueAt!;
+        update(await writer.create({ requestId: digest(requestKey).toString('hex'), title, startAt, endAt: startAt + hour }));
+        request.feedback = 'Событие добавлено в календарь.';
+      } else {
+        const rangeStart = agendaDayStart(time, schedule?.dueDate);
+        const result = await writer.remove({ title, rangeStart, rangeEnd: rangeStart + (schedule ? day : 30 * day),
+          ...(schedule?.dueAt == null ? {} : { startAt: schedule.dueAt }) });
+        if (result.status === 'deleted') update(result.event);
+        request.feedback = {
+          deleted: 'Событие удалено из календаря.',
+          ambiguous: 'Нашла несколько событий. Уточните дату и время.',
+          not_found: 'Событие в календаре не найдено.',
+          protected: 'Это событие нельзя удалить голосом.',
+        }[result.status];
+      }
+    })().catch(() => {
+      request.feedback = 'Календарь не подтвердил изменение.';
+    });
+    return res.sendStatus(202);
+  });
 
   router.post('/api/codex/presentations/:target/daily-agenda/reminders/:number/complete', (req, res) => {
     const target = req.params.target;
@@ -689,7 +834,10 @@ export function createCodexStatus(
     }
     const nonce = randomBytes(16).toString('base64');
     res.set('Content-Security-Policy', `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'self' wss://${publicOrigin.host}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`);
-    if (presentation.dailyAgenda) return res.type('html').send(presentation.dailyAgenda.renderLive(nonce, presentation.id, presentation.dailyAgenda.removed));
+    if (presentation.dailyAgenda) {
+      const daily = presentation.dailyAgenda;
+      return res.type('html').send(daily.renderLive(nonce, presentation.id, daily.removed, daily.added));
+    }
     const report = getReport();
     return res.type('html').send(render(report, nonce, version(report)));
   });

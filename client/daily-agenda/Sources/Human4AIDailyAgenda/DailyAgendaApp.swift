@@ -77,6 +77,7 @@ struct DailyAgendaApp {
         case periodic
         case refresh
         case complete(ReminderCompletionJob, CheckedContinuation<ReminderCompletionStatus, Never>)
+        case create(ReminderCreationJob, Bool, CheckedContinuation<CreatedReminder?, Never>)
     }
 
     private static func watch(with settings: Settings) async {
@@ -107,7 +108,17 @@ struct DailyAgendaApp {
                 }
             }
         }
+        let creations = Task {
+            await pollCreations(with: settings, session: session) { job, allowCreate in
+                await withCheckedContinuation { continuation in
+                    if case .terminated = enqueue.yield(.create(job, allowCreate, continuation)) {
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
+        }
         defer {
+            creations.cancel()
             live.cancel()
             periodic.cancel()
             completions.cancel()
@@ -125,6 +136,8 @@ struct DailyAgendaApp {
                 _ = await collect(with: settings, session: session, refresh: refresh)
             case let .complete(job, continuation):
                 continuation.resume(returning: completeReminder(job, with: settings))
+            case let .create(job, allowCreate, continuation):
+                continuation.resume(returning: await createReminder(job, allowCreate: allowCreate, with: settings))
             }
         }
     }
@@ -201,6 +214,36 @@ struct DailyAgendaApp {
                 }
             }
             try? await Task.sleep(for: .seconds(3))
+        }
+    }
+
+    private static func pollCreations(
+        with settings: Settings, session: URLSession,
+        create: (ReminderCreationJob, Bool) async -> CreatedReminder?
+    ) async {
+        let poller = ReminderCreationPoller(origin: settings.origin, token: settings.token)
+        var pollingFailed = false
+        while !Task.isCancelled {
+            do {
+                try await poller.poll(send: { try await session.data(for: $0) }, create: create)
+                pollingFailed = false
+            } catch {
+                if !pollingFailed {
+                    logger.error("Could not poll or report a reminder creation")
+                    pollingFailed = true
+                }
+            }
+            try? await Task.sleep(for: .seconds(3))
+        }
+    }
+
+    private static func createReminder(_ job: ReminderCreationJob, allowCreate: Bool, with settings: Settings) async -> CreatedReminder? {
+        do {
+            let source = EventKitAgenda(sourceNames: settings.sourceNames ?? ["iCloud"])
+            return try await source.createReminder(job, allowCreate: allowCreate)
+        } catch {
+            logger.error("Could not create a reminder in EventKit")
+            return nil
         }
     }
 
