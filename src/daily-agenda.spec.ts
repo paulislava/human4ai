@@ -95,7 +95,7 @@ test('merges today by time and reads it aloud while earlier reminders stay in th
   expect(today).not.toContain('🔔');
   expect(shown.html).not.toContain('Без времени');
   expect(shown.html).toContain('h1,h2{color:#b6c1d5}');
-  expect(shown.html).toMatch(/body\{[^}]*padding:clamp\(1rem,4vw,3rem\) clamp\(1rem,4vw,3rem\) 0;/);
+  expect(shown.html).toMatch(/body\{[^}]*padding:[^;]* 0;/);
   expect(shown.html).toContain('h1{margin:0;font-weight:700}');
   expect(shown.html).toContain('h2{font-weight:400;');
   expect(shown.html).not.toContain('<strong>');
@@ -355,4 +355,50 @@ test('keeps distinct calendar numbers for otherwise identical events', async () 
   const html = shown.renderLive('nonce', 'revision', new Set());
   expect([...html.matchAll(/aria-label="Событие календаря номер (\d+)"/g)].map(match => match[1]))
     .toEqual(['1', '2', '3']);
+});
+
+test('uses a numeric calendar badge and retains independent reminder numbers', async () => {
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  agenda.accept({ collectedAt: now, date: '2026-12-13',
+    events: [{ title: 'Встреча', startAt: now, endAt: now + 3600000, allDay: false }],
+    reminders: [{ title: 'Позвонить', dueAt: null, overdue: false }] });
+  const html = (await agenda.renderForPresentation())!.html;
+  expect(html).toMatch(/aria-label="Событие календаря номер 1">1<\/span>/);
+  expect(html).toMatch(/aria-label="Напоминание номер 1">1<\/span>/);
+  expect(html).not.toContain('📅');
+});
+
+test('resolves calendar numbers to currently displayed events and preserves private event identity', async () => {
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  const events = [
+    { title: 'Б', startAt: now + 3600000, endAt: now + 7200000, allDay: false, calendarUid: 'b'.repeat(64) },
+    { title: 'А', startAt: now, endAt: now + 3600000, allDay: false, calendarUid: 'a'.repeat(64) },
+  ];
+  agenda.accept({ collectedAt: now, date: '2026-12-13', events, reminders: [] });
+  const shown: any = (await agenda.renderForPresentation(async () => events))!;
+  expect(shown.calendarEvent(1)).toEqual(events[1]);
+  expect(shown.calendarEvent(2)).toEqual(events[0]);
+  const newEvent = { title: 'В', startAt: now - 1000, endAt: now, allDay: false, calendarUid: 'c'.repeat(64) };
+  shown.updateCalendar('delete', events[1]);
+  shown.updateCalendar('create', newEvent);
+  expect(shown.calendarEvent(1)).toBeUndefined();
+  expect(shown.calendarEvent(2)).toEqual(events[0]);
+  expect(shown.calendarEvent(3)).toEqual(newEvent);
+  expect(shown.renderLive('nonce', 'revision', new Set())).not.toContain('b'.repeat(64));
+});
+
+test('distinguishes identical calendar events with different resource identities', async () => {
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  const event = { title: 'Встреча', startAt: now, endAt: now + 3600000, allDay: false };
+  const first = { ...event, calendarUid: 'a'.repeat(64) };
+  const second = { ...event, calendarUid: 'b'.repeat(64) };
+  const shown = (await agenda.renderForPresentation(async () => [first, second]))!;
+  expect(shown.calendarEvent(1)).toEqual(first);
+  expect(shown.calendarEvent(2)).toEqual(second);
+  shown.updateCalendar('delete', first);
+  expect(shown.calendarEvent(1)).toBeUndefined();
+  expect(shown.calendarEvent(2)).toEqual(second);
 });

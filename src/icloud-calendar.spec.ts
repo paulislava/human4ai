@@ -5,6 +5,7 @@ import { createICloudCalendarWriter, makeICloudCalendarReader as makeReader } fr
 const settings = { ICLOUD_CALENDAR_USERNAME: 'fixture@example.net', ICLOUD_CALENDAR_APP_PASSWORD: 'app-fixture' };
 const now = new Date('2026-12-13T08:00:00Z');
 const api = 'https://caldav.icloud.com/';
+const opaqueUid = expect.stringMatching(/^[a-f0-9]{64}$/);
 const shard = 'https://p123-caldav.icloud.com';
 const principal = '/404/principal/';
 const home = '/404/calendars/';
@@ -101,11 +102,11 @@ test('discovers iCloud calendars, requests expanded occurrences, and returns onl
     '<cal:calendar-data><![CDATA[' + events + ']]></cal:calendar-data>')));
 
   await expect(reader(fetch)(now)).resolves.toEqual([
-    { title: 'Через полночь', allDay: false, startAt: Date.parse('2026-12-12T18:00:00Z'), endAt: Date.parse('2026-12-13T08:20:00Z') },
-    { title: 'Весь день', allDay: true, startAt: Date.parse('2026-12-12T19:00:00Z'), endAt: Date.parse('2026-12-13T19:00:00Z') },
-    { title: 'Перенесено & встреча', location: 'Город, улица; 5 Вход со двора', allDay: false, startAt: Date.parse('2026-12-13T08:50:00Z'), endAt: Date.parse('2026-12-13T09:20:00Z') },
-    { title: 'Floating', allDay: false, startAt: Date.parse('2026-12-13T10:30:00Z'), endAt: Date.parse('2026-12-13T11:00:00Z') },
-    { title: 'Дата со смещением', allDay: false, startAt: Date.parse('2026-12-13T17:00:00Z'), endAt: Date.parse('2026-12-13T18:00:00Z') },
+    { title: 'Через полночь', calendarUid: opaqueUid, allDay: false, startAt: Date.parse('2026-12-12T18:00:00Z'), endAt: Date.parse('2026-12-13T08:20:00Z') },
+    { title: 'Весь день', calendarUid: opaqueUid, allDay: true, startAt: Date.parse('2026-12-12T19:00:00Z'), endAt: Date.parse('2026-12-13T19:00:00Z') },
+    { title: 'Перенесено & встреча', calendarUid: opaqueUid, location: 'Город, улица; 5 Вход со двора', allDay: false, startAt: Date.parse('2026-12-13T08:50:00Z'), endAt: Date.parse('2026-12-13T09:20:00Z') },
+    { title: 'Floating', calendarUid: opaqueUid, allDay: false, startAt: Date.parse('2026-12-13T10:30:00Z'), endAt: Date.parse('2026-12-13T11:00:00Z') },
+    { title: 'Дата со смещением', calendarUid: opaqueUid, allDay: false, startAt: Date.parse('2026-12-13T17:00:00Z'), endAt: Date.parse('2026-12-13T18:00:00Z') },
   ]);
   expect(fetch.mock.calls.map(([url, init]) => [String(url), init?.method, new Headers(init?.headers).get('depth')])).toEqual([
     [api, 'PROPFIND', '0'], [shard + principal, 'PROPFIND', '0'],
@@ -114,6 +115,7 @@ test('discovers iCloud calendars, requests expanded occurrences, and returns onl
   const query = String(fetch.mock.calls.at(-1)?.[1]?.body);
   expect(query).toMatch(/<\w+:expand start="20261212T190000Z" end="20261213T190000Z"/);
   expect(query).toContain('<c:prop name="LOCATION"/>');
+  expect(query).toContain('<c:prop name="UID"/>');
   expect(query).not.toMatch(/description|attendee/i);
   for (const [, init] of fetch.mock.calls) {
     expect(new Headers(init?.headers).get('authorization')).toBe('Basic ' + Buffer.from('fixture@example.net:app-fixture').toString('base64'));
@@ -196,7 +198,7 @@ const createInput = {
   startAt: Date.parse('2026-12-13T09:00:00Z'),
   endAt: Date.parse('2026-12-13T10:00:00Z'),
 };
-const teaEvent = { title: createInput.title, startAt: createInput.startAt, endAt: createInput.endAt, allDay: false };
+const teaEvent = { title: createInput.title, startAt: createInput.startAt, endAt: createInput.endAt, allDay: false, calendarUid: opaqueUid };
 const removeInput = {
   title: createInput.title, rangeStart: Date.parse('2026-12-12T19:00:00Z'), rangeEnd: Date.parse('2026-12-13T19:00:00Z'),
 };
@@ -347,4 +349,59 @@ test('omits blank or oversized calendar location values without hiding the event
   const result = await reader(fetch)(now);
   expect(result.map(event => event.title)).toEqual(['Север', 'Юг']);
   for (const event of result) expect(event).not.toHaveProperty('location');
+});
+
+test('creates the same opaque calendar UID that read returns for the saved resource', async () => {
+  const createdFetch = caldavMock(...writerDiscovery(ownedCalendar(calendar, 'Личный')), new Response(null, { status: 201 }));
+  const created = await calendarWriter(createdFetch).create(createInput);
+  expect(created).toMatchObject({ calendarUid: expect.stringMatching(/^[a-f0-9]{64}$/) });
+  const [rawUrl, request] = createdFetch.mock.calls.at(-1)!;
+  const path = new URL(String(rawUrl)).pathname;
+  const readFetch = caldavMock(...discovery(), multistatus(resource(path, String(request?.body))));
+  await expect(reader(readFetch)(now)).resolves.toEqual([created]);
+  expect(JSON.stringify(created)).not.toContain('human4ai-');
+});
+
+test('can select a numbered resource even when another calendar reuses the same iCalendar UID', async () => {
+  const firstHref = calendar + 'tea.ics';
+  const another = home + 'another/';
+  const secondHref = another + 'tea.ics';
+  const discoveryWithTwo = () => writerDiscovery(ownedCalendar(calendar, 'Личный'), ownedCalendar(another, 'Другой'));
+  const readFetch = caldavMock(...discoveryWithTwo(), multistatus(resource(firstHref)), multistatus(resource(secondHref)));
+  const events = await reader(readFetch)(now);
+  const { calendarUid } = events[1];
+  expect(calendarUid).toMatch(/^[a-f0-9]{64}$/);
+  expect(calendarUid).not.toBe(events[0].calendarUid);
+  const fetch = caldavMock(...discoveryWithTwo(), multistatus(resource(firstHref)), multistatus(resource(secondHref)),
+    new Response(eventData, { headers: { etag: '"current"' } }), new Response(null, { status: 204 }));
+  const selection = { ...removeInput, startAt: teaEvent.startAt, endAt: teaEvent.endAt, location: null, calendarUid };
+  await expect(calendarWriter(fetch).remove(selection)).resolves.toMatchObject({ status: 'deleted', event: { calendarUid } });
+  expect(fetch.mock.calls.at(-1)?.[1]?.method).toBe('DELETE');
+  expect(String(fetch.mock.calls.at(-1)?.[0])).toBe(shard + secondHref);
+});
+
+test('requires exact end time and location for a numbered fallback snapshot', async () => {
+  const href = calendar + 'tea.ics';
+  const data = eventData.replace('END:VEVENT', 'LOCATION:У другого входа\r\nEND:VEVENT');
+  const fetch = caldavMock(...writerDiscovery(ownedCalendar(calendar, 'Личный')), multistatus(resource(href, data)));
+  const selection = { ...removeInput, startAt: teaEvent.startAt, endAt: teaEvent.endAt, location: null };
+  await expect(calendarWriter(fetch).remove(selection)).resolves.toEqual({ status: 'not_found' });
+  expect(fetch.mock.calls.at(-1)?.[1]?.method).toBe('REPORT');
+
+  const endMismatch = caldavMock(...writerDiscovery(ownedCalendar(calendar, 'Личный')), multistatus(resource(href)));
+  const changedEnd = { ...selection, endAt: teaEvent.endAt + 60000 };
+  await expect(calendarWriter(endMismatch).remove(changedEnd))
+    .resolves.toEqual({ status: 'not_found' });
+  expect(endMismatch.mock.calls.at(-1)?.[1]?.method).toBe('REPORT');
+});
+
+test('does not delete a numbered resource when the UID changed between REPORT and GET', async () => {
+  const href = calendar + 'tea.ics';
+  const visible = caldavMock(...discovery(), multistatus(resource(href)));
+  const events = await reader(visible)(now);
+  const fetch = caldavMock(...writerDiscovery(ownedCalendar(calendar, 'Личный')), multistatus(resource(href)),
+    new Response(eventData.replace('UID:private-0', 'UID:different'), { headers: { etag: '"current"' } }));
+  const selection = { ...removeInput, calendarUid: events[0].calendarUid };
+  await expect(calendarWriter(fetch).remove(selection)).resolves.toEqual({ status: 'protected' });
+  expect(fetch.mock.calls.at(-1)?.[1]?.method).toBe('GET');
 });

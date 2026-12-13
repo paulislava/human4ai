@@ -13,7 +13,9 @@ const clock = new Intl.DateTimeFormat('ru-RU', { timeZone: zone, hour: '2-digit'
 const escape = (text: string) => text.replace(/[&<>"']/g, character =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]!);
 
-export interface AgendaEvent { title: string; startAt: number; endAt: number; allDay: boolean; location?: string }
+export interface AgendaEvent {
+  title: string; startAt: number; endAt: number; allDay: boolean; location?: string; calendarUid?: string;
+}
 export interface ReminderReference { reminderId: string; dueDate: string; dueAt: number | null }
 export interface AgendaReminder { id?: string; title: string; dueDate?: string; dueAt: number | null; overdue: boolean }
 interface Snapshot { collectedAt: number; date: string; events: AgendaEvent[]; reminders: AgendaReminder[]; calendarAvailable?: boolean }
@@ -91,6 +93,10 @@ function speechClock(timestamp: number): string {
   return `${timeNumber(hours)} ${spokenMinutes}`;
 }
 
+function calendarFingerprint(item: AgendaEvent) {
+  return JSON.stringify([item.calendarUid ?? '', item.title, item.startAt, item.endAt, item.allDay, item.location ?? '']);
+}
+
 function timeline(snapshot: Snapshot) {
   const occurrences = new Map<string, number>();
   const today: TimelineItem[] = snapshot.events.map(item => {
@@ -98,7 +104,7 @@ function timeline(snapshot: Snapshot) {
     const endsToday = dateAt(item.endAt) === snapshot.date;
     const range = (fromToday ? clock.format(item.startAt) : 'До ' + clock.format(item.endAt)) +
       (fromToday && item.endAt > item.startAt ? '–' + clock.format(item.endAt) + (endsToday ? '' : ' (+1 день)') : '');
-    const fingerprint = JSON.stringify([item.title, item.startAt, item.endAt, item.allDay, item.location ?? '']);
+    const fingerprint = calendarFingerprint(item);
     const occurrence = (occurrences.get(fingerprint) ?? 0) + 1;
     occurrences.set(fingerprint, occurrence);
     return {
@@ -177,7 +183,7 @@ function travelHtml(routes: readonly AgendaRoute[]) {
 function agendaRow(item: TimelineItem, today: string, showDate = false, travel: ReadonlyMap<string, readonly AgendaRoute[]> = new Map()): string {
   const number = item.number === undefined ? '' : ` data-reminder-number="${item.number}"`;
   const source = item.number === undefined
-    ? `<span class="source calendar" role="img" aria-label="Событие календаря номер ${item.calendarNumber}">📅 ${item.calendarNumber}</span>`
+    ? `<span class="source calendar" role="img" aria-label="Событие календаря номер ${item.calendarNumber}">${item.calendarNumber}</span>`
     : `<span class="source reminder" role="img" aria-label="Напоминание номер ${item.number}">${item.number}</span>`;
   const time = showDate && item.date ? [dateLabel(item.date, today), item.time].filter(Boolean).join(' · ') : item.time;
   const title = `<span class="agenda-title">${escape(item.title)}</span>`;
@@ -321,6 +327,17 @@ export class DailyAgenda {
     return {
       html: this.renderSnapshot(snapshot, remindersAt, items),
       numbers,
+      calendarEvent: (number: number) => {
+        const item = items.today.find(entry => entry.calendarNumber === number);
+        if (!item?.calendarKey) return;
+        const occurrences = new Map<string, number>();
+        return events.find(entry => {
+          const fingerprint = calendarFingerprint(entry);
+          const occurrence = (occurrences.get(fingerprint) ?? 0) + 1;
+          occurrences.set(fingerprint, occurrence);
+          return fingerprint + ':' + occurrence === item.calendarKey;
+        });
+      },
       locations: () => [...new Set(events.map(item => item.location).filter((location): location is string => !!location))],
       setTravel: (location: string, routes: readonly AgendaRoute[]): TravelPatch[] => {
         if (!events.some(item => item.location === location)) return [];
@@ -346,7 +363,8 @@ export class DailyAgenda {
           return calendarVersion;
         }
         const index = events.findIndex(item => item.title === event.title && item.startAt === event.startAt &&
-          item.endAt === event.endAt && item.allDay === event.allDay && item.location === event.location);
+          item.endAt === event.endAt && item.allDay === event.allDay && item.location === event.location &&
+          (!item.calendarUid || !event.calendarUid || item.calendarUid === event.calendarUid));
         if (action === 'create' && index >= 0 || action === 'delete' && index < 0) return calendarVersion;
         events = action === 'create' ? [...events, event] : events.filter((_, position) => position !== index);
         const calendar = timeline({ ...snapshot, events, reminders: [] }).today;
@@ -384,12 +402,12 @@ export class DailyAgenda {
     const sync = remindersAt === undefined ? '' :
       `<span class="sync" aria-label="Последняя синхронизация напоминаний"><span class="sync-icon" aria-hidden="true">⟳</span> <time datetime="${new Date(remindersAt).toISOString()}">${dateLabel(dateAt(remindersAt), snapshot.date)}, ${clock.format(remindersAt)}</time></span>`;
     return `<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>План ${dateLabel(snapshot.date, snapshot.date)}</title>
-    <style>body{background:#131923;color:#f5f7fa;font:clamp(16px,2.1vw,26px)/1.4 system-ui;padding:clamp(1rem,4vw,3rem) clamp(1rem,4vw,3rem) 0;margin:auto}main{max-width:62rem;margin-inline:auto}
+    <style>body{background:#131923;color:#f5f7fa;font:clamp(15px,2.6vh,26px)/1.2 system-ui;padding:clamp(.5rem,1.5vh,1rem) clamp(1rem,3vw,3rem) 0;margin:auto}main{max-width:80rem;margin-inline:auto}
     header{display:flex;align-items:baseline;justify-content:space-between;gap:.65em 1.5em;flex-wrap:wrap}
-    h1,h2{color:#b6c1d5}h1{margin:0;font-weight:700}h2{font-weight:400;font-size:1.08em;margin:1.4em 0 .35em}p,.sync{color:#b6c1d5}.sync{margin-left:auto;white-space:nowrap;font-size:.72em;font-variant-numeric:tabular-nums}.sync[data-mac-connected="true"] .sync-icon{color:#9ee9b0}
-    ul{padding:0;margin:0;list-style:none}li{display:grid;grid-template-columns:2em minmax(7em,auto) minmax(0,1fr);align-items:center;gap:.65em;padding:.5em 0;border-bottom:1px solid #45536a}
-    .source{display:grid;place-items:center;width:2em;height:2em;border-radius:.55em;font-size:.82em;background:#233b56}
-    .source.calendar{display:flex;justify-content:center;gap:.12em;white-space:nowrap}
+    h1,h2{color:#b6c1d5}h1{margin:0;font-weight:700}h2{font-weight:400;font-size:1.08em;margin:.65em 0 .15em}p,.sync{color:#b6c1d5}.sync{margin-left:auto;white-space:nowrap;font-size:.72em;font-variant-numeric:tabular-nums}.sync[data-mac-connected="true"] .sync-icon{color:#9ee9b0}
+    ul{padding:0;margin:0;list-style:none}li{display:grid;grid-template-columns:1.65em minmax(7em,auto) minmax(0,1fr);align-items:center;gap:.4em;padding:.17em 0;border-bottom:1px solid #45536a}
+    .source{display:grid;place-items:center;width:1.65em;height:1.65em;border-radius:.4em;font-size:.82em;background:#233b56;font-variant-numeric:tabular-nums}
+    .source.calendar{color:#c9e2ff}
     .source.reminder{background:#463821;color:#ffd88a;font-variant-numeric:tabular-nums}.time{color:#fff;font-variant-numeric:tabular-nums;font-size:.83em}.agenda-title{overflow-wrap:anywhere}
     .agenda-content{min-width:0}.agenda-content .agenda-title{display:block}.travel{display:flex;flex-wrap:wrap;gap:.3em .8em;color:#b6c1d5;font-size:.7em}.travel:empty{display:none}.travel-mode{white-space:nowrap}.travel-credit{color:#b6c1d5;font-size:.55em}
     @media(max-width:520px){li{grid-template-columns:2em minmax(0,1fr)}.source{grid-row:span 2}.agenda-title,.agenda-content{grid-column:2}}</style>

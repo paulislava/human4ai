@@ -19,6 +19,7 @@ const props = 'xmlns:d="' + dav + '" xmlns:c="' + caldav + '"';
 
 export interface AgendaEvent {
   title: string;
+  calendarUid?: string;
   location?: string;
   startAt: number;
   endAt: number;
@@ -337,7 +338,7 @@ const davDate = (epoch: number) => new Date(epoch).toISOString().replace(/[:-]|\
 
 function reportQuery(start: number, end: number, withEtag = false) {
   const window = `start="${davDate(start)}" end="${davDate(end)}"`;
-  const fieldList = ['SUMMARY', 'LOCATION', 'STATUS', 'DTSTART', 'DTEND', 'DURATION', 'RRULE', 'RDATE', 'EXRULE', 'EXDATE'];
+  const fieldList = ['SUMMARY', 'UID', 'LOCATION', 'STATUS', 'DTSTART', 'DTEND', 'DURATION', 'RRULE', 'RDATE', 'EXRULE', 'EXDATE'];
   const fields = fieldList.map(field => `<c:prop name="${field}"/>`).join('');
   return `<c:calendar-query ${props}><d:prop>${withEtag ? '<d:getetag/>' : ''}<c:calendar-data>`
     + `<c:comp name="VCALENDAR"><c:comp name="VEVENT">${fields}</c:comp></c:comp><c:expand ${window}/>`
@@ -362,7 +363,13 @@ function calendarLocation(value: unknown) {
   return location && location.length <= maxLocationLength ? location : undefined;
 }
 
-function normalizeEvent(component: Component, start: number, end: number): AgendaEvent | undefined {
+function eventUid(resource: URL | undefined, value: unknown) {
+  if (!resource || typeof value !== 'string' || !value || value.length > 512 || /[\x00-\x1f\x7f]/u.test(value)) return;
+  const path = resource.pathname.split('/').map(decodeURIComponent);
+  return createHash('sha256').update('human4ai-caldav-event\0').update(JSON.stringify([path, value])).digest('hex');
+}
+
+function normalizeEvent(component: Component, start: number, end: number, resource?: URL): AgendaEvent | undefined {
   if (String(component.getFirstPropertyValue('status')).toUpperCase() === 'CANCELLED') return;
   if (['rrule', 'rdate', 'exrule', 'exdate'].some(field => component.hasProperty(field))) {
     throw new CalendarReadError('iCloud Calendar did not expand recurrence');
@@ -384,17 +391,22 @@ function normalizeEvent(component: Component, start: number, end: number): Agend
   }
   if (startAt >= end || (endAt <= start && startAt !== start)) return;
   const location = calendarLocation(component.getFirstPropertyValue('location'));
-  return { title, startAt, endAt, allDay: startDate.isDate, ...(location ? { location } : {}) };
+  const calendarUid = eventUid(resource, component.getFirstPropertyValue('uid'));
+  return {
+    title, startAt, endAt, allDay: startDate.isDate,
+    ...(location ? { location } : {}),
+    ...(calendarUid ? { calendarUid } : {}),
+  };
 }
 
-function readEvents(text: string, start: number, end: number) {
+function readEvents(text: string, start: number, end: number, resource?: URL) {
   try {
     const document = new ICAL.Component(ICAL.parse(text.trim()));
     if (document.name !== 'vcalendar') throw new CalendarReadError('Invalid iCloud Calendar event document');
     const components = document.getAllSubcomponents('vevent');
     if (!components.length) throw new CalendarReadError('Missing iCloud Calendar event components');
     return components.flatMap(component => {
-      const event = normalizeEvent(component, start, end);
+      const event = normalizeEvent(component, start, end, resource);
       return event ? [event] : [];
     });
   } catch (error) {
@@ -414,7 +426,9 @@ async function readDay(read: DavReader, at: Date) {
       for (const row of report.responses) {
         const data = property(successfulProperties(row, true), caldav, 'calendar-data')?.text;
         if (!data?.trim()) throw new CalendarReadError('Missing CalDAV calendar data');
-        events.push(...readEvents(data, start, end));
+        const href = child(row, dav, 'href')?.text.trim();
+        const resource = href ? readableResource(href, report.url) : undefined;
+        events.push(...readEvents(data, start, end, resource));
       }
     }
   }
@@ -478,6 +492,9 @@ interface RemoveEventInput {
   rangeStart: number;
   rangeEnd: number;
   startAt?: number;
+  endAt?: number;
+  location?: string | null;
+  calendarUid?: string;
 }
 
 export interface ICloudCalendarWriter {
@@ -510,6 +527,15 @@ function childResource(href: string, calendar: URL) {
   return url;
 }
 
+function readableResource(href: string, calendar: URL) {
+  try {
+    return childResource(href, calendar);
+  } catch {
+    // Keep compatible event metadata when the report does not expose a usable object URL.
+    return undefined;
+  }
+}
+
 function serializedEvent(event: AgendaEvent, uid: string) {
   const calendar = new ICAL.Component('vcalendar');
   calendar.addPropertyWithValue('version', '2.0');
@@ -540,7 +566,8 @@ function standaloneEvent(data: string) {
 
 function sameEvent(first: AgendaEvent | undefined, second: AgendaEvent) {
   return first !== undefined && first.title === second.title && first.startAt === second.startAt &&
-    first.endAt === second.endAt && first.allDay === second.allDay && first.location === second.location;
+    first.endAt === second.endAt && first.allDay === second.allDay && first.location === second.location &&
+    first.calendarUid === second.calendarUid;
 }
 
 async function calendarForCreate(read: DavReader, name?: string) {
@@ -572,7 +599,9 @@ async function createEvent(read: DavReader, request: CalendarRequest, input: Cre
   const calendar = await calendarForCreate(read, name);
   const uid = 'human4ai-' + createHash('sha256').update(requestId).digest('hex');
   const resource = childResource(collectionPath(calendar) + uid + '.ics', calendar);
-  const event: AgendaEvent = { title, startAt, endAt, allDay: false, ...(location ? { location } : {}) };
+  const event: AgendaEvent = {
+    title, startAt, endAt, allDay: false, calendarUid: eventUid(resource, uid), ...(location ? { location } : {}),
+  };
   const response = await request(resource, 'PUT',
     { 'Content-Type': 'text/calendar; charset=utf-8', 'If-None-Match': '*' }, serializedEvent(event, uid));
   void response.body?.cancel().catch(() => undefined);
@@ -583,7 +612,7 @@ async function createEvent(read: DavReader, request: CalendarRequest, input: Cre
     if (existing.status === 200) {
       const item = standaloneEvent(await readDocument(existing));
       if (item?.getFirstPropertyValue('uid') === uid && item.getFirstPropertyValue('summary') === title &&
-          sameEvent(normalizeEvent(item, startAt, endAt), event)) return event;
+          sameEvent(normalizeEvent(item, startAt, endAt, resource), event)) return event;
     } else {
       void existing.body?.cancel().catch(() => undefined);
     }
@@ -591,13 +620,16 @@ async function createEvent(read: DavReader, request: CalendarRequest, input: Cre
   throw new CalendarReadError('iCloud Calendar create returned HTTP ' + response.status);
 }
 
-type EventCandidate = { event: AgendaEvent; calendar: Calendar; href: string; etag?: string };
+type EventCandidate = { event: AgendaEvent; calendar: Calendar; resource: URL; etag?: string };
 
 async function eventsForRemoval(read: DavReader, input: RemoveEventInput) {
-  const { title, rangeStart, rangeEnd, startAt } = input;
+  const { title, rangeStart, rangeEnd, startAt, endAt, location, calendarUid } = input;
   if (!validTitle(title) || !validEpoch(rangeStart) || !validEpoch(rangeEnd) || rangeEnd <= rangeStart ||
       rangeEnd - rangeStart > 31 * 86400000 || rangeStart % 1000 || rangeEnd % 1000 ||
-      (startAt !== undefined && (!validEpoch(startAt) || startAt < rangeStart || startAt >= rangeEnd))) {
+      (startAt !== undefined && (!validEpoch(startAt) || startAt < rangeStart || startAt >= rangeEnd)) ||
+      (endAt !== undefined && (!validEpoch(endAt) || (startAt !== undefined && endAt < startAt))) ||
+      (location !== undefined && location !== null && calendarLocation(location) !== location) ||
+      (calendarUid !== undefined && (typeof calendarUid !== 'string' || !/^[a-f0-9]{64}$/u.test(calendarUid)))) {
     throw new CalendarReadError('Invalid iCloud Calendar search');
   }
   const { calendars } = await findCalendars(read, true);
@@ -616,11 +648,15 @@ async function eventsForRemoval(read: DavReader, input: RemoveEventInput) {
         const href = child(row, dav, 'href')?.text.trim();
         if (!href || !content?.trim()) throw new CalendarReadError('Missing iCloud Calendar event resource');
         const etag = property(data, dav, 'getetag')?.text.trim();
-        for (const event of readEvents(content, rangeStart, rangeEnd)) {
-          if (titleKey(event.title) === titleKey(title) && (startAt === undefined || event.startAt === startAt)) {
-            matches.push({ event, calendar, href, etag });
-            if (matches.length > 1) return matches;
-          }
+        const resource = childResource(href, calendar.url);
+        for (const event of readEvents(content, rangeStart, rangeEnd, resource)) {
+          if (titleKey(event.title) !== titleKey(title) ||
+              (startAt !== undefined && event.startAt !== startAt) ||
+              (endAt !== undefined && event.endAt !== endAt) ||
+              (location !== undefined && (event.location ?? null) !== location) ||
+              (calendarUid !== undefined && event.calendarUid !== calendarUid)) continue;
+          matches.push({ event, calendar, resource, etag });
+          if (matches.length > 1) return matches;
         }
       }
     }
@@ -634,10 +670,9 @@ async function removeEvent(
   const matches = await eventsForRemoval(read, input);
   if (!matches.length) return { status: 'not_found' };
   if (matches.length > 1) return { status: 'ambiguous' };
-  const { calendar, href, etag, event } = matches[0];
+  const { calendar, resource, etag, event } = matches[0];
   if (!calendar.canDelete || !etag || !ifMatchTag(etag)) return { status: 'protected' };
-  const url = childResource(href, calendar.url);
-  const full = await request(url, 'GET');
+  const full = await request(resource, 'GET');
   if (full.status !== 200 || full.headers.get('etag') !== etag) {
     void full.body?.cancel().catch(() => undefined);
     return { status: 'protected' };
@@ -645,8 +680,8 @@ async function removeEvent(
   const item = standaloneEvent(await readDocument(full));
   const title = item?.getFirstPropertyValue('summary');
   if (!item || typeof title !== 'string' || titleKey(title) !== titleKey(input.title) ||
-      !sameEvent(normalizeEvent(item, input.rangeStart, input.rangeEnd), event)) return { status: 'protected' };
-  const deleted = await request(url, 'DELETE', { 'If-Match': etag });
+      !sameEvent(normalizeEvent(item, input.rangeStart, input.rangeEnd, resource), event)) return { status: 'protected' };
+  const deleted = await request(resource, 'DELETE', { 'If-Match': etag });
   void deleted.body?.cancel().catch(() => undefined);
   if ([403, 404, 412].includes(deleted.status)) return { status: 'protected' };
   if (deleted.status !== 200 && deleted.status !== 204) {

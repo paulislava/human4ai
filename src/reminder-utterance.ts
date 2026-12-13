@@ -6,7 +6,7 @@ const agendaZone = 'Asia/Yekaterinburg';
 const offset = new Intl.DateTimeFormat('en', { timeZone: agendaZone, timeZoneName: 'longOffset' });
 const months = 'января февраля марта апреля мая июня июля августа сентября октября ноября декабря'.split(' ');
 const units = 'ноль один два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать тринадцать четырнадцать пятнадцать шестнадцать семнадцать восемнадцать девятнадцать'.split(' ');
-const tens = 'двадцать тридцать сорок пятьдесят'.split(' ');
+const tens = 'двадцать тридцать сорок пятьдесят шестьдесят семьдесят восемьдесят девяносто'.split(' ');
 const ordinals = ('первого второго третьего четвёртого пятого шестого седьмого восьмого девятого десятого ' +
   'одиннадцатого двенадцатого тринадцатого четырнадцатого пятнадцатого шестнадцатого семнадцатого восемнадцатого девятнадцатого').split(' ');
 const namedDate = new RegExp('^(\\d{1,2}|двадцать (?:' + ordinals.slice(0, 9).join('|') +
@@ -36,6 +36,24 @@ function takeNumber(text: string) {
     tensIndex >= 0 ? (tensIndex + 2) * 10 + (second ? units.indexOf(second) : 0) :
     first === 'две' ? 2 : first === 'одна' || first === 'одну' ? 1 : units.indexOf(first);
   return { value, rest: afterToken(text, match[0].length) };
+}
+
+export function parseCalendarEventNumber(utterance: string): number | undefined {
+  const match = /^(?:событие|мероприятие)\s+(?:номер\s+|№\s*)?(.+)$/iu.exec(utterance.trim().replace(/[.!?]+$/u, ''));
+  if (!match) return;
+  const text = match[1].toLowerCase();
+  let value: number;
+  if (/^\d+$/u.test(text)) {
+    value = Number(text);
+  } else {
+    const hundreds = /^(сто|двести|триста)(?=\s|$)/u.exec(text);
+    const rest = text.slice(hundreds?.[0].length ?? 0).trimStart();
+    const number = rest ? takeNumber(rest) : undefined;
+    if (rest && (!number || number.rest)) return;
+    const base = hundreds ? 100 * (['сто', 'двести', 'триста'].indexOf(hundreds[1]) + 1) : 0;
+    value = base + (number?.value ?? 0);
+  }
+  return value > 0 && value <= 300 ? value : 0;
 }
 
 function takeClock(text: string) {

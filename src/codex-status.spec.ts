@@ -589,3 +589,69 @@ it('stores a place found in a voice command and delivers travel estimates to the
     db.close();
   }
 });
+
+it('deletes the numbered calendar event only in the confirmed visible revision of the requesting station', async () => {
+  const WebSocket = (await import('ws')).default;
+  const db = new Database(':memory:');
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const due = { title: 'Встреча', startAt: now + 3600000, endAt: now + 7200000, allDay: false,
+    location: 'Гринвич', calendarUid: 'a'.repeat(64) };
+  const first = { ...due, startAt: now, endAt: now + 3600000, calendarUid: 'b'.repeat(64) };
+  const remove = jest.fn().mockResolvedValue({ status: 'deleted', event: due });
+  const options = { ...opts, readCalendar: async () => [first, due], calendarWriter: { create: jest.fn(), remove } };
+  const status = createCodexStatus(db, options, () => now);
+  const server = express().use(express.json()).use(status.router).listen(0, '127.0.0.1');
+  status.attach(server);
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const target = '/api/codex/presentations/living-room';
+  const req = (path: string, method = 'GET', data?: unknown, cookie?: string) => fetch(base + path, {
+    method, redirect: 'manual', headers: { authorization: 'Bearer living', 'content-type': 'application/json',
+      ...(cookie ? { cookie } : {}) },
+    body: data === undefined ? undefined : JSON.stringify(data),
+  });
+  const removeByNumber = (lastDigit: string, utterance: string, presentationId?: string) =>
+    req(target + '/daily-agenda/calendar', 'POST', { action: 'delete', utterance, presentationId,
+      requestId: '08618b37-3a9e-4d14-90e4-91d80b17595' + lastDigit });
+  let socket: InstanceType<typeof WebSocket> | undefined;
+  try {
+    const opened = await (await req(target + '/daily-agenda', 'POST')).json();
+    const poll = () => req(target + '/station-command?signals=1&after=' + opened.presentationId);
+    expect((await removeByNumber('a', 'событие 2', opened.presentationId)).status).toBe(202);
+    expect(await (await poll()).json()).toMatchObject({ speechText: 'Сначала откройте план дня на этой колонке.' });
+    expect(remove).not.toHaveBeenCalled();
+
+    const display = await (await req(target + '/station-command')).json();
+    const ticket = new URL(display.url);
+    const cookie = (await req(ticket.pathname + ticket.search)).headers.get('set-cookie')!.split(';')[0];
+    socket = new WebSocket(base.replace('http:', 'ws:') + '/dashboard/codex/live', { headers: { cookie, origin: opts.publicUrl } });
+    const nextMessage = () => new Promise<unknown>(resolve => socket!.once('message', data => resolve(JSON.parse(data.toString()))));
+    const ready = nextMessage();
+    await new Promise<void>(resolve => socket!.once('open', resolve));
+    socket.send('ready:' + opened.presentationId);
+    await ready;
+    expect((await removeByNumber('b', 'событие 2', 'old')).status).toBe(202);
+    expect(await (await poll()).json()).toMatchObject({ speechText: 'Сначала откройте план дня на этой колонке.' });
+    expect(remove).not.toHaveBeenCalled();
+    expect((await removeByNumber('c', 'событие номер десять', opened.presentationId)).status).toBe(202);
+    expect(await (await poll()).json()).toMatchObject({ speechText: 'В открытом плане нет события с таким номером.' });
+    expect(remove).not.toHaveBeenCalled();
+
+    const update = nextMessage();
+    expect((await removeByNumber('d', 'событие два', opened.presentationId)).status).toBe(202);
+    expect(await update).toMatchObject({ calendarVersion: 1 });
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledWith(expect.objectContaining({ title: 'Встреча', startAt: due.startAt, endAt: due.endAt,
+      location: due.location, calendarUid: due.calendarUid }));
+    expect(await (await poll()).json()).toMatchObject({ speechText: 'Событие удалено из календаря.' });
+    const html = await (await req('/dashboard/codex', 'GET', undefined, cookie)).text();
+    expect(html).toContain('Событие календаря номер 1');
+    expect(html).not.toContain('Событие календаря номер 2');
+    expect(html).not.toContain(due.calendarUid);
+  } finally {
+    socket?.terminate();
+    status.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    db.close();
+  }
+});

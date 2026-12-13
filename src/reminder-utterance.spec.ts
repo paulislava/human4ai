@@ -1,4 +1,4 @@
-import { parseReminderUtterance } from './reminder-utterance';
+import { parseCalendarEventNumber, parseReminderUtterance } from './reminder-utterance';
 
 const now = Date.parse('2026-12-13T08:00:00Z');
 const timed = (title: string, dueDate: string, utcTime: string) =>
@@ -33,4 +33,12 @@ it('rejects invalid dates and times and commands without a schedule or title', (
   for (const value of ['завтра ' + 'а'.repeat(161), 'купить чай', 'завтра', 'завтра в 25:01 купить чай', '31 февраля купить чай', 'через 0 минут проверить статус']) {
     expect(parseReminderUtterance(value, now)).toBeUndefined();
   }
+});
+
+it('distinguishes spoken calendar row numbers from event titles', () => {
+  expect(parseCalendarEventNumber('событие 2.')).toBe(2);
+  expect(parseCalendarEventNumber('событие № 2')).toBe(2);
+  expect(parseCalendarEventNumber('событие номер двести восемьдесят пять')).toBe(285);
+  expect(parseCalendarEventNumber('событие триста один')).toBe(0);
+  expect(parseCalendarEventNumber('событие в школе')).toBeUndefined();
 });
