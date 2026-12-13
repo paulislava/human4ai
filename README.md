@@ -65,7 +65,7 @@ cd human4ai
 
 На Windows запустите `powershell -File start.ps1`. Чтобы подключить только
 агентов и поставить CLI на macOS или Linux, используйте `./start.sh --only-agents`.
-[Настройка службы](docs/SETUP.md) · [Подключение MCP](docs/MCP.md)
+[Настройка службы](docs/SETUP.md) · [Подключение MCP](docs/MCP.md) · [Статус Codex](docs/CODEX_STATUS.md) · [Умные устройства](docs/SMART_HOME.md)
 
 ## Возможности
 

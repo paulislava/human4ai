@@ -1,0 +1,1 @@
+../../plugins/human4ai-control/skills/human4ai-codex-status/SKILL.md

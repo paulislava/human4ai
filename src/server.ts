@@ -1,5 +1,7 @@
 import express, { NextFunction, Request, RequestHandler, Response } from 'express';
 import { config } from './config';
+import { codexStatusOptions, createCodexStatus } from './codex-status';
+import { createManagedSmartHomeRegistry, createSmartHomeRouter, smartHomeConfigFromEnv } from './smart-home';
 import { TaskStore } from './db';
 import { parseAskThreadId } from './ask-thread';
 import { AskChannel, AskService, AskStore } from './asks';
@@ -42,8 +44,47 @@ export function createServer(
 
   app.use('/api/ocr', authenticate, createOcrRouter());
 
+  const smartHomeOptions = smartHomeConfigFromEnv(process.env, config.databasePath);
+  const smartHome = smartHomeOptions ? createManagedSmartHomeRegistry(smartHomeOptions, store.db) : undefined;
+  if (smartHomeOptions) app.use(createSmartHomeRouter(smartHomeOptions, { db: store.db }));
+
   // Картинки капчи в base64 — стандартного лимита в 100kb не хватает.
   app.use(express.json({ limit: '10mb' }));
+
+  const statusOptions = codexStatusOptions(process.env, config.publicUrl);
+  if (statusOptions) {
+    app.use(createCodexStatus(store.db, statusOptions, async (text, station) => {
+      const result = await voice.speak(text, station);
+      if (!result.ok) throw new Error('Voice unavailable');
+    }, Date.now, smartHome && {
+      async display(target, screen) {
+        const url = new URL(`/api/codex/presentations/${encodeURIComponent(target)}`, config.publicUrl).href;
+        const headers = { Authorization: `Bearer ${screen.token}` };
+        return smartHome.upsert({
+          key: `codex-status:${target}`,
+          name: screen.deviceName!,
+          room: screen.room,
+          on: { url, method: 'POST', headers, json: { action: 'open' } },
+          off: { url, method: 'POST', headers, json: { action: 'close' } },
+        }).id;
+      },
+      approval(target, screen, revision) {
+        const url = new URL(`/api/codex/presentations/${encodeURIComponent(target)}/approve`, config.publicUrl).href;
+        const headers = { Authorization: `Bearer ${screen.token}` };
+        smartHome.upsert({
+          key: `codex-plan:${target}:${revision}`,
+          name: screen.approvalName!,
+          room: screen.room,
+          on: { url, method: 'POST', headers, json: { presentationId: revision } },
+          off: { url, method: 'POST', headers, json: { enabled: false } },
+        });
+      },
+      retireApproval(target, revision) {
+        smartHome.remove(`codex-plan:${target}:${revision}`);
+      },
+    }).router);
+  }
+
 
   app.get('/api/health', (_req, res) => {
     res.json({

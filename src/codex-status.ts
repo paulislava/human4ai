@@ -1,0 +1,503 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import Database from 'better-sqlite3';
+import { Request, Response, Router, urlencoded } from 'express';
+import { PlanQueue } from './codex-plan';
+
+const hour = 3600000;
+const day = 24 * hour;
+const labels: Record<string, string> = {
+  complete: 'Цель выполнена', completed: 'Ход завершён', active: 'Цель активна',
+  in_progress: 'Ход в работе', paused: 'Приостановлена', blocked: 'Заблокирована',
+  interrupted: 'Прервана', failed: 'Ошибка', usage_limited: 'Лимит использования',
+  budget_limited: 'Лимит бюджета', unknown: 'Статус неизвестен',
+};
+const reasons: Record<string, string> = {
+  usage_limit: 'лимит использования', context_window: 'лимит контекста',
+  server_error: 'ошибка сервера', connection_error: 'ошибка соединения',
+  policy: 'ограничение политики', interrupted: 'прерывание',
+  error: 'ошибка', budget_limit: 'лимит бюджета', paused: 'пауза', blocked: 'блокировка',
+};
+
+type Source = 'mac' | 'desktop';
+type Session = {
+  id: string; title: string; profile: string; project?: string; lastActivityAt: number;
+  goalStatus?: string; goalDurationSeconds?: number; turnStatus?: string;
+  turnDurationSeconds?: number; stopReason?: string;
+};
+type Screen = { token: string; station: string; deviceName?: string; room?: string; approvalName?: string };
+type Enrollment = {
+  display(target: string, screen: Screen): Promise<string>;
+  approval(target: string, screen: Screen, revision: string): void;
+  retireApproval(target: string, revision: string): void;
+};
+type Options = {
+  publicUrl: string;
+  readToken: string;
+  planToken?: string;
+  executionToken?: string;
+  sources: Record<Source, string>;
+  targets: Record<string, Screen>;
+};
+type Presentation = {
+  id: string; action: 'open' | 'close'; expires: number;
+  plan?: { title: string; html: string; text: string; viewed: boolean; approved: boolean };
+};
+const token = () => randomBytes(32).toString('hex');
+const digest = (value: string) => createHash('sha256').update(value).digest();
+function authorized(req: Request, secret?: string): boolean {
+  const match = /^Bearer (\S+)$/i.exec(req.header('authorization') ?? '');
+  return Boolean(secret && match && timingSafeEqual(digest(match[1]), digest(secret)));
+}
+function safeText(value: unknown, limit: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  return value.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, limit) || undefined;
+}
+function statusValue(value: unknown): string | undefined {
+  return typeof value === 'string' && Object.hasOwn(labels, value) ? value : undefined;
+}
+function durationValue(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+function sanitize(input: unknown, asOf: number): Session | undefined {
+  if (!input || typeof input !== 'object') return;
+  const row = input as Record<string, unknown>;
+  const id = safeText(row.id, 128);
+  const profile = safeText(row.profile, 48);
+  const activity = durationValue(row.lastActivityAt);
+  if (!id || !profile || activity === undefined || activity > asOf + 300000 || activity < asOf - day) return;
+  return {
+    id, profile, lastActivityAt: activity,
+    title: safeText(row.title, 160) ?? 'Сессия без названия', project: safeText(row.project, 80),
+    goalStatus: statusValue(row.goalStatus), turnStatus: statusValue(row.turnStatus),
+    goalDurationSeconds: durationValue(row.goalDurationSeconds),
+    turnDurationSeconds: durationValue(row.turnDurationSeconds),
+    stopReason: typeof row.stopReason === 'string' && Object.hasOwn(reasons, row.stopReason) ? row.stopReason : undefined,
+  };
+}
+function state(row: Session) {
+  return row.goalStatus ?? row.turnStatus ?? 'unknown';
+}
+function isProblem(row: Session) {
+  return ['paused', 'blocked', 'interrupted', 'failed', 'usage_limited', 'budget_limited'].includes(state(row));
+}
+function duration(seconds?: number) {
+  if (seconds === undefined) return 'нет данных';
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds % 3600 / 60);
+  return hours > 0 ? `${hours} ч ${minutes} мин` : minutes > 0 ? `${minutes} мин` : `${seconds} с`;
+}
+
+export function codexStatusOptions(env: NodeJS.ProcessEnv, publicUrl: string): Options | undefined {
+  const readToken = env.CODEX_STATUS_READ_TOKEN ?? '';
+  if (!readToken) return;
+  const sources = { mac: env.CODEX_STATUS_MAC_TOKEN ?? '', desktop: env.CODEX_STATUS_DESKTOP_TOKEN ?? '' };
+  const targets: Options['targets'] = {};
+  for (const [target, prefix] of [['living-room', 'LIVING'], ['office', 'OFFICE']]) {
+    const token = env[`CODEX_STATUS_${prefix}_TOKEN`];
+    const station = env[`CODEX_STATUS_${prefix}_STATION`];
+    if (token && station) targets[target] = {
+      token, station,
+      deviceName: safeText(env[`CODEX_STATUS_${prefix}_DEVICE_NAME`], 80),
+      room: safeText(env[`CODEX_STATUS_${prefix}_ROOM`], 80),
+      approvalName: safeText(env[`CODEX_STATUS_${prefix}_APPROVAL_NAME`], 80),
+    };
+  }
+  const planToken = env.CODEX_PLAN_MCP_TOKEN || undefined;
+  const executionToken = env.CODEX_PLAN_EXECUTION_TOKEN || undefined;
+  if (Boolean(planToken) !== Boolean(executionToken)) throw new Error('Incomplete Codex plan configuration');
+  const keys = [readToken, planToken ?? '', executionToken ?? '', ...Object.values(sources), ...Object.values(targets).map(target => target.token)].filter(Boolean);
+  if (!publicUrl.startsWith('https://') || keys.some(key => !/^\S{32,}$/.test(key)) || new Set(keys).size !== keys.length) {
+    throw new Error('Invalid Codex status configuration');
+  }
+  return { publicUrl, readToken, planToken, executionToken, sources, targets };
+}
+
+export function createCodexStatus(
+  db: Database.Database,
+  options: Options,
+  speak: (text: string, station: string) => Promise<unknown>,
+  now = Date.now,
+  enrollment?: Enrollment,
+) {
+  const router = Router();
+  const plans = new PlanQueue(db, now);
+  db.exec(`CREATE TABLE IF NOT EXISTS codex_status_snapshots (
+    source TEXT PRIMARY KEY, collected_at INTEGER NOT NULL, sessions TEXT NOT NULL
+  )`);
+  const prune = db.prepare('DELETE FROM codex_status_snapshots WHERE collected_at <= ?');
+  prune.run(now() - day);
+  const presentations = new Map<string, Presentation>();
+  const requests = new Map<string, { at: number; action: string; result: object }>();
+  const tickets = new Map<string, { target: string; id: string; expires: number }>();
+  const cookies = new Map<string, { target: string; id: string; expires: number }>();
+  const activeSpeech = new Map<string, Promise<void>>();
+  const revisions = new Map<string, string>();
+  if (enrollment) {
+    for (const { id, target } of plans.outstandingSwitches()) {
+      enrollment.retireApproval(target, id);
+      plans.detachApproval(id);
+      plans.retire(id);
+    }
+  }
+  function removeApproval(target: string, id: string) {
+    if (!enrollment) return;
+    enrollment.retireApproval(target, id);
+    plans.detachApproval(id);
+  }
+  function retirePlan(target: string) {
+    const previous = presentations.get(target);
+    if (previous?.plan) {
+      plans.retire(previous.id);
+      removeApproval(target, previous.id);
+      delete previous.plan;
+    }
+  }
+  const retention = setInterval(() => {
+    if (!db.open) { clearInterval(retention); return; }
+    prune.run(now() - day);
+    for (const [target, item] of presentations) {
+      if (item.expires <= now()) retirePlan(target);
+    }
+  }, 60000);
+  retention.unref();
+  const getReport = () => {
+    const time = now();
+    prune.run(time - day);
+    const rows = db.prepare('SELECT * FROM codex_status_snapshots').all() as
+      { source: Source; collected_at: number; sessions: string }[];
+    const found = new Map<string, Session & { source: Source }>();
+    for (const row of rows) {
+      for (const item of JSON.parse(row.sessions) as Session[]) {
+        if (item.lastActivityAt <= time - day) continue;
+        const previous = found.get(item.id);
+        if (!previous || previous.lastActivityAt < item.lastActivityAt) found.set(item.id, { ...item, source: row.source });
+      }
+    }
+    const sessions = [...found.values()].sort((a, b) => b.lastActivityAt - a.lastActivityAt || a.id.localeCompare(b.id));
+    return {
+      from: time - day, to: time, sessions,
+      sources: (Object.keys(options.sources) as Source[]).filter(source => options.sources[source]).map(source => {
+        const collectedAt = rows.find(row => row.source === source)?.collected_at ?? null;
+        return { source, collectedAt, stale: collectedAt === null || collectedAt < time - 5 * hour };
+      }),
+      counts: {
+        completed: sessions.filter(row => row.goalStatus === 'complete').length,
+        active: sessions.filter(row => ['active', 'in_progress'].includes(state(row))).length,
+        stopped: sessions.filter(isProblem).length,
+      },
+    };
+  };
+
+  router.use(['/api/codex', '/dashboard/codex', '/mcp/codex-status', '/mcp/plans'], (_req, res, next) => {
+    res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' });
+    next();
+  });
+
+  router.put('/api/codex/snapshots/:source', (req, res) => {
+    const source = req.params.source;
+    if ((source !== 'mac' && source !== 'desktop') || !authorized(req, options.sources[source])) {
+      return res.status(401).json({ error: 'unauthorized' });
+    }
+    const data = req.body;
+    const collectedAt = durationValue(data?.collectedAt);
+    if (collectedAt === undefined || collectedAt <= now() - day || collectedAt > now() + 300000 ||
+        !Array.isArray(data?.sessions) || data.sessions.length > 1000) {
+      return res.status(400).json({ error: 'invalid_snapshot' });
+    }
+    const sessions = data.sessions.map((row: unknown) => sanitize(row, collectedAt)).filter(Boolean);
+    if (sessions.length !== data.sessions.length) return res.status(400).json({ error: 'invalid_session' });
+    prune.run(now() - day);
+    db.prepare(`INSERT INTO codex_status_snapshots VALUES (?, ?, ?)
+      ON CONFLICT(source) DO UPDATE SET collected_at=excluded.collected_at, sessions=excluded.sessions
+      WHERE excluded.collected_at > codex_status_snapshots.collected_at`).run(source, collectedAt, JSON.stringify(sessions));
+    return res.sendStatus(204);
+  });
+
+  router.get(['/api/codex/status', '/api/codex/status/:id'], (req, res) => {
+    if (!authorized(req, options.readToken)) return res.status(401).json({ error: 'unauthorized' });
+    const report = getReport();
+    if (!req.params.id) return res.json(report);
+    const session = report.sessions.find(row => row.id === req.params.id);
+    return session ? res.json(session) : res.status(404).json({ error: 'not_found' });
+  });
+
+  function issueTicket(target: string, id: string) {
+    for (const [key, item] of tickets) if (item.expires <= now()) tickets.delete(key);
+    if (tickets.size >= 128) tickets.delete(tickets.keys().next().value!);
+    const key = token();
+    tickets.set(key, { target, id, expires: now() + 120000 });
+    return `${options.publicUrl}/dashboard/codex/open?ticket=${key}`;
+  }
+
+  router.post('/api/codex/presentations/:target', (req, res) => {
+    const target = req.params.target;
+    const config = Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
+    if (!config || !authorized(req, config.token)) return res.status(401).json({ error: 'unauthorized' });
+    const action = req.body?.action;
+    const requestId = req.header('idempotency-key') ?? req.body?.requestId;
+    if ((action !== 'open' && action !== 'close') || typeof requestId !== 'string' ||
+        !/^[a-zA-Z0-9_-]{1,128}$/.test(requestId)) return res.status(400).json({ error: 'invalid_action' });
+    const time = now();
+    for (const [key, item] of requests) if (item.at + 10 * 60000 < time) requests.delete(key);
+    const key = target + ':' + requestId;
+    const previous = requests.get(key);
+    if (previous) return previous.action === action ? res.json(previous.result) : res.sendStatus(409);
+    if (requests.size >= 512) return res.sendStatus(429);
+    const id = token();
+    retirePlan(target);
+    revisions.set(target, id);
+    presentations.set(target, { id, action, expires: time + (action === 'open' ? hour : day) });
+    for (const [key, item] of cookies) if (item.target === target) cookies.delete(key);
+    for (const [key, item] of tickets) if (item.target === target) tickets.delete(key);
+    const result = { presentationId: id, ...(action === 'open' && target !== 'office' ? { url: issueTicket(target, id) } : {}) };
+    requests.set(key, { at: time, action, result });
+    if (action === 'open') {
+      const predecessor = activeSpeech.get(target) ?? Promise.resolve();
+      const speech = predecessor.then(async () => {
+        if (revisions.get(target) !== id) return;
+        const report = getReport();
+        const missing = report.sources.filter(source => source.stale);
+        let summary = report.sessions.length
+          ? `За последние сутки сессий Кодекса: ${report.sessions.length}. Целей выполнено: ${report.counts.completed}. Активных: ${report.counts.active}. Проблемных: ${report.counts.stopped}.`
+          : 'За последние сутки нет данных об активных сессиях Кодекса.';
+        for (const item of missing) {
+          summary += item.collectedAt === null ? ` Данные ${sourceLabel(item.source)} недоступны.` :
+            ` Данные ${sourceLabel(item.source)} за ${formatTime(item.collectedAt)}.`;
+        }
+        const lines = report.sessions.filter(row => isProblem(row) || ['active', 'in_progress'].includes(state(row))).slice(0, 6)
+          .map(row => `${row.title.slice(0, 80)}. ${labels[state(row)]}. Длительность: ${duration(row.goalDurationSeconds ?? row.turnDurationSeconds)}.` +
+            (isProblem(row) ? ` Причина: ${reasons[row.stopReason ?? ''] ?? 'не указана'}.` : ''));
+        await speak([summary, ...lines].join(' ').slice(0, 880), config.station);
+      }).catch(() => {
+        console.warn('[codex-status] voice delivery failed');
+      });
+      activeSpeech.set(target, speech);
+      void speech.finally(() => { if (activeSpeech.get(target) === speech) activeSpeech.delete(target); });
+    }
+    return res.json(result);
+  });
+
+  router.put('/api/codex/presentations/:target/device', async (req, res) => {
+    const target = req.params.target;
+    const config = Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
+    if (!config || !authorized(req, config.token)) return res.status(401).json({ error: 'unauthorized' });
+    if (!enrollment || !config.deviceName || !config.room) return res.sendStatus(404);
+    try {
+      return res.json({ deviceId: await enrollment.display(target, config) });
+    } catch {
+      return res.status(503).json({ error: 'registration_unavailable' });
+    }
+  });
+
+  router.get('/api/codex/presentations/:target/station-command', (req, res) => {
+    const target = req.params.target;
+    const config = Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
+    if (!config || !authorized(req, config.token)) return res.status(401).json({ error: 'unauthorized' });
+    return pollPresentation(target, target !== 'office', req, res);
+  });
+
+  router.get('/api/codex/presentations/office/command', (req, res) => {
+    if (!authorized(req, options.sources.desktop)) return res.status(401).json({ error: 'unauthorized' });
+    return pollPresentation('office', true, req, res);
+  });
+
+  function pollPresentation(target: string, includeUrl: boolean, req: Request, res: Response) {
+    const item = presentations.get(target);
+    if (!item) {
+      if (typeof req.query.after !== 'string' || req.query.after === 'reset') return res.sendStatus(204);
+      return res.json({ revision: 'reset', action: 'close' });
+    }
+    const expired = item.expires <= now();
+    const revision = expired ? item.id + '-expired' : item.id;
+    if (revision === req.query.after || (expired && !req.query.after)) return res.sendStatus(204);
+    if (item.action === 'close' || expired) return res.json({ revision, action: 'close' });
+    return res.json({ revision, action: 'open', ...(includeUrl ? { url: issueTicket(target, item.id) } : {}) });
+  }
+
+  router.get('/dashboard/codex/open', (req, res) => {
+    const key = typeof req.query.ticket === 'string' ? req.query.ticket : '';
+    const ticket = tickets.get(key);
+    tickets.delete(key);
+    if (!ticket || ticket.expires <= now() || revisions.get(ticket.target) !== ticket.id) return res.sendStatus(401);
+    for (const [key, item] of cookies) if (item.expires <= now() || revisions.get(item.target) !== item.id) cookies.delete(key);
+    if (cookies.size >= 64) cookies.delete(cookies.keys().next().value!);
+    const access = token();
+    cookies.set(access, { ...ticket, expires: now() + hour });
+    res.cookie('codex_dashboard', access, { httpOnly: true, secure: true, sameSite: 'strict', path: '/dashboard/codex', maxAge: hour });
+    return res.redirect(303, '/dashboard/codex');
+  });
+
+  function browserSession(req: Request) {
+    const access = /(?:^|;\s*)codex_dashboard=([0-9a-f]{64})(?:;|$)/.exec(req.header('cookie') ?? '')?.[1];
+    const session = cookies.get(access ?? '');
+    return session && session.expires > now() && revisions.get(session.target) === session.id ? session : undefined;
+  }
+
+  function approvePlan(target: string, id: unknown) {
+    const item = presentations.get(target);
+    if (!item?.plan || item.id !== id || item.expires <= now() || !item.plan.viewed) return false;
+    if (item.plan.approved) return true;
+    if (!plans.approve(item.id)) return false;
+    item.plan.approved = true;
+    removeApproval(target, item.id);
+    return true;
+  }
+
+  router.post('/api/codex/presentations/:target/approve', (req, res) => {
+    const target = req.params.target;
+    const screen = Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
+    if (!screen || !authorized(req, screen.token)) return res.sendStatus(401);
+    if (req.body?.enabled === false) return res.sendStatus(204);
+    return res.sendStatus(approvePlan(target, req.body?.presentationId) ? 204 : 409);
+  });
+
+  router.post('/dashboard/codex/approve', urlencoded({ extended: false, limit: '1kb' }), (req, res) => {
+    const session = browserSession(req);
+    const origin = req.header('origin');
+    if (!session || origin !== new URL(options.publicUrl).origin) return res.sendStatus(403);
+    if (!approvePlan(session.target, req.body?.presentationId)) return res.sendStatus(409);
+    return res.redirect(303, '/dashboard/codex');
+  });
+
+  router.get('/dashboard/codex', (req, res) => {
+    const session = browserSession(req);
+    if (!session) return res.sendStatus(401);
+    const presentation = presentations.get(session.target);
+    if (!presentation || presentation.expires <= now()) return res.sendStatus(401);
+    res.set('Referrer-Policy', 'same-origin');
+    res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    if (presentation.plan) {
+      presentation.plan.viewed = true;
+      return res.type('html').send(renderPlan(presentation.id, presentation.plan));
+    }
+    return res.type('html').send(render(getReport()));
+  });
+
+  router.get('/api/codex/plans/execution', (req, res) => {
+    if (!authorized(req, options.executionToken)) return res.sendStatus(401);
+    const after = req.query.after;
+    if (after !== undefined && (typeof after !== 'string' || !/^[a-f0-9]{64}$/.test(after))) return res.sendStatus(400);
+    const plan = plans.next(after);
+    return plan ? res.json(plan) : res.sendStatus(204);
+  });
+  router.post('/api/codex/plans/execution/:id/claim', (req, res) => {
+    if (!authorized(req, options.executionToken)) return res.sendStatus(401);
+    return res.sendStatus(plans.claim(req.params.id) ? 204 : 409);
+  });
+  router.post('/api/codex/plans/execution/:id/result', (req, res) => {
+    if (!authorized(req, options.executionToken)) return res.sendStatus(401);
+    const status = req.body?.status;
+    if (status !== 'completed' && status !== 'failed') return res.sendStatus(400);
+    return res.sendStatus(plans.finish(req.params.id, status) ? 204 : 409);
+  });
+
+  const planProperties = {
+    target: { type: 'string', enum: Object.keys(options.targets) },
+    title: { type: 'string', maxLength: 120 },
+    html: { type: 'string', maxLength: 65000 },
+    plan: { type: 'string', maxLength: 32000 },
+    sessionId: { type: 'string', format: 'uuid' },
+    profile: { type: 'string', enum: ['codex', 'codex-sokrat'] },
+  };
+  router.post('/mcp/plans', (req, res) => {
+    if (!authorized(req, options.planToken) || req.header('origin')) return res.sendStatus(401);
+    const { id, method, params } = req.body ?? {};
+    if (id === undefined || id === null) return res.sendStatus(202);
+    const reply = (result: object) => res.json({ jsonrpc: '2.0', id, result });
+    if (method === 'initialize') return reply({ protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'human4ai-plans', version: '1.0.0' } });
+    if (method === 'ping') return reply({});
+    if (method === 'tools/list') return reply({ tools: [{
+      name: 'show_plan', description: 'Показать HTML-план на экране и ожидать явное подтверждение',
+      inputSchema: { type: 'object', properties: planProperties, required: Object.keys(planProperties), additionalProperties: false },
+    }] });
+    if (method !== 'tools/call' || params?.name !== 'show_plan') return res.json({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Unknown method or tool' } });
+    const input = params.arguments ?? {};
+    const { target, sessionId, profile, plan, html } = input;
+    const screen = typeof target === 'string' && Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
+    const title = safeText(input.title, 120);
+    if (!screen || !title || typeof sessionId !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(sessionId) ||
+        !['codex', 'codex-sokrat'].includes(profile) || typeof plan !== 'string' || !plan.trim() || plan.length > 32000 ||
+        typeof html !== 'string' || !html.trim() || html.length > 65000) {
+      return reply({ isError: true, content: [{ type: 'text', text: 'Укажите экран, ID сессии, профиль, план и HTML.' }] });
+    }
+    const revision = token();
+    retirePlan(target);
+    plans.register({ id: revision, sessionId, profile, plan });
+    try {
+      if (screen.approvalName && enrollment) {
+        plans.attachApproval(revision, target);
+        enrollment.approval(target, screen, revision);
+      }
+    } catch {
+      plans.retire(revision);
+      return reply({ isError: true, content: [{ type: 'text', text: 'Не удалось зарегистрировать подтверждение плана.' }] });
+    }
+    revisions.set(target, revision);
+    presentations.set(target, { id: revision, action: 'open', expires: now() + 30 * 60000,
+      plan: { title, html, text: plan, viewed: false, approved: false } });
+    const result = { presentationId: revision, status: 'awaiting_approval' };
+    return reply({ content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result });
+  });
+  router.get('/mcp/plans', (_req, res) => res.sendStatus(405));
+
+  router.post('/mcp/codex-status', (req, res) => {
+    if (!authorized(req, options.readToken)) return res.status(401).json({ error: 'unauthorized' });
+    const { id, method } = req.body ?? {};
+    if (id === undefined || id === null) return res.sendStatus(202);
+    let result: object;
+    switch (method) {
+      case 'initialize':
+        result = { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'human4ai-codex-status', version: '1.0.0' } };
+        break;
+      case 'ping': result = {}; break;
+      case 'tools/list':
+        result = { tools: [{ name: 'codex_status', description: 'Сессии и цели Codex за последние 24 часа', inputSchema: { type: 'object', properties: {}, additionalProperties: false } }] };
+        break;
+      case 'tools/call':
+        if (req.body?.params?.name === 'codex_status') {
+          const report = getReport();
+          result = { content: [{ type: 'text', text: JSON.stringify(report) }], structuredContent: report };
+          break;
+        }
+        return res.json({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Unknown tool' } });
+      default:
+        return res.json({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } });
+    }
+    return res.json({ jsonrpc: '2.0', id, result });
+  });
+  router.get('/mcp/codex-status', (_req, res) => res.sendStatus(405));
+
+  return { router, report: getReport };
+}
+const escape = (text: string) => text.replace(/[&<>"']/g, character =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]!);
+const sourceLabel = (source: Source) => source === 'mac' ? 'Mac' : 'ПК';
+const formatTime = (time: number) => new Intl.DateTimeFormat('ru-RU', {
+  timeZone: 'Asia/Yekaterinburg', hour: '2-digit', minute: '2-digit', day: 'numeric', month: 'short',
+}).format(time);
+type Report = ReturnType<ReturnType<typeof createCodexStatus>['report']>;
+function render(report: Report): string {
+  const rows = report.sessions.map(row => {
+    const status = state(row);
+    const tone = isProblem(row) ? 'issue' : status === 'complete' ? 'success' : status === 'active' || status === 'in_progress' ? 'active' : '';
+    return `<details><summary><span>${escape(row.title)}<small>${sourceLabel(row.source)} · ${escape(row.profile)}${row.project ? ' · ' + escape(row.project) : ''}</small></span><span class="${tone}">${labels[status]}</span><span>${duration(row.goalDurationSeconds ?? row.turnDurationSeconds)}</span></summary><div class="meta">ID ${escape(row.id)} · ${formatTime(row.lastActivityAt)}<br>Цель · ${labels[row.goalStatus ?? 'unknown']} · ${duration(row.goalDurationSeconds)}<br>Последний ход · ${labels[row.turnStatus ?? 'unknown']} · ${duration(row.turnDurationSeconds)}${isProblem(row) ? '<br>Причина · ' + (reasons[row.stopReason ?? ''] ?? 'не указана') : ''}</div></details>`;
+  }).join('');
+  return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Статус Codex</title><style>
+  :root{color-scheme:dark;font:clamp(16px,2.2vw,27px)/1.4 system-ui;background:#131923;color:#f5f7fa}body{max-width:64rem;margin:auto;padding:clamp(1rem,4vw,3rem)}h1{font-size:2rem;margin:0}p,small,.meta{color:#bac7d8}small{display:block}.metrics{display:flex;flex-wrap:wrap;gap:1.25rem;margin:1.2rem 0}.metrics strong{display:block;font-size:1.65rem}details{border-bottom:1px solid #3d4b5e;padding:.55rem 0}summary{display:grid;grid-template-columns:minmax(0,2fr) 1fr auto;gap:.6rem;cursor:pointer;overflow-wrap:anywhere}summary:focus-visible{outline:2px solid #9ed1ff}.meta{padding:.4rem 0}.success{color:#9ee9b0}.issue{color:#ffc5a4}.active{color:#9ed1ff}@media(max-width:550px){summary{grid-template-columns:minmax(0,1fr) auto}summary span:first-child{grid-column:1/-1}}</style></head><body>
+  <header><h1>Статус Codex</h1><p>Последние 24 часа · ${formatTime(report.to)}</p></header>
+  <div class="metrics"><div><strong>${report.sessions.length}</strong>Сессий</div><div><strong>${report.counts.completed}</strong>Целей выполнено</div><div><strong>${report.counts.active}</strong>Активных</div><div><strong>${report.counts.stopped}</strong>Остановленных</div></div>
+  ${report.sources.map(item => `<p>${sourceLabel(item.source)} · ${item.collectedAt === null ? 'нет данных' : formatTime(item.collectedAt) + (item.stale ? ' · данные устарели' : '')}</p>`).join('')}
+  <main>${rows || '<p>Сессий за этот период нет.</p>'}</main></body></html>`;
+}
+
+function renderPlan(id: string, plan: NonNullable<Presentation['plan']>): string {
+  const document = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"><style>body{font:18px system-ui;color:#f5f7fa;background:#1b2634;margin:1.25rem}</style>${plan.html}`;
+  const approval = plan.approved ? '<p>План подтверждён.</p>' : `<form method="post" action="/dashboard/codex/approve"><button name="presentationId" value="${id}">Подтвердить план</button></form>`;
+  return `<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>${escape(plan.title)}</title><style>body{background:#131923;color:#f5f7fa;margin:0;font:clamp(16px,2vw,24px) system-ui}
+  header{padding:1rem;display:flex;gap:1rem;align-items:center;justify-content:space-between}h1{margin:0;font-size:1.4em}
+  iframe{display:block;border:0;width:100%;height:72vh}details{margin:1rem}pre{white-space:pre-wrap}button{font:inherit;padding:.6em 1em;cursor:pointer}</style>
+  <header><h1>${escape(plan.title)}</h1>${approval}</header>
+  <iframe title="Макет плана" sandbox srcdoc="${escape(document)}"></iframe>
+  <details><summary>Текст плана для Codex</summary><pre>${escape(plan.text)}</pre></details></html>`;
+}

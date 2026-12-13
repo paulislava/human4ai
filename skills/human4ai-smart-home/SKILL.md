@@ -1,0 +1,1 @@
+../../plugins/human4ai-control/skills/human4ai-smart-home/SKILL.md
