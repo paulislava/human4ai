@@ -106,7 +106,7 @@ it('registers a display and only queues an explicitly approved plan after the ex
     expect(agendaCommand).not.toHaveProperty('speechChunks');
     expect((await request(target + '/station-command', 'living')).status).toBe(401);
     const stationAgenda = await (await request(target + '/station-command', 'office')).json();
-    expect(stationAgenda.speechChunks.join(' ')).toContain('Показываю план на сегодня.');
+    expect(stationAgenda.speechChunks.join(' ')).toBe('План дня. Напоминание 1: Test reminder.');
     expect(stationAgenda.speechChunks.join(' ')).toContain('Test reminder');
     expect(Date.parse(stationAgenda.speechExpiresAt)).toBeGreaterThan(time);
     const agendaOpen = new URL(agendaCommand.url);

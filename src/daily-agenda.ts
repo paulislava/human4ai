@@ -64,10 +64,11 @@ const dateLabel = (date: string, today: string) =>
   (date.slice(0, 4) === today.slice(0, 4) ? date.slice(5) : date).split('-').reverse().join('.');
 export const sameReminder = (a: ReminderReference, b: ReminderReference) =>
   a.reminderId === b.reminderId && a.dueDate === b.dueDate && a.dueAt === b.dueAt;
-const sources = {
-  calendar: { label: 'Календарь', icon: '📅', singular: 'Событие' },
-  reminder: { singular: 'Напоминание' },
-};
+function speechClock(timestamp: number): string {
+  const [hours, minutes] = clock.format(timestamp).split(':');
+  const spokenMinutes = minutes.startsWith('0') ? minutes.split('').join(' ') : minutes;
+  return `${Number(hours)} ${spokenMinutes}`;
+}
 
 function timeline(snapshot: Snapshot) {
   const today: TimelineItem[] = snapshot.events.map(item => {
@@ -77,8 +78,8 @@ function timeline(snapshot: Snapshot) {
       (fromToday && item.endAt > item.startAt ? '–' + clock.format(item.endAt) + (endsToday ? '' : ' (+1 день)') : '');
     return {
       title: item.title, source: 'calendar', time: item.allDay ? 'Весь день' : range,
-      sayTime: item.allDay ? 'весь день' : fromToday ? 'в ' + clock.format(item.startAt) :
-        endsToday ? 'продолжается до ' + clock.format(item.endAt) : 'продолжается весь день',
+      sayTime: item.allDay ? 'Весь день' : fromToday ? 'В ' + speechClock(item.startAt) :
+        endsToday ? 'До ' + speechClock(item.endAt) : 'Весь день',
       order: item.allDay ? -Infinity : item.startAt,
     };
   });
@@ -91,8 +92,8 @@ function timeline(snapshot: Snapshot) {
       ...(reminder.id && reminder.dueDate ? {
         reference: { reminderId: reminder.id, dueDate: reminder.dueDate, dueAt: reminder.dueAt },
       } : {}),
-      time: reminder.dueAt === null ? 'Без времени' : clock.format(reminder.dueAt),
-      sayTime: reminder.dueAt === null ? 'без времени' : 'в ' + clock.format(reminder.dueAt),
+      time: reminder.dueAt === null ? '' : clock.format(reminder.dueAt),
+      sayTime: reminder.dueAt === null ? '' : ' в ' + speechClock(reminder.dueAt),
       order: reminder.dueAt ?? Infinity,
     };
     if (isEarlier) overdue.push(item);
@@ -126,10 +127,11 @@ function speechChunks(lines: string[]): string[] {
 function agendaRow(item: TimelineItem, today: string, showDate = false): string {
   const number = item.number === undefined ? '' : ` data-reminder-number="${item.number}"`;
   const source = item.number === undefined
-    ? `<span class="source calendar" role="img" aria-label="${sources.calendar.label}">${sources.calendar.icon}</span>`
+    ? `<span class="source calendar" role="img" aria-label="Календарь">📅</span>`
     : `<span class="source reminder" role="img" aria-label="Напоминание номер ${item.number}">${item.number}</span>`;
+  const time = showDate && item.date ? [dateLabel(item.date, today), item.time].filter(Boolean).join(' · ') : item.time;
   return `<li${number}>${source}
-  <span class="time">${showDate && item.date ? dateLabel(item.date, today) + ' · ' : ''}${item.time}</span><strong>${escape(item.title)}</strong></li>`;
+  <span class="time">${time}</span><strong>${escape(item.title)}</strong></li>`;
 }
 
 export class DailyAgenda {
@@ -239,11 +241,12 @@ export class DailyAgenda {
 
   private present(snapshot: Snapshot, remindersAt?: number) {
     const items = timeline(snapshot);
-    const calendar = snapshot.calendarAvailable === false ? 'Календарь недоступен.' :
-      `Событий в календаре: ${items.today.filter(item => item.source === 'calendar').length}.`;
-    const reminders = remindersAt === undefined ? 'Снимок напоминаний ещё не получен.' :
-      `Напоминаний на сегодня: ${items.today.filter(item => item.source === 'reminder').length}.`;
-    const spoken = items.today.map(item => `${sources[item.source].singular}${item.number === undefined ? '' : ' номер ' + item.number} ${item.sayTime}. ${item.title}.`);
+    const spoken = items.today.map(item => item.source === 'calendar'
+      ? `${item.sayTime} по календарю: ${item.title}.`
+      : `Напоминание ${item.number}${item.sayTime}: ${item.title}.`);
+    if (snapshot.calendarAvailable === false) spoken.push('Календарь недоступен.');
+    if (remindersAt === undefined) spoken.push('Напоминания недоступны.');
+    if (!spoken.length) spoken.push('На сегодня ничего не запланировано.');
     const numbers = new Map<number, ReminderReference>();
     for (const item of [...items.today, ...items.overdue]) if (item.number && item.reference) numbers.set(item.number, item.reference);
     return {
@@ -251,7 +254,7 @@ export class DailyAgenda {
       numbers,
       renderLive: (nonce: string, revision: string, removed: ReadonlySet<number>) =>
         this.renderSnapshot(snapshot, remindersAt, items, { nonce, revision, removed }),
-      speechChunks: speechChunks(['Показываю план на сегодня.', calendar, reminders, ...spoken]),
+      speechChunks: speechChunks(['План дня.', ...spoken]),
     };
   }
 

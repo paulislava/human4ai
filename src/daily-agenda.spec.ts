@@ -89,14 +89,17 @@ test('merges today by time and reads it aloud while earlier reminders stay in th
   expect(shown.html).toMatch(/aria-label="Последняя синхронизация напоминаний"[^>]*>.*13\.12, 13:00/s);
   expect(shown.html).not.toContain('Снимок Mac');
   const [today, overdue] = shown.html.split('<h2>Просрочено</h2>');
-  expect(today).toMatch(/11:30.*Morning reminder.*12:00.*Planning meeting.*Без времени.*Untimed reminder/s);
+  expect(today).toMatch(/11:30.*Morning reminder.*12:00.*Planning meeting.*Untimed reminder/s);
   expect(today).toContain('aria-label="Календарь"');
   expect(today).toMatch(/aria-label="Напоминание номер 1">1<\/span>/);
   expect(today).not.toContain('🔔');
+  expect(shown.html).not.toContain('Без времени');
   expect(today).not.toContain('Earlier reminder');
-  expect(overdue).toMatch(/12\.12 · Без времени.*Earlier reminder.*12\.12\.2025.*Last year.*Legacy old reminder/s);
-  expect(shown.speechChunks.join(' ')).toMatch(/11:30.*Morning reminder.*12:00.*Planning meeting/s);
-  expect(shown.speechChunks.join(' ')).not.toContain('Earlier reminder');
+  expect(overdue).toMatch(/12\.12<\/span><strong>Earlier reminder.*12\.12\.2025.*Last year.*Legacy old reminder/s);
+  expect(shown.speechChunks.join(' ')).toBe(
+    'План дня. Напоминание 1 в 11 30: Morning reminder. В 12 0 0 по календарю: Planning meeting. ' +
+    'Напоминание 2: Untimed reminder.',
+  );
 });
 
 
@@ -107,5 +110,23 @@ test('announces the end of an event carried over from the previous day', async (
     { title: 'Night shift', startAt: Date.parse('2026-12-12T18:00:00Z'), endAt: Date.parse('2026-12-13T02:00:00Z'), allDay: false },
   ]))!;
   expect(shown.html).toContain('До 07:00');
-  expect(shown.speechChunks.join(' ')).toContain('продолжается до 07:00. Night shift.');
+  expect(shown.speechChunks.join(' ')).toContain('До 7 0 0 по календарю: Night shift.');
+});
+
+
+test('speaks the calendar and reminder directly with zeros pronounced separately', async () => {
+  const now = Date.parse('2026-12-13T07:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  agenda.accept({
+    collectedAt: now, date: '2026-12-13', events: [
+      { title: 'Встреча', startAt: Date.parse('2026-12-13T08:00:00Z'), endAt: Date.parse('2026-12-13T09:00:00Z'), allDay: false },
+    ], reminders: [
+      { title: 'Позвонить', dueAt: Date.parse('2026-12-13T11:00:00Z'), overdue: false },
+      { title: 'Забрать заказ', dueAt: Date.parse('2026-12-13T11:05:00Z'), overdue: false },
+    ],
+  });
+  expect((await agenda.renderForPresentation())?.speechChunks).toEqual([
+    'План дня. В 13 0 0 по календарю: Встреча. Напоминание 1 в 16 0 0: Позвонить. ' +
+    'Напоминание 2 в 16 0 5: Забрать заказ.',
+  ]);
 });
