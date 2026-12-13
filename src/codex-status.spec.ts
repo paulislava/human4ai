@@ -29,18 +29,23 @@ it('isolates collectors and readers and refreshes the rolling activity window', 
   try {
     const snapshot = { collectedAt: now, sessions: [
       { id: 'test', title: '<script>alert(1)</script>', profile: 'codex', lastActivityAt: now - 23 * 3600000, goalStatus: 'blocked' },
+      { id: 'turn-only', title: 'Только ход', profile: 'codex', lastActivityAt: now - 23 * 3600000, turnStatus: 'completed', turnDurationSeconds: 120 },
+      { id: 'with-goal', title: 'Известная цель', profile: 'codex', lastActivityAt: now - 23 * 3600000, goalStatus: 'complete', goalDurationSeconds: 0 },
     ] };
     expect((await request('/api/codex/snapshots/mac', 'desktop-collector', 'PUT', snapshot)).status).toBe(401);
     expect((await request('/api/codex/snapshots/mac', 'mac-collector', 'PUT', snapshot)).status).toBe(204);
     expect((await request('/api/codex/status', 'mac-collector')).status).toBe(401);
     const report = await (await request('/api/codex/status', 'reader')).json();
-    expect(report.sessions).toHaveLength(1);
+    expect(report.sessions).toHaveLength(3);
     const open = await (await request('/api/codex/presentations/living-room', 'living', 'POST', { action: 'open', requestId: 'test-open' })).json();
     const station = '/api/codex/presentations/living-room/station-command';
     const command = await (await request(station, 'living')).json();
     expect(command).toMatchObject({ revision: open.presentationId, action: 'open' });
     expect(command.speechText).toContain('Статус Кодекса за последние сутки.');
     expect(command.speechText).toContain('Причина: не указана.');
+    expect(command.speechText).not.toContain('Длительность: нет данных');
+    expect(command.speechText).not.toContain('2 мин');
+    expect(command.speechText).toContain('Известная цель. Цель выполнена. Длительность: 0 с.');
     expect(Date.parse(command.speechExpiresAt)).toBeGreaterThan(now);
     expect((await request(station + '?after=' + open.presentationId, 'living')).status).toBe(204);
     now += 90001;
@@ -51,7 +56,12 @@ it('isolates collectors and readers and refreshes the rolling activity window', 
     expect((await fetch(base + localUrl.pathname + localUrl.search, { redirect: 'manual' })).status).toBe(401);
     const cookie = redirect.headers.get('set-cookie')!.split(';')[0];
     const page = await fetch(base + '/dashboard/codex', { headers: { cookie } });
-    expect(await page.text()).toContain('&lt;script&gt;');
+    const visible = await page.text();
+    expect(visible).toContain('&lt;script&gt;');
+    expect(visible).not.toContain('Цель · Статус неизвестен');
+    expect(visible).not.toContain('Заблокирована · нет данных');
+    expect(visible).toMatch(/Только ход.*?Ход завершён<\/span><\/summary>.*?Последний ход · Ход завершён · 2 мин/s);
+    expect(visible).toContain('Цель · Цель выполнена · 0 с');
     expect((await request('/api/codex/presentations/living-room', 'living', 'POST', { action: 'close', requestId: 'test-close' })).status).toBe(200);
     expect((await fetch(base + '/dashboard/codex', { headers: { cookie } })).status).toBe(401);
     now += 2 * 3600000;

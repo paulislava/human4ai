@@ -95,11 +95,18 @@ function state(row: Session) {
 function isProblem(row: Session) {
   return ['paused', 'blocked', 'interrupted', 'failed', 'usage_limited', 'budget_limited'].includes(state(row));
 }
-function duration(seconds?: number) {
-  if (seconds === undefined) return 'нет данных';
+function duration(seconds: number) {
   const hours = Math.floor(seconds / 3600);
   const minutes = Math.floor(seconds % 3600 / 60);
   return hours > 0 ? `${hours} ч ${minutes} мин` : minutes > 0 ? `${minutes} мин` : `${seconds} с`;
+}
+
+function knownGoal(row: Session) {
+  return row.goalStatus && row.goalStatus !== 'unknown' ? row.goalStatus : undefined;
+}
+
+function goalTime(row: Session) {
+  return knownGoal(row) && row.goalDurationSeconds !== undefined ? duration(row.goalDurationSeconds) : undefined;
 }
 
 export function codexStatusOptions(env: NodeJS.ProcessEnv, publicUrl: string): Options | undefined {
@@ -262,9 +269,12 @@ export function createCodexStatus(
     const sources = report.sources.filter(source => source.stale).map(source =>
       source.collectedAt === null ? `Данные ${sourceLabel(source.source)} недоступны.` :
         `Данные ${sourceLabel(source.source)} за ${formatTime(source.collectedAt)}.`);
-    const sessions = report.sessions.slice(0, 6).map(row =>
-      `${row.title.slice(0, 75)}. ${labels[state(row)]}. Длительность: ${duration(row.goalDurationSeconds ?? row.turnDurationSeconds)}.` +
-        (isProblem(row) ? ` Причина: ${reasons[row.stopReason ?? ''] ?? 'не указана'}.` : ''));
+    const sessions = report.sessions.slice(0, 6).map(row => {
+      const elapsed = goalTime(row);
+      return `${row.title.slice(0, 75)}. ${labels[state(row)]}.` +
+        (elapsed ? ` Длительность: ${elapsed}.` : '') +
+        (isProblem(row) ? ` Причина: ${reasons[row.stopReason ?? ''] ?? 'не указана'}.` : '');
+    });
     return ['Статус Кодекса за последние сутки.', summary, ...sources, ...sessions].join(' ').slice(0, 1200);
   }
 
@@ -715,7 +725,14 @@ function render(report: Report, nonce: string, version: string): string {
   const rows = report.sessions.map(row => {
     const status = state(row);
     const tone = isProblem(row) ? 'issue' : status === 'complete' ? 'success' : status === 'active' || status === 'in_progress' ? 'active' : '';
-    return `<details><summary><span>${escape(row.title)}<small>${sourceLabel(row.source)} · ${escape(row.profile)}${row.project ? ' · ' + escape(row.project) : ''}</small></span><span class="${tone}">${labels[status]}</span><span>${duration(row.goalDurationSeconds ?? row.turnDurationSeconds)}</span></summary><div class="meta">ID ${escape(row.id)} · ${formatTime(row.lastActivityAt)}<br>Цель · ${labels[row.goalStatus ?? 'unknown']} · ${duration(row.goalDurationSeconds)}<br>Последний ход · ${labels[row.turnStatus ?? 'unknown']} · ${duration(row.turnDurationSeconds)}${isProblem(row) ? '<br>Причина · ' + (reasons[row.stopReason ?? ''] ?? 'не указана') : ''}</div></details>`;
+    const goal = knownGoal(row);
+    const elapsed = goalTime(row);
+    const goalDetails = goal ? '<br>Цель · ' + labels[goal] + (elapsed ? ' · ' + elapsed : '') : '';
+    const turnTime = row.turnDurationSeconds === undefined ? '' : ' · ' + duration(row.turnDurationSeconds);
+    const turnDetails = row.turnStatus || turnTime ? '<br>Последний ход' +
+      (row.turnStatus ? ' · ' + labels[row.turnStatus] : '') + turnTime : '';
+    const reason = isProblem(row) ? '<br>Причина · ' + (reasons[row.stopReason ?? ''] ?? 'не указана') : '';
+    return `<details><summary><span>${escape(row.title)}<small>${sourceLabel(row.source)} · ${escape(row.profile)}${row.project ? ' · ' + escape(row.project) : ''}</small></span><span class="${tone}">${labels[status]}</span>${elapsed ? '<span>' + elapsed + '</span>' : ''}</summary><div class="meta">ID ${escape(row.id)} · ${formatTime(row.lastActivityAt)}${goalDetails}${turnDetails}${reason}</div></details>`;
   }).join('');
   return `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Статус Codex</title><style>
   :root{color-scheme:dark;font:clamp(16px,2.2vw,27px)/1.4 system-ui;background:#131923;color:#f5f7fa}body{max-width:64rem;margin:auto;padding:clamp(1rem,4vw,3rem)}h1{font-size:2rem;margin:0}p,small,.meta{color:#bac7d8}small{display:block}.metrics{display:flex;flex-wrap:wrap;gap:1.25rem;margin:1.2rem 0}.metrics strong{display:block;font-size:1.65rem}details{border-bottom:1px solid #3d4b5e;padding:.55rem 0}summary{display:grid;grid-template-columns:minmax(0,2fr) 1fr auto;gap:.6rem;cursor:pointer;overflow-wrap:anywhere}summary:focus-visible{outline:2px solid #9ed1ff}.meta{padding:.4rem 0}.success{color:#9ee9b0}.issue{color:#ffc5a4}.active{color:#9ed1ff}@media(max-width:550px){summary{grid-template-columns:minmax(0,1fr) auto}summary span:first-child{grid-column:1/-1}}</style></head><body>
