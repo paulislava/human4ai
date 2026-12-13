@@ -1,6 +1,7 @@
 import express, { NextFunction, Request, RequestHandler, Response } from 'express';
 import { config } from './config';
 import { codexStatusOptions, createCodexStatus } from './codex-status';
+import { makeICloudCalendarReader } from './icloud-calendar';
 import { createManagedSmartHomeRegistry, createSmartHomeRouter, smartHomeConfigFromEnv } from './smart-home';
 import { TaskStore } from './db';
 import { parseAskThreadId } from './ask-thread';
@@ -53,6 +54,7 @@ export function createServer(
 
   const statusOptions = codexStatusOptions(process.env, config.publicUrl);
   if (statusOptions) {
+    statusOptions.readCalendar = makeICloudCalendarReader(process.env);
     app.use(createCodexStatus(store.db, statusOptions, async (text, station) => {
       const result = await voice.speak(text, station);
       if (!result.ok) throw new Error('Voice unavailable');

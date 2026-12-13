@@ -21,15 +21,16 @@ struct EventKitAgenda {
     }
 
     func read(_ day: AgendaDay) async throws -> AgendaRecords {
-        try checkAccess()
-        let eventCalendars = try iCloudCalendars(for: .event)
+        guard Self.hasAccess(to: .reminder) else { throw AgendaReadError.accessUnavailable }
         let reminderCalendars = try iCloudCalendars(for: .reminder)
+        let eventCalendars = Self.hasAccess(to: .event) ? try? iCloudCalendars(for: .event) : nil
         // Allow floating dates to be normalized to Yekaterinburg before applying the exact day boundary.
         let start = day.start.addingTimeInterval(-86_400)
         let end = day.end.addingTimeInterval(86_400)
         let eventKitTimeZone = NSTimeZone.default
-        let eventPredicate = store.predicateForEvents(withStart: start, end: end, calendars: eventCalendars)
-        let events = store.events(matching: eventPredicate).compactMap { event -> EventInput? in
+        let events = eventCalendars.map {
+            store.events(matching: store.predicateForEvents(withStart: start, end: end, calendars: $0))
+        }?.compactMap { event -> EventInput? in
             guard event.status != .canceled, let title = event.title,
                   let start = event.startDate, let end = event.endDate else { return nil }
             if event.isAllDay {
@@ -38,13 +39,14 @@ struct EventKitAgenda {
                 return EventInput(title: title, start: first, end: last, allDay: true)
             }
             return EventInput(title: title, start: start, end: end, allDay: false)
-        }
+        } ?? []
         let reminderPredicate = store.predicateForIncompleteReminders(
             withDueDateStarting: nil, ending: end, calendars: reminderCalendars
         )
         let reminders = try await readReminders(matching: reminderPredicate)
-        try checkAccess()
-        return AgendaRecords(events: events, reminders: reminders)
+        guard Self.hasAccess(to: .reminder) else { throw AgendaReadError.accessUnavailable }
+        let calendarAvailable = eventCalendars != nil && Self.hasAccess(to: .event)
+        return AgendaRecords(events: calendarAvailable ? events : [], reminders: reminders, calendarAvailable: calendarAvailable)
     }
 
     private func checkAccess() throws {
@@ -68,7 +70,7 @@ struct EventKitAgenda {
 
     private func readReminders(matching predicate: NSPredicate) async throws -> [ReminderInput] {
         try await withCheckedThrowingContinuation { continuation in
-            store.fetchReminders(matching: predicate) { reminders in
+            store.fetchReminders(matching: predicate) { @Sendable reminders in
                 guard let reminders else {
                     continuation.resume(throwing: AgendaReadError.readFailed)
                     return

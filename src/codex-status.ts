@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { Request, Response, Router, urlencoded } from 'express';
 import { PlanQueue } from './codex-plan';
-import { DailyAgenda } from './daily-agenda';
+import { agendaExpiresAt, AgendaEvent, DailyAgenda } from './daily-agenda';
 
 const hour = 3600000;
 const day = 24 * hour;
@@ -37,13 +37,14 @@ type Options = {
   planToken?: string;
   executionToken?: string;
   agendaToken?: string;
+  readCalendar?: (at: Date) => Promise<AgendaEvent[]>;
   sources: Record<Source, string>;
   targets: Record<string, Screen>;
 };
 type Draft = { title: string; html: string; plan: string; sessionId: string; profile: string; expires: number };
 type Presentation = {
   id: string; action: 'open' | 'close'; expires: number;
-  agenda?: true;
+  agendaHtml?: string;
   plan?: { title: string; html: string; text: string; viewed: boolean; approved: boolean };
 };
 const token = () => randomBytes(32).toString('hex');
@@ -409,15 +410,18 @@ export function createCodexStatus(
     return res.sendStatus(agenda.accept(req.body) ? 204 : 400);
   });
 
-  router.post('/api/codex/presentations/:target/daily-agenda', (req, res) => {
+  router.post('/api/codex/presentations/:target/daily-agenda', async (req, res) => {
     const target = req.params.target;
     const screen = Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
     if (!screen || !authorized(req, screen.token)) return res.sendStatus(401);
-    if (!agenda.render()) return res.status(404).json({ error: 'daily_agenda_unavailable' });
+    const before = revisions.get(target);
+    const agendaHtml = await agenda.renderForPresentation(options.readCalendar);
+    if (!agendaHtml) return res.status(404).json({ error: 'daily_agenda_unavailable' });
+    if (before !== revisions.get(target)) return res.status(409).json({ error: 'presentation_changed' });
     retirePlan(target);
     const revision = token();
     revisions.set(target, revision);
-    presentations.set(target, { id: revision, action: 'open', expires: now() + 15 * 60000, agenda: true });
+    presentations.set(target, { id: revision, action: 'open', expires: agendaExpiresAt(now()), agendaHtml });
     return res.json({ presentationId: revision });
   });
 
@@ -451,10 +455,7 @@ export function createCodexStatus(
     if (!presentation || presentation.expires <= now()) return res.sendStatus(401);
     res.set('Referrer-Policy', 'same-origin');
     res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
-    if (presentation.agenda) {
-      const html = agenda.render();
-      return html ? res.type('html').send(html) : res.sendStatus(404);
-    }
+    if (presentation.agendaHtml) return res.type('html').send(presentation.agendaHtml);
     if (presentation.plan) {
       presentation.plan.viewed = true;
       return res.type('html').send(renderPlan(presentation.id, presentation.plan));

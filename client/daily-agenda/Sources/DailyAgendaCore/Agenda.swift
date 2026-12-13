@@ -29,10 +29,12 @@ public struct ReminderInput: Sendable {
 public struct AgendaRecords: Sendable {
     let events: [EventInput]
     let reminders: [ReminderInput]
+    let calendarAvailable: Bool
 
-    public init(events: [EventInput], reminders: [ReminderInput]) {
+    public init(events: [EventInput], reminders: [ReminderInput], calendarAvailable: Bool = true) {
         self.events = events
         self.reminders = reminders
+        self.calendarAvailable = calendarAvailable
     }
 }
 
@@ -63,6 +65,7 @@ public struct AgendaSnapshot: Encodable, Sendable {
 
     public let collectedAt: Int64
     public let date: String
+    public let calendarAvailable: Bool?
     public let events: [Event]
     public let reminders: [Reminder]
 }
@@ -108,7 +111,7 @@ public struct AgendaDay: Sendable {
                 ($1.output.overdue ? 0 : 1, $1.date, $1.output.title)
         }.map(\.output)
         return AgendaSnapshot(
-            collectedAt: milliseconds(now), date: label,
+            collectedAt: milliseconds(now), date: label, calendarAvailable: records.calendarAvailable ? nil : false,
             events: Array(events.prefix(200)), reminders: Array(reminders.prefix(200))
         )
     }

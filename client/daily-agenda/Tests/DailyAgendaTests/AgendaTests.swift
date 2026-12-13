@@ -92,3 +92,11 @@ private func instant(_ text: String) -> Date {
     let events = try #require(json["events"] as? [[String: Any]])
     #expect(Set(events[0].keys) == Set(["title", "startAt", "endAt", "allDay"]))
 }
+
+@Test func `reports unavailable Calendar distinctly from an empty day`() throws {
+    let day = AgendaDay(at: instant("2026-12-13T08:00:00Z"))
+    let snapshot = day.snapshot(from: AgendaRecords(events: [], reminders: [], calendarAvailable: false))
+    let json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)) as? [String: Any])
+    #expect(json["calendarAvailable"] as? Bool == false)
+    #expect((json["events"] as? [[String: Any]])?.isEmpty == true)
+}
