@@ -47,7 +47,7 @@ export async function startRuntime(options: RuntimeOptions = {}) {
     app.locals.attachCodexStatus?.(server);
     server.on('upgrade', (req, socket) => {
       const path = req.url?.split('?', 1)[0];
-      if (path === '/api/bridge' || (req.url === '/dashboard/codex/live' && app.locals.attachCodexStatus)) return;
+      if (path === '/api/bridge' || ((req.url === '/dashboard/codex/live' || req.url === '/api/daily-agenda/live') && app.locals.attachCodexStatus)) return;
       socket.destroy();
     });
     telegram.startPolling(

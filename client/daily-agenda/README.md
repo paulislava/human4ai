@@ -21,7 +21,7 @@ open -na "$HOME/Applications/Human4AI Daily Agenda.app" --args --authorize
 launchctl kickstart -k "gui/$(id -u)/space.paulislava.human4ai.daily-agenda"
 ```
 
-LaunchAgent держит сборщик запущенным после входа в macOS. Сборщик опрашивает очередь завершения напоминаний каждые три секунды между сборами снимка. Сборщик отправляет снимок при запуске и каждые пять минут. После пробуждения Mac опрос возобновляется. Настройки с токеном находятся в `~/Library/Application Support/Human4AI/DailyAgenda/settings.json`. Итог последнего запуска виден в Console по подсистеме `space.paulislava.human4ai.daily-agenda`.
+LaunchAgent держит сборщик запущенным после входа в macOS. Сборщик отправляет снимок при запуске и каждые пять минут. Чтобы обновить план дня перед показом, Human4AI отправляет запрос по WebSocket на `GET /api/daily-agenda/live`. Сборщик сразу считывает данные EventKit и передаёт свежий снимок через `PUT /api/daily-agenda/snapshot` с идентификатором запроса в заголовке `X-Daily-Agenda-Refresh`. Сборщик восстанавливает WebSocket после разрыва и отдельно опрашивает очередь завершения напоминаний каждые три секунды. Настройки с токеном находятся в `~/Library/Application Support/Human4AI/DailyAgenda/settings.json`. Итог последнего запуска виден в Console по подсистеме `space.paulislava.human4ai.daily-agenda`.
 
 ## Проверка
 

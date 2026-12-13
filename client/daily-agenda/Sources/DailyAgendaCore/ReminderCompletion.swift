@@ -52,7 +52,7 @@ public final class ReminderCompletionPoller {
 
     public func poll(
         send: (URLRequest) async throws -> (Data, URLResponse),
-        complete: (ReminderCompletionJob) -> ReminderCompletionStatus
+        complete: (ReminderCompletionJob) async -> ReminderCompletionStatus
     ) async throws {
         let next = try agendaRequest(origin: origin, token: token, path: path + "/next")
         let (data, response) = try await send(next)
@@ -79,13 +79,18 @@ public final class ReminderCompletionPoller {
         report.httpMethod = "POST"
         report.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let result = lastResult.flatMap { $0.id == job.id ? $0.result : nil }
-            ?? Result(status: job.isExpired(at: now()) ? .failed : complete(job))
+        let result: Result
+        if let previous = lastResult, previous.id == job.id {
+            result = previous.result
+        } else {
+            let status = job.isExpired(at: now()) ? .failed : await complete(job)
+            result = Result(status: status)
+        }
         lastResult = (job.id, result)
         report.httpBody = try JSONEncoder().encode(result)
         let (_, acknowledgement) = try await send(report)
-        let code = try status(of: acknowledgement)
-        guard code == 204 else { throw AgendaUploadError.httpStatus(code) }
+        let resultCode = try status(of: acknowledgement)
+        guard resultCode == 204 else { throw AgendaUploadError.httpStatus(resultCode) }
     }
 
     private func status(of response: URLResponse) throws -> Int {

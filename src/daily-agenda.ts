@@ -173,7 +173,7 @@ export class DailyAgenda {
     this.snapshot = snapshot;
   }
 
-  accept(input: unknown) {
+  accept(input: unknown, onUpdate?: () => void) {
     const row = record(input);
     const now = this.now();
     if (!row || !time(row.collectedAt) || row.collectedAt > now + 300000 || row.collectedAt < now - 24 * hour ||
@@ -193,15 +193,16 @@ export class DailyAgenda {
         events: row.calendarAvailable === false ? previous?.events ?? [] : events as AgendaEvent[],
         reminders: reminders as AgendaReminder[], calendarAvailable,
       });
+      onUpdate?.();
     }
     return true;
   }
 
-  async renderForPresentation(reader?: (at: Date) => Promise<AgendaEvent[]>) {
+  async renderForPresentation(reader?: (at: Date) => Promise<AgendaEvent[]>, refresh?: Promise<void>) {
     if (reader) {
       const requestedAt = this.now();
       try {
-        const events = await reader(new Date(requestedAt));
+        const [events] = await Promise.all([reader(new Date(requestedAt)), refresh]);
         const day = dateAt(this.now());
         if (day === dateAt(requestedAt)) {
           const snapshot = this.snapshot?.date === day ? this.snapshot : undefined;
@@ -213,6 +214,7 @@ export class DailyAgenda {
         // Cloud failures preserve the independently collected Mac snapshot.
       }
     }
+    await refresh;
     const snapshot = this.currentSnapshot();
     return snapshot && this.present(snapshot, snapshot.collectedAt);
   }
@@ -259,11 +261,11 @@ export class DailyAgenda {
     const today = items.today.filter(shown).map(item => agendaRow(item, snapshot.date)).join('');
     const overdue = items.overdue.filter(shown).map(item => agendaRow(item, snapshot.date, true)).join('');
     const sync = remindersAt === undefined ? '' :
-      `<span class="sync" aria-label="Последняя синхронизация напоминаний"><span aria-hidden="true">⟳</span> <time datetime="${new Date(remindersAt).toISOString()}">${dateLabel(dateAt(remindersAt), snapshot.date)}, ${clock.format(remindersAt)}</time></span>`;
+      `<span class="sync" aria-label="Последняя синхронизация напоминаний"><span class="sync-icon" aria-hidden="true">⟳</span> <time datetime="${new Date(remindersAt).toISOString()}">${dateLabel(dateAt(remindersAt), snapshot.date)}, ${clock.format(remindersAt)}</time></span>`;
     return `<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>План дня</title>
     <style>body{background:#131923;color:#f5f7fa;font:clamp(16px,2.1vw,26px)/1.4 system-ui;padding:clamp(1rem,4vw,3rem);margin:auto}main{max-width:62rem;margin-inline:auto}
     header{display:flex;align-items:baseline;justify-content:space-between;gap:.65em 1.5em;flex-wrap:wrap}
-    h1{margin:0}h2{font-size:1.08em;margin:1.4em 0 .35em}p,.time,.sync{color:#b6c1d5}.sync{margin-left:auto;white-space:nowrap;font-size:.72em;font-variant-numeric:tabular-nums}
+    h1{margin:0}h2{font-size:1.08em;margin:1.4em 0 .35em}p,.time,.sync{color:#b6c1d5}.sync{margin-left:auto;white-space:nowrap;font-size:.72em;font-variant-numeric:tabular-nums}.sync[data-mac-connected="true"] .sync-icon{color:#9ee9b0}
     ul{padding:0;margin:0;list-style:none}li{display:grid;grid-template-columns:2em minmax(7em,auto) minmax(0,1fr);align-items:center;gap:.65em;padding:.5em 0;border-bottom:1px solid #45536a}
     .source{display:grid;place-items:center;width:2em;height:2em;border-radius:.55em;font-size:.82em;background:#233b56}
     .source.reminder{background:#463821;color:#ffd88a;font-weight:700;font-variant-numeric:tabular-nums}.time{font-variant-numeric:tabular-nums;font-size:.83em}strong{overflow-wrap:anywhere}
@@ -309,11 +311,22 @@ function agendaLiveScript(nonce: string, revision: string) {
         ws.onopen = () => { if (!document.hidden && socket === ws) ws.send(${JSON.stringify('ready:' + revision)}); };
         ws.onmessage = event => {
           const message = JSON.parse(event.data);
-          if (message.type === 'agenda-reminders' && Array.isArray(message.removed)) message.removed.forEach(remove);
+          if (message.type !== 'agenda-reminders') return;
+          if (Array.isArray(message.removed)) message.removed.forEach(remove);
+          const sync = document.querySelector('.sync');
+          if (sync) {
+            sync.dataset.macConnected = String(message.macConnected === true);
+            sync.title = message.macConnected ? 'Mac на связи' : 'Mac не подключён';
+          }
         };
         ws.onclose = event => {
           if (socket !== ws) return;
           socket = undefined;
+          const sync = document.querySelector('.sync');
+          if (sync) {
+            sync.dataset.macConnected = 'false';
+            sync.title = 'Связь с Human4AI потеряна';
+          }
           if (event.code !== 1008 && !document.hidden) retry = setTimeout(connect, 2000);
         };
       }

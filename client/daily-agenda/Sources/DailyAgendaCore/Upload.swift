@@ -6,10 +6,11 @@ public enum AgendaUploadError: Error {
     case invalidResponse
 }
 
-public func agendaUploadRequest(origin: URL, token: String, snapshot: AgendaSnapshot) throws -> URLRequest {
+public func agendaUploadRequest(origin: URL, token: String, snapshot: AgendaSnapshot, refresh: AgendaRefresh? = nil) throws -> URLRequest {
     var request = try agendaRequest(origin: origin, token: token, path: "/api/daily-agenda/snapshot")
     request.httpMethod = "PUT"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    if let refresh { request.setValue(refresh.id, forHTTPHeaderField: "X-Daily-Agenda-Refresh") }
     request.httpBody = try JSONEncoder().encode(snapshot)
     return request
 }

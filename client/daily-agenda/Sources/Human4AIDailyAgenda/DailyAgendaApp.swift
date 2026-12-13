@@ -36,7 +36,7 @@ struct DailyAgendaApp {
             print("Reminders: \(EventKitAgenda.hasAccess(to: .reminder) ? "allowed" : "unavailable")")
         case let arguments where arguments.count == 2 && arguments[0] == "--collect":
             let settings = readSettings(at: arguments[1])
-            let session = makeSession()
+            let session = makeSession(resourceTimeout: 20)
             if let code = await collect(with: settings, session: session) { exit(code) }
         case let arguments where arguments.count == 2 && arguments[0] == "--watch":
             await watch(with: readSettings(at: arguments[1]))
@@ -66,31 +66,133 @@ struct DailyAgendaApp {
         }
     }
 
-    private static func makeSession() -> URLSession {
+    private static func makeSession(resourceTimeout: TimeInterval) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForResource = 20
+        config.timeoutIntervalForResource = resourceTimeout
         config.urlCache = nil
         return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
     }
 
+    private enum WatchEvent {
+        case periodic
+        case refresh
+        case complete(ReminderCompletionJob, CheckedContinuation<ReminderCompletionStatus, Never>)
+    }
+
     private static func watch(with settings: Settings) async {
-        let session = makeSession()
+        let session = makeSession(resourceTimeout: 20)
         defer { session.invalidateAndCancel() }
 
+        let (events, enqueue) = AsyncStream<WatchEvent>.makeStream()
+        var pendingRefresh: AgendaRefresh?
+        let live = Task {
+            await listenForRefreshes(with: settings) { refresh in
+                let shouldWake = pendingRefresh == nil
+                pendingRefresh = refresh
+                if shouldWake { enqueue.yield(.refresh) }
+            }
+        }
+        let periodic = Task {
+            while !Task.isCancelled {
+                enqueue.yield(.periodic)
+                try? await Task.sleep(for: .seconds(300))
+            }
+        }
+        let completions = Task {
+            await pollCompletions(with: settings, session: session) { job in
+                await withCheckedContinuation { continuation in
+                    if case .terminated = enqueue.yield(.complete(job, continuation)) {
+                        continuation.resume(returning: .failed)
+                    }
+                }
+            }
+        }
+        defer {
+            live.cancel()
+            periodic.cancel()
+            completions.cancel()
+            enqueue.finish()
+        }
+
+        // Reads, uploads and reminder mutations share one consumer, including across EventKit awaits.
+        for await event in events {
+            switch event {
+            case .periodic:
+                _ = await collect(with: settings, session: session)
+            case .refresh:
+                guard let refresh = pendingRefresh else { continue }
+                pendingRefresh = nil
+                _ = await collect(with: settings, session: session, refresh: refresh)
+            case let .complete(job, continuation):
+                continuation.resume(returning: completeReminder(job, with: settings))
+            }
+        }
+    }
+
+    private static func listenForRefreshes(with settings: Settings, onRefresh: (AgendaRefresh) -> Void) async {
+        guard let request = try? agendaLiveRequest(origin: settings.origin, token: settings.token) else {
+            logger.error("Invalid Daily Agenda live settings")
+            return
+        }
+        // A dedicated session allows the socket to stay open while the collector is idle.
+        let session = makeSession(resourceTimeout: 7 * 24 * 60 * 60)
+        defer { session.invalidateAndCancel() }
+        var reconnectDelay = Duration.seconds(1)
+        while !Task.isCancelled {
+            let socket = session.webSocketTask(with: request)
+            socket.maximumMessageSize = 1024
+            socket.resume()
+            let heartbeat = Task { await LiveHeartbeat().run(for: socket) }
+            do {
+                while !Task.isCancelled {
+                    let message = try await socket.receive()
+                    reconnectDelay = .seconds(1)
+                    if let refresh = AgendaRefresh(message: message) { onRefresh(refresh) }
+                }
+            } catch {
+                // Connection loss or a rejected handshake will be retried.
+            }
+            heartbeat.cancel()
+            socket.cancel(with: .goingAway, reason: nil)
+            try? await Task.sleep(for: reconnectDelay)
+            reconnectDelay = min(reconnectDelay * 2, .seconds(8))
+        }
+    }
+
+    private final class LiveHeartbeat {
+        private var awaitingPong = false
+
+        func run(for socket: URLSessionWebSocketTask) async {
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(10))
+                } catch {
+                    return
+                }
+                // A half-open socket may keep receive() waiting after the Mac rejoins the network.
+                if awaitingPong {
+                    socket.cancel(with: .goingAway, reason: nil)
+                    return
+                }
+                awaitingPong = true
+                socket.sendPing { error in
+                    if error == nil {
+                        Task { @MainActor in self.awaitingPong = false }
+                    }
+                }
+            }
+        }
+    }
+
+    private static func pollCompletions(
+        with settings: Settings, session: URLSession,
+        complete: (ReminderCompletionJob) async -> ReminderCompletionStatus
+    ) async {
         let poller = ReminderCompletionPoller(origin: settings.origin, token: settings.token)
-        var nextCollection = Date.distantPast
         var pollingFailed = false
         while !Task.isCancelled {
             do {
-                try await poller.poll(send: { try await session.data(for: $0) }, complete: { job in
-                    do {
-                        let source = EventKitAgenda(sourceNames: settings.sourceNames ?? ["iCloud"])
-                        return try source.completeReminder(job)
-                    } catch {
-                        logger.error("Could not complete a reminder in EventKit")
-                        return .failed
-                    }
-                })
+                try await poller.poll(send: { try await session.data(for: $0) }, complete: complete)
                 pollingFailed = false
             } catch {
                 if !pollingFailed {
@@ -98,16 +200,21 @@ struct DailyAgendaApp {
                     pollingFailed = true
                 }
             }
-
-            if Date() >= nextCollection {
-                nextCollection = Date().addingTimeInterval(300)
-                _ = await collect(with: settings, session: session)
-            }
             try? await Task.sleep(for: .seconds(3))
         }
     }
 
-    private static func collect(with settings: Settings, session: URLSession) async -> Int32? {
+    private static func completeReminder(_ job: ReminderCompletionJob, with settings: Settings) -> ReminderCompletionStatus {
+        do {
+            let source = EventKitAgenda(sourceNames: settings.sourceNames ?? ["iCloud"])
+            return try source.completeReminder(job)
+        } catch {
+            logger.error("Could not complete a reminder in EventKit")
+            return .failed
+        }
+    }
+
+    private static func collect(with settings: Settings, session: URLSession, refresh: AgendaRefresh? = nil) async -> Int32? {
         let watchdog = Task {
             try? await Task.sleep(for: .seconds(45))
             guard !Task.isCancelled else { return }
@@ -118,7 +225,7 @@ struct DailyAgendaApp {
         do {
             let source = EventKitAgenda(sourceNames: settings.sourceNames ?? ["iCloud"])
             try await collectAgenda(at: Date(), read: source.read) { snapshot in
-                try await upload(snapshot, with: settings, session: session)
+                try await upload(snapshot, with: settings, session: session, refresh: refresh)
             }
             return nil
         } catch AgendaReadError.accessUnavailable {
@@ -136,8 +243,8 @@ struct DailyAgendaApp {
         }
     }
 
-    private static func upload(_ snapshot: AgendaSnapshot, with settings: Settings, session: URLSession) async throws {
-        let request = try agendaUploadRequest(origin: settings.origin, token: settings.token, snapshot: snapshot)
+    private static func upload(_ snapshot: AgendaSnapshot, with settings: Settings, session: URLSession, refresh: AgendaRefresh?) async throws {
+        let request = try agendaUploadRequest(origin: settings.origin, token: settings.token, snapshot: snapshot, refresh: refresh)
         let (_, response) = try await session.data(for: request)
         guard let status = (response as? HTTPURLResponse)?.statusCode else { throw AgendaUploadError.invalidResponse }
         guard (200..<300).contains(status) else { throw AgendaUploadError.httpStatus(status) }

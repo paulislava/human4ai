@@ -8,6 +8,9 @@ import { agendaExpiresAt, AgendaEvent, DailyAgenda, ReminderReference, sameRemin
 
 const hour = 3600000;
 const day = 24 * hour;
+const agendaRefreshHeader = 'X-Daily-Agenda-Refresh';
+const agendaRefreshWait = 4500;
+const agendaHeartbeatInterval = 10000;
 const reminderStartWindow = 2 * 60000;
 const reminderResultGrace = 15 * 60000;
 const labels: Record<string, string> = {
@@ -60,7 +63,10 @@ type ReminderJob = {
 const token = () => randomBytes(32).toString('hex');
 const digest = (value: string) => createHash('sha256').update(value).digest();
 function authorized(req: Request, secret?: string): boolean {
-  const match = /^Bearer (\S+)$/i.exec(req.header('authorization') ?? '');
+  return matchesBearer(req.header('authorization'), secret);
+}
+function matchesBearer(authorization: string | undefined, secret?: string): boolean {
+  const match = /^Bearer (\S+)$/i.exec(authorization ?? '');
   return Boolean(secret && match && timingSafeEqual(digest(match[1]), digest(secret)));
 }
 function safeText(value: unknown, limit: number): string | undefined {
@@ -151,6 +157,28 @@ export function createCodexStatus(
   prune.run(now() - day);
   const presentations = new Map<string, Presentation>();
   const reminderJobs = new Map<string, ReminderJob>();
+  const agendaLive = new WebSocketServer({ noServer: true, maxPayload: 1024 });
+  let agendaClient: { socket: WebSocket; alive: boolean } | undefined;
+  let agendaRefresh: { id: string; ready: Promise<void>; finish: () => void } | undefined;
+  const agendaConnected = () => agendaClient?.socket.readyState === WebSocket.OPEN;
+  function refreshAgenda() {
+    if (!agendaConnected()) return;
+    if (!agendaRefresh) {
+      const id = token();
+      let finish!: () => void;
+      const ready = new Promise<void>(resolve => {
+        const timer = setTimeout(() => finish(), agendaRefreshWait);
+        finish = () => {
+          clearTimeout(timer);
+          agendaRefresh = undefined;
+          resolve();
+        };
+      });
+      agendaRefresh = { id, ready, finish };
+      agendaClient!.socket.send(JSON.stringify({ refresh: id }));
+    }
+    return agendaRefresh.ready;
+  }
   const requests = new Map<string, { at: number; action: string; result: object }>();
   const tickets = new Map<string, { target: string; id: string; expires: number }>();
   const cookies = new Map<string, { target: string; id: string; expires: number }>();
@@ -377,7 +405,7 @@ export function createCodexStatus(
     return digest(JSON.stringify({ sources: report.sources, sessions: report.sessions.map(item => item.id) })).toString('hex');
   }
   function agendaMessage(presentation: Presentation) {
-    return JSON.stringify({ type: 'agenda-reminders', removed: [...presentation.dailyAgenda!.removed] });
+    return JSON.stringify({ type: 'agenda-reminders', removed: [...presentation.dailyAgenda!.removed], macConnected: agendaConnected() });
   }
   function broadcast() {
     let current: string | undefined;
@@ -394,8 +422,45 @@ export function createCodexStatus(
       socket.send(presentation.dailyAgenda ? next : JSON.stringify({ type: 'update', version: next }));
     }
   }
+  function trackAgendaClient(socket: WebSocket) {
+    const previous = agendaClient;
+    const client = { socket, alive: true };
+    agendaClient = client;
+    previous?.socket.terminate();
+    socket.on('close', () => {
+      if (agendaClient !== client) return;
+      agendaClient = undefined;
+      agendaRefresh?.finish();
+      broadcast();
+    });
+    socket.on('pong', () => { client.alive = true; });
+    socket.on('message', () => socket.close(1008, 'unexpected message'));
+    socket.on('error', () => socket.terminate());
+    if (agendaRefresh) socket.send(JSON.stringify({ refresh: agendaRefresh.id }));
+    broadcast();
+  }
+
+  const agendaHeartbeat = setInterval(() => {
+    if (!agendaClient) return;
+    if (!agendaClient.alive) agendaClient.socket.terminate();
+    else {
+      agendaClient.alive = false;
+      agendaClient.socket.ping();
+    }
+  }, agendaHeartbeatInterval);
+  agendaHeartbeat.unref();
+
   function attach(server: Server) {
     server.on('upgrade', (req, socket, head) => {
+      if (req.url === '/api/daily-agenda/live') {
+        if (matchesBearer(req.headers.authorization, options.agendaToken)) {
+          agendaLive.handleUpgrade(req, socket, head, trackAgendaClient);
+        } else {
+          socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+        }
+        return;
+      }
       if (req.url !== '/dashboard/codex/live') return;
       const presentation = livePresentation(req);
       if (req.headers.origin !== publicOrigin.origin || !presentation || liveSessions.size >= 64) {
@@ -485,9 +550,16 @@ export function createCodexStatus(
     return revision;
   }
 
+  router.get('/api/daily-agenda/live', (req, res) => {
+    if (!authorized(req, options.readToken) && !authorized(req, options.agendaToken)) return res.sendStatus(401);
+    return res.json({ connected: agendaConnected() });
+  });
+
   router.put('/api/daily-agenda/snapshot', (req, res) => {
     if (!authorized(req, options.agendaToken)) return res.sendStatus(401);
-    return res.sendStatus(agenda.accept(req.body) ? 204 : 400);
+    return res.sendStatus(agenda.accept(req.body, () => {
+      if (agendaRefresh && req.header(agendaRefreshHeader) === agendaRefresh.id) agendaRefresh.finish();
+    }) ? 204 : 400);
   });
 
   router.post('/api/codex/presentations/:target/daily-agenda', async (req, res) => {
@@ -495,7 +567,7 @@ export function createCodexStatus(
     const screen = Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
     if (!screen || !authorized(req, screen.token)) return res.sendStatus(401);
     const before = revisions.get(target);
-    const daily = await agenda.renderForPresentation(options.readCalendar);
+    const daily = await agenda.renderForPresentation(options.readCalendar, refreshAgenda());
     if (!daily) return res.status(404).json({ error: 'daily_agenda_unavailable' });
     if (before !== revisions.get(target)) return res.status(409).json({ error: 'presentation_changed' });
     retirePlan(target);
@@ -708,6 +780,12 @@ export function createCodexStatus(
   router.get('/mcp/codex-status', (_req, res) => res.sendStatus(405));
 
   function close() {
+    agendaRefresh?.finish();
+    clearInterval(agendaHeartbeat);
+    const client = agendaClient;
+    agendaClient = undefined;
+    client?.socket.terminate();
+    agendaLive.close();
     clearInterval(liveCheck);
     for (const ws of liveSessions.keys()) ws.terminate();
     live.close();

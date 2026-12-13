@@ -278,7 +278,7 @@ it('resolves the number in the viewed agenda and removes it only after the Mac c
     const ready = nextMessage();
     await new Promise<void>(resolve => socket!.once('open', resolve));
     socket.send('ready:' + opened.presentationId);
-    expect(await ready).toEqual({ type: 'agenda-reminders', removed: [] });
+    expect(await ready).toEqual({ type: 'agenda-reminders', removed: [], macConnected: false });
     expect((await complete(3)).status).toBe(404);
     expect((await complete(1)).status).toBe(202);
     expect((await complete(1)).status).toBe(202);
@@ -294,7 +294,7 @@ it('resolves the number in the viewed agenda and removes it only after the Mac c
     now = job.expiresAt + 1;
     const update = nextMessage();
     expect((await req(queue + '/' + job.id + '/result', 'agenda', 'POST', { status: 'completed' })).status).toBe(204);
-    expect(await update).toEqual({ type: 'agenda-reminders', removed: [1] });
+    expect(await update).toEqual({ type: 'agenda-reminders', removed: [1], macConnected: false });
     expect((await req(queue + '/' + job.id + '/result', 'agenda', 'POST', { status: 'completed' })).status).toBe(204);
     expect((await req(queue + '/next', 'agenda')).status).toBe(204);
     expect(await dashboard()).not.toContain('First reminder');
@@ -311,3 +311,78 @@ it('resolves the number in the viewed agenda and removes it only after the Mac c
     db.close();
   }
 });
+
+it('reads connection status and refreshes the agenda over the authenticated Mac socket', async () => {
+  const WebSocket = (await import('ws')).default;
+  const db = new Database(':memory:');
+  let now = Date.parse('2026-12-13T08:00:00Z');
+  const status = createCodexStatus(db, { ...opts, agendaToken: 'agenda', readCalendar: async () => [] }, () => now);
+  const server = express().use(express.json()).use(status.router).listen(0, '127.0.0.1');
+  status.attach(server);
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const request = (path: string, key = '', method = 'GET', body?: unknown, headers = {}) => fetch(base + path, {
+    method, redirect: 'manual', headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json', ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const start = () => request('/api/codex/presentations/living-room/daily-agenda', 'living', 'POST');
+  const snapshot = (title: string, refresh?: string) => request('/api/daily-agenda/snapshot', 'agenda', 'PUT', {
+    collectedAt: now, date: '2026-12-13', events: [], reminders: [{ title, dueAt: null, overdue: false }],
+  }, refresh ? { 'x-daily-agenda-refresh': refresh } : {});
+  const live = '/api/daily-agenda/live';
+  const connect = (key: string) => new WebSocket(base.replace('http:', 'ws:') + live, {
+    headers: { Authorization: 'Bearer ' + key },
+  });
+  const dashboard = async () => {
+    const cmd = await (await request('/api/codex/presentations/living-room/station-command', 'living')).json();
+    const ticket = new URL(cmd.url);
+    const redirect = await request(ticket.pathname + ticket.search);
+    return request('/dashboard/codex', '', 'GET', undefined, { cookie: redirect.headers.get('set-cookie')!.split(';')[0] });
+  };
+  let mac: InstanceType<typeof WebSocket> | undefined;
+  try {
+    expect((await request(live, 'living')).status).toBe(401);
+    expect(await (await request(live, 'reader')).json()).toEqual({ connected: false });
+    const rejected = connect('living');
+    await expect(new Promise((resolve, reject) => {
+      rejected.once('open', resolve);
+      rejected.once('error', reject);
+    })).rejects.toThrow();
+    expect((await snapshot('Cached reminder')).status).toBe(204);
+    expect((await start()).status).toBe(200);
+    expect(await (await dashboard()).text()).toContain('Cached reminder');
+    mac = connect('agenda');
+    await new Promise<void>((resolve, reject) => { mac!.once('open', resolve); mac!.once('error', reject); });
+    expect(await (await request(live, 'reader')).json()).toEqual({ connected: true });
+    const command = new Promise<{ refresh: string }>(resolve => mac!.once('message', data => resolve(JSON.parse(data.toString()))));
+    let prepared = false;
+    const preparing = start().then(response => { prepared = true; return response; });
+    const { refresh } = await command;
+    expect(refresh).toMatch(/^[a-f0-9]{64}$/);
+    expect((await snapshot('Unchanged timestamp', refresh)).status).toBe(204);
+    expect(prepared).toBe(false);
+    now += 1;
+    expect((await snapshot('Fresh reminder', refresh)).status).toBe(204);
+    expect((await preparing).status).toBe(200);
+    expect(await (await dashboard()).text()).toContain('Fresh reminder');
+    const secondCommand = new Promise<void>(resolve => mac!.once('message', () => resolve()));
+    const interrupted = start();
+    await secondCommand;
+    const closed = new Promise<void>(resolve => mac!.once('close', () => resolve()));
+    mac.close();
+    await closed;
+    expect((await interrupted).status).toBe(200);
+    expect(await (await request(live, 'reader')).json()).toEqual({ connected: false });
+    expect(await (await dashboard()).text()).toContain('Fresh reminder');
+    mac = connect('agenda');
+    await new Promise<void>((resolve, reject) => { mac!.once('open', resolve); mac!.once('error', reject); });
+    const waiting = start();
+    expect((await waiting).status).toBe(200);
+    expect(await (await dashboard()).text()).toContain('Fresh reminder');
+  } finally {
+    mac?.terminate();
+    status.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    db.close();
+  }
+}, 8500);
