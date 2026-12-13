@@ -186,9 +186,9 @@ test('Yandex account linking requires a one-use pairing code and refresh and unl
 test('managed enrollment keeps the existing device and its state when configuration is unchanged', async () => {
   expect(typeof createManagedSmartHomeRegistry).toBe('function');
   const registry = createManagedSmartHomeRegistry({ encryptionKey: Buffer.alloc(32, 57) }, db);
-  const device = { key: 'enrolled-node:office', name: 'Статус', room: 'Кабинет', endpoint: { url: endpoint, method: 'GET' as const } };
+  const device = { key: 'example-display', name: 'Демонстрация', room: 'Лаборатория', endpoint: { url: endpoint, method: 'GET' as const } };
   const added = registry.upsert(device);
-  expect(added).toMatchObject({ name: 'Статус', room: 'Кабинет', on: false });
+  expect(added).toMatchObject({ name: 'Демонстрация', room: 'Лаборатория', on: false });
   expect((await tool('set_state', { id: added.id, on: true })).isError).toBe(true);
   expect(outbound).not.toHaveBeenCalled();
   const store = new SmartHomeStore(db, Buffer.alloc(32, 57), false);

@@ -1,0 +1,167 @@
+import Foundation
+
+public struct EventInput: Sendable {
+    let title: String
+    let start: Date
+    let end: Date
+    let allDay: Bool
+
+    public init(title: String, start: Date, end: Date, allDay: Bool) {
+        self.title = title
+        self.start = start
+        self.end = end
+        self.allDay = allDay
+    }
+}
+
+public struct ReminderInput: Sendable {
+    let title: String
+    let due: DateComponents?
+    let completed: Bool
+
+    public init(title: String, due: DateComponents?, completed: Bool) {
+        self.title = title
+        self.due = due
+        self.completed = completed
+    }
+}
+
+public struct AgendaRecords: Sendable {
+    let events: [EventInput]
+    let reminders: [ReminderInput]
+
+    public init(events: [EventInput], reminders: [ReminderInput]) {
+        self.events = events
+        self.reminders = reminders
+    }
+}
+
+public struct AgendaSnapshot: Encodable, Sendable {
+    public struct Event: Encodable, Sendable {
+        public let title: String
+        public let startAt: Int64
+        public let endAt: Int64
+        public let allDay: Bool
+    }
+
+    public struct Reminder: Encodable, Sendable {
+        public let title: String
+        public let dueAt: Int64?
+        public let overdue: Bool
+
+        private enum CodingKeys: String, CodingKey {
+            case title, dueAt, overdue
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            var values = encoder.container(keyedBy: CodingKeys.self)
+            try values.encode(title, forKey: .title)
+            try values.encode(dueAt, forKey: .dueAt)
+            try values.encode(overdue, forKey: .overdue)
+        }
+    }
+
+    public let collectedAt: Int64
+    public let date: String
+    public let events: [Event]
+    public let reminders: [Reminder]
+}
+
+public enum AgendaReadError: Error, Equatable {
+    case accessUnavailable
+    case iCloudSourceUnavailable
+    case readFailed
+}
+
+public struct AgendaDay: Sendable {
+    private static let calendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Yekaterinburg")!
+        return calendar
+    }()
+
+    public let start: Date
+    public let end: Date
+    private let now: Date
+
+    public init(at now: Date) {
+        self.now = now
+        self.start = Self.calendar.startOfDay(for: now)
+        self.end = Self.calendar.date(byAdding: .day, value: 1, to: start)!
+    }
+
+    public func floatingDate(_ date: Date, in timeZone: TimeZone) -> Date? {
+        var original = Self.calendar
+        original.timeZone = timeZone
+        let wallDate = original.dateComponents([.year, .month, .day], from: date)
+        return Self.calendar.date(from: wallDate)
+    }
+
+    public func snapshot(from records: AgendaRecords) -> AgendaSnapshot {
+        let date = Self.calendar.dateComponents([.year, .month, .day], from: start)
+        let label = String(format: "%04d-%02d-%02d", date.year!, date.month!, date.day!)
+        let events = records.events.compactMap(event).sorted {
+            ($0.startAt, $0.endAt, $0.title) < ($1.startAt, $1.endAt, $1.title)
+        }
+        let reminders = records.reminders.compactMap(reminder).sorted {
+            return ($0.output.overdue ? 0 : 1, $0.date, $0.output.title) <
+                ($1.output.overdue ? 0 : 1, $1.date, $1.output.title)
+        }.map(\.output)
+        return AgendaSnapshot(
+            collectedAt: milliseconds(now), date: label,
+            events: Array(events.prefix(200)), reminders: Array(reminders.prefix(200))
+        )
+    }
+
+    private func event(_ input: EventInput) -> AgendaSnapshot.Event? {
+        guard input.end >= input.start, input.start < end,
+              input.end > start || input.start == start,
+              let title = displayTitle(input.title) else { return nil }
+        return AgendaSnapshot.Event(
+            title: title, startAt: milliseconds(input.start), endAt: milliseconds(input.end), allDay: input.allDay
+        )
+    }
+
+    private func reminder(_ input: ReminderInput) -> (date: Date, output: AgendaSnapshot.Reminder)? {
+        guard !input.completed, let due = input.due,
+              let year = due.year, let month = due.month, let day = due.day,
+              let title = displayTitle(input.title) else { return nil }
+        let hasTime = due.hour != nil || due.minute != nil || due.second != nil
+        let timeZone = hasTime ? due.timeZone ?? Self.calendar.timeZone : Self.calendar.timeZone
+        let components = DateComponents(
+            timeZone: timeZone, year: year, month: month, day: day,
+            hour: due.hour, minute: due.minute, second: due.second
+        )
+        guard components.isValidDate(in: Self.calendar),
+              let date = Self.calendar.date(from: components), date < end else { return nil }
+        let overdue = hasTime ? date < now : date < start
+        return (date, AgendaSnapshot.Reminder(
+            title: title, dueAt: hasTime ? milliseconds(date) : nil, overdue: overdue
+        ))
+    }
+}
+
+public func iCloudSourceAllowed(title: String, isCalDAV: Bool, allowedNames: [String]) -> Bool {
+    isCalDAV && allowedNames.contains(title)
+}
+
+@MainActor
+public func collectAgenda(
+    at time: Date,
+    read: (AgendaDay) async throws -> AgendaRecords,
+    send: (AgendaSnapshot) async throws -> Void
+) async throws {
+    let day = AgendaDay(at: time)
+    let records = try await read(day)
+    try await send(day.snapshot(from: records))
+}
+
+private func displayTitle(_ input: String) -> String? {
+    let title = input.components(separatedBy: .controlCharacters).joined(separator: " ")
+        .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    return title.isEmpty ? nil : String(title.prefix(160))
+}
+
+private func milliseconds(_ date: Date) -> Int64 {
+    Int64((date.timeIntervalSince1970 * 1000).rounded(.towardZero))
+}

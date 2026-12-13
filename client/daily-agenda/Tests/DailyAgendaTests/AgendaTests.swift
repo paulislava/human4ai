@@ -1,0 +1,94 @@
+import Foundation
+import Testing
+
+import DailyAgendaCore
+
+private func instant(_ text: String) -> Date {
+    ISO8601DateFormatter().date(from: text)!
+}
+
+@Test func `selects events overlapping today in Yekaterinburg`() throws {
+    let now = instant("2026-12-12T20:00:00Z")
+    let day = AgendaDay(at: now)
+    func event(_ title: String, _ start: String, _ end: String, allDay: Bool = false) -> EventInput {
+        EventInput(title: title, start: instant(start), end: instant(end), allDay: allDay)
+    }
+    let records = AgendaRecords(events: [
+        event("Завтра", "2026-12-13T19:00:00Z", "2026-12-13T20:00:00Z"),
+        event("Весь день", "2026-12-12T19:00:00Z", "2026-12-13T19:00:00Z", allDay: true),
+        event("Ночью", "2026-12-12T18:00:00Z", "2026-12-12T20:15:00Z"),
+        event("До полуночи", "2026-12-12T18:00:00Z", "2026-12-12T19:00:00Z"),
+        event("Без длительности", "2026-12-13T11:00:00Z", "2026-12-13T11:00:00Z"),
+    ], reminders: [])
+    let snapshot = day.snapshot(from: records)
+    #expect(snapshot.date == "2026-12-13")
+    #expect(snapshot.collectedAt == 1_797_105_600_000)
+    #expect(snapshot.events.map(\.title) == ["Ночью", "Весь день", "Без длительности"])
+    #expect(snapshot.events.map(\.allDay) == [false, true, false])
+}
+
+@Test func `includes incomplete reminders due today and overdue and retains whether time was specified`() throws {
+    let day = AgendaDay(at: instant("2026-12-13T08:00:00Z"))
+    func reminder(_ title: String, _ day: Int?, _ hour: Int? = nil, complete: Bool = false) -> ReminderInput {
+        let components = day.map { DateComponents(year: 2026, month: 12, day: $0, hour: hour) }
+        return ReminderInput(title: title, due: components, completed: complete)
+    }
+    let snapshot = day.snapshot(from: AgendaRecords(events: [], reminders: [
+        reminder("Завтра", 14, 10),
+        reminder("Сегодня в 14", 13, 14),
+        reminder("Вчера", 12),
+        reminder("Сегодня, время не указано", 13),
+        reminder("Сегодня, 11 прошло", 13, 11),
+        reminder("Без срока", nil),
+        reminder("Выполнено", 12, 10, complete: true),
+    ]))
+    #expect(snapshot.reminders.map(\.title) == [
+        "Вчера", "Сегодня, 11 прошло", "Сегодня, время не указано", "Сегодня в 14",
+    ])
+    #expect(snapshot.reminders.map(\.overdue) == [true, true, false, false])
+    #expect(snapshot.reminders.map(\.dueAt) == [
+        nil, 1_797_141_600_000, nil, 1_797_152_400_000,
+    ])
+    let json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)) as? [String: Any])
+    let reminders = try #require(json["reminders"] as? [[String: Any]])
+    #expect(reminders[0]["dueAt"] is NSNull)
+    #expect(Set(reminders[0].keys) == Set(["title", "dueAt", "overdue"]))
+}
+
+@Test func `matches only the explicitly named iCloud type of account`() {
+    let names = ["iCloud"]
+    #expect(iCloudSourceAllowed(title: "iCloud", isCalDAV: true, allowedNames: names))
+    #expect(!iCloudSourceAllowed(title: "Google", isCalDAV: true, allowedNames: names))
+    #expect(!iCloudSourceAllowed(title: "iCloud", isCalDAV: false, allowedNames: names))
+    #expect(!iCloudSourceAllowed(title: "iCloud личный", isCalDAV: true, allowedNames: names))
+}
+
+@Test @MainActor func `access failure leaves the previous server snapshot alone`() async {
+    var sent = false
+    do {
+        try await collectAgenda(at: instant("2026-12-13T08:00:00Z"), read: { _ in
+            throw AgendaReadError.accessUnavailable
+        }, send: { _ in sent = true })
+        Issue.record("The access failure was lost")
+    } catch {
+        #expect(error as? AgendaReadError == .accessUnavailable)
+    }
+    #expect(!sent)
+}
+
+@Test func `uploads only the minimal snapshot to the configured origin`() throws {
+    let origin = try #require(URL(string: "https://human4ai.example/"))
+    let snapshot = AgendaDay(at: instant("2026-12-13T08:00:00Z")).snapshot(from: AgendaRecords(events: [
+        EventInput(title: "Встреча", start: instant("2026-12-13T08:00:00Z"),
+                   end: instant("2026-12-13T09:00:00Z"), allDay: false),
+    ], reminders: []))
+    let request = try agendaUploadRequest(origin: origin, token: "fixture-token", snapshot: snapshot)
+    #expect(request.httpMethod == "PUT")
+    #expect(request.url?.absoluteString == "https://human4ai.example/api/daily-agenda/snapshot")
+    #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-token")
+    let data = try #require(request.httpBody)
+    let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    #expect(Set(json.keys) == Set(["collectedAt", "date", "events", "reminders"]))
+    let events = try #require(json["events"] as? [[String: Any]])
+    #expect(Set(events[0].keys) == Set(["title", "startAt", "endAt", "allDay"]))
+}
