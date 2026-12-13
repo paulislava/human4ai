@@ -94,7 +94,7 @@ test('merges today by time and reads it aloud while earlier reminders stay in th
   expect(today).toMatch(/aria-label="Напоминание номер 1">1<\/span>/);
   expect(today).not.toContain('🔔');
   expect(shown.html).not.toContain('Без времени');
-  expect(shown.html).toContain('h1,h2{color:rgba(8, 8, 8, 0.56);');
+  expect(shown.html).toContain('h1,h2{color:rgba(255, 255, 255, 0.56);');
   expect(shown.html).toMatch(/body\{[^}]*padding:[^;]* 0;/);
   expect(shown.html).toContain('h1{margin:0;font-weight:700;');
   expect(shown.html).toContain('h2{font-weight:400;');
@@ -501,7 +501,7 @@ test('renders pending and failed drafts in the correct agenda sections without e
   expect(html).toContain('aria-label="Ошибка сохранения">!</span>');
   expect(html).toMatch(/\.draft-status\.failed\{[^}]*background:#e25050[^}]*clip-path:polygon\(50% 0,100% 100%,0 100%\)/);
   expect(html.split('<script')[0]).not.toMatch(/data-(?:calendar|reminder)-number=/);
-  expect(html).toContain('.sync{color:rgba(8, 8, 8, 0.56)');
+  expect(html).toContain('.sync{color:rgba(255, 255, 255, 0.56)');
   expect(html).toContain('.sync[data-mac-connected="true"] .sync-icon{color:#9ee9b0}');
 });
 
