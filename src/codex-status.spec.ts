@@ -253,6 +253,9 @@ it('resolves the number in the viewed agenda and removes it only after the Mac c
     expect((await complete(1)).status).toBe(409);
     const command = await (await req(target + '/station-command', 'living')).json();
     expect(command.kind).toBe('daily-agenda');
+    const poll = (station = target, key = 'living', signals = true) =>
+      req(station + '/station-command?after=' + (station === target ? command.revision : 'reset') +
+        (signals ? '&signals=1' : ''), key);
     const ticket = new URL(command.url);
     const cookie = (await req(ticket.pathname + ticket.search)).headers.get('set-cookie')!.split(';')[0];
     const dashboard = () => fetch(base + '/dashboard/codex', { headers: { cookie } }).then(response => response.text());
@@ -282,6 +285,7 @@ it('resolves the number in the viewed agenda and removes it only after the Mac c
     expect((await complete(3)).status).toBe(404);
     expect((await complete(1)).status).toBe(202);
     expect((await complete(1)).status).toBe(202);
+    expect((await poll()).status).toBe(204);
     expect((await req(queue + '/next', 'living')).status).toBe(401);
     let job = await (await req(queue + '/next', 'agenda')).json();
     expect(job).toMatchObject({ reminderId: 'mac-reminder-a' });
@@ -289,14 +293,22 @@ it('resolves the number in the viewed agenda and removes it only after the Mac c
     expect(await dashboard()).toContain('First reminder');
     expect((await req(queue + '/' + job.id + '/result', 'agenda', 'POST', { status: 'failed' })).status).toBe(204);
     expect(await dashboard()).toContain('First reminder');
+    expect((await poll()).status).toBe(204);
     expect((await complete(1)).status).toBe(202);
     job = await (await req(queue + '/next', 'agenda')).json();
     now = job.expiresAt + 1;
     const update = nextMessage();
     expect((await req(queue + '/' + job.id + '/result', 'agenda', 'POST', { status: 'completed' })).status).toBe(204);
     expect(await update).toEqual({ type: 'agenda-reminders', removed: [1], macConnected: false });
+    expect((await poll('/api/codex/presentations/office', 'office')).status).toBe(204);
+    expect((await poll(target, 'living', false)).status).toBe(204);
+    const signal = await poll();
+    expect(signal.status).toBe(200);
+    expect(await signal.json()).toEqual({ signal: 'reminder-completed' });
+    expect((await poll()).status).toBe(204);
     expect((await req(queue + '/' + job.id + '/result', 'agenda', 'POST', { status: 'completed' })).status).toBe(204);
     expect((await req(queue + '/next', 'agenda')).status).toBe(204);
+    expect((await poll()).status).toBe(204);
     expect(await dashboard()).not.toContain('First reminder');
     expect(await dashboard()).toMatch(/data-reminder-number="2".*Second reminder/s);
     expect((await complete(1)).status).toBe(204);

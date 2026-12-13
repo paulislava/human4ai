@@ -64,10 +64,22 @@ const dateLabel = (date: string, today: string) =>
   (date.slice(0, 4) === today.slice(0, 4) ? date.slice(5) : date).split('-').reverse().join('.');
 export const sameReminder = (a: ReminderReference, b: ReminderReference) =>
   a.reminderId === b.reminderId && a.dueDate === b.dueDate && a.dueAt === b.dueAt;
+const smallNumbers = [
+  'ноль', 'один', 'два', 'три', 'четыре', 'пять', 'шесть', 'семь', 'восемь', 'девять',
+  'десять', 'одиннадцать', 'двенадцать', 'тринадцать', 'четырнадцать', 'пятнадцать',
+  'шестнадцать', 'семнадцать', 'восемнадцать', 'девятнадцать',
+];
+const tens = ['двадцать', 'тридцать', 'сорок', 'пятьдесят'];
+function timeNumber(value: number): string {
+  if (value < smallNumbers.length) return smallNumbers[value];
+  const ones = value % 10;
+  return tens[Math.floor(value / 10) - 2] + (ones ? ' ' + smallNumbers[ones] : '');
+}
+
 function speechClock(timestamp: number): string {
-  const [hours, minutes] = clock.format(timestamp).split(':');
-  const spokenMinutes = minutes.startsWith('0') ? minutes.split('').join(' ') : minutes;
-  return `${Number(hours)} ${spokenMinutes}`;
+  const [hours, minutes] = clock.format(timestamp).split(':').map(Number);
+  const spokenMinutes = (minutes < 10 ? 'ноль ' : '') + timeNumber(minutes);
+  return `${timeNumber(hours)} ${spokenMinutes}`;
 }
 
 function timeline(snapshot: Snapshot) {
@@ -131,7 +143,7 @@ function agendaRow(item: TimelineItem, today: string, showDate = false): string 
     : `<span class="source reminder" role="img" aria-label="Напоминание номер ${item.number}">${item.number}</span>`;
   const time = showDate && item.date ? [dateLabel(item.date, today), item.time].filter(Boolean).join(' · ') : item.time;
   return `<li${number}>${source}
-  <span class="time">${time}</span><strong>${escape(item.title)}</strong></li>`;
+  <span class="time">${time}</span><span class="agenda-title">${escape(item.title)}</span></li>`;
 }
 
 export class DailyAgenda {
@@ -270,11 +282,11 @@ export class DailyAgenda {
     return `<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>План ${dateLabel(snapshot.date, snapshot.date)}</title>
     <style>body{background:#131923;color:#f5f7fa;font:clamp(16px,2.1vw,26px)/1.4 system-ui;padding:clamp(1rem,4vw,3rem);margin:auto}main{max-width:62rem;margin-inline:auto}
     header{display:flex;align-items:baseline;justify-content:space-between;gap:.65em 1.5em;flex-wrap:wrap}
-    h1,h2{color:#b6c1d5}h1{margin:0}h2{font-size:1.08em;margin:1.4em 0 .35em}p,.sync{color:#b6c1d5}.sync{margin-left:auto;white-space:nowrap;font-size:.72em;font-variant-numeric:tabular-nums}.sync[data-mac-connected="true"] .sync-icon{color:#9ee9b0}
+    h1,h2{color:#b6c1d5}h1{margin:0;font-weight:700}h2{font-weight:400;font-size:1.08em;margin:1.4em 0 .35em}p,.sync{color:#b6c1d5}.sync{margin-left:auto;white-space:nowrap;font-size:.72em;font-variant-numeric:tabular-nums}.sync[data-mac-connected="true"] .sync-icon{color:#9ee9b0}
     ul{padding:0;margin:0;list-style:none}li{display:grid;grid-template-columns:2em minmax(7em,auto) minmax(0,1fr);align-items:center;gap:.65em;padding:.5em 0;border-bottom:1px solid #45536a}
     .source{display:grid;place-items:center;width:2em;height:2em;border-radius:.55em;font-size:.82em;background:#233b56}
-    .source.reminder{background:#463821;color:#ffd88a;font-weight:700;font-variant-numeric:tabular-nums}.time{color:#fff;font-variant-numeric:tabular-nums;font-size:.83em}strong{overflow-wrap:anywhere}
-    @media(max-width:520px){li{grid-template-columns:2em minmax(0,1fr)}.source{grid-row:span 2}strong{grid-column:2}}</style>
+    .source.reminder{background:#463821;color:#ffd88a;font-variant-numeric:tabular-nums}.time{color:#fff;font-variant-numeric:tabular-nums;font-size:.83em}.agenda-title{overflow-wrap:anywhere}
+    @media(max-width:520px){li{grid-template-columns:2em minmax(0,1fr)}.source{grid-row:span 2}.agenda-title{grid-column:2}}</style>
     <header><h1>План ${dateLabel(snapshot.date, snapshot.date)}</h1>${sync}</header><main>
     ${snapshot.calendarAvailable === false ? '<p>Снимок календаря недоступен.</p>' : ''}
     ${today ? `<section aria-label="Сегодня"><ul>${today}</ul></section>` : ''}

@@ -95,11 +95,15 @@ test('merges today by time and reads it aloud while earlier reminders stay in th
   expect(today).not.toContain('🔔');
   expect(shown.html).not.toContain('Без времени');
   expect(shown.html).toContain('h1,h2{color:#b6c1d5}');
+  expect(shown.html).toContain('h1{margin:0;font-weight:700}');
+  expect(shown.html).toContain('h2{font-weight:400;');
+  expect(shown.html).not.toContain('<strong>');
+  expect(shown.html.match(/font-weight:700/g)).toEqual(['font-weight:700']);
   expect(shown.html).toContain('.time{color:#fff;');
   expect(today).not.toContain('Earlier reminder');
-  expect(overdue).toMatch(/12\.12<\/span><strong>Earlier reminder.*12\.12\.2025.*Last year.*Legacy old reminder/s);
+  expect(overdue).toMatch(/12\.12<\/span><span class="agenda-title">Earlier reminder.*12\.12\.2025.*Last year.*Legacy old reminder/s);
   expect(shown.speechChunks.join(' ')).toBe(
-    'Напоминание 1 в 11 30: Morning reminder. В 12 0 0 по календарю: Planning meeting. ' +
+    'Напоминание 1 в одиннадцать тридцать: Morning reminder. В двенадцать ноль ноль по календарю: Planning meeting. ' +
     'Напоминание 2: Untimed reminder.',
   );
 });
@@ -112,7 +116,7 @@ test('announces the end of an event carried over from the previous day', async (
     { title: 'Night shift', startAt: Date.parse('2026-12-12T18:00:00Z'), endAt: Date.parse('2026-12-13T02:00:00Z'), allDay: false },
   ]))!;
   expect(shown.html).toContain('До 07:00');
-  expect(shown.speechChunks.join(' ')).toBe('До 7 0 0 по календарю: Night shift.');
+  expect(shown.speechChunks.join(' ')).toBe('До семь ноль ноль по календарю: Night shift.');
 });
 
 
@@ -128,7 +132,7 @@ test('speaks the calendar and reminder directly with zeros pronounced separately
     ],
   });
   expect((await agenda.renderForPresentation())?.speechChunks).toEqual([
-    'В 13 0 0 по календарю: Встреча. Напоминание 1 в 16 0 0: Позвонить. ' +
-    'Напоминание 2 в 16 0 5: Забрать заказ.',
+    'В тринадцать ноль ноль по календарю: Встреча. Напоминание 1 в шестнадцать ноль ноль: Позвонить. ' +
+    'Напоминание 2 в шестнадцать ноль пять: Забрать заказ.',
   ]);
 });

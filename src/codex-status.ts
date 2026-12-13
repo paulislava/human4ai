@@ -58,7 +58,8 @@ type Presentation = {
 };
 type CompletionResult = 'completed' | 'not_found' | 'failed';
 type ReminderJob = {
-  id: string; reminder: ReminderReference; expires: number; delivered: boolean; result?: CompletionResult;
+  id: string; target: string; reminder: ReminderReference; expires: number; delivered: boolean;
+  result?: CompletionResult; soundUntil?: number;
 };
 const token = () => randomBytes(32).toString('hex');
 const digest = (value: string) => createHash('sha256').update(value).digest();
@@ -353,6 +354,16 @@ export function createCodexStatus(
     const target = req.params.target;
     const config = Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
     if (!config || !authorized(req, config.token)) return res.status(401).json({ error: 'unauthorized' });
+    if (req.query.signals === '1') {
+      const time = now();
+      for (const job of reminderJobs.values()) {
+        if (job.target === target && job.soundUntil !== undefined && job.soundUntil > time) {
+          delete job.soundUntil;
+          res.set('Cache-Control', 'no-store');
+          return res.json({ signal: 'reminder-completed' });
+        }
+      }
+    }
     return pollPresentation(target, target !== 'office', req, res, true);
   });
 
@@ -584,7 +595,7 @@ export function createCodexStatus(
   function pruneReminderJobs() {
     const time = now();
     for (const [id, job] of reminderJobs) {
-      if (job.expires + (job.delivered ? reminderResultGrace : 0) <= time) reminderJobs.delete(id);
+      if (Math.max(job.expires + (job.delivered ? reminderResultGrace : 0), job.soundUntil ?? 0) <= time) reminderJobs.delete(id);
     }
   }
 
@@ -607,7 +618,7 @@ export function createCodexStatus(
     if ([...reminderJobs.values()].some(job => !job.result && sameReminder(job.reminder, reference))) return res.sendStatus(202);
     if (reminderJobs.size >= 300) return res.sendStatus(429);
     const id = token();
-    reminderJobs.set(id, { id, reminder: reference, delivered: false, expires: now() + reminderStartWindow });
+    reminderJobs.set(id, { id, target, reminder: reference, delivered: false, expires: now() + reminderStartWindow });
     return res.sendStatus(202);
   });
 
@@ -631,6 +642,7 @@ export function createCodexStatus(
     if (job.result) return res.sendStatus(job.result === result ? 204 : 409);
     if (result === 'completed') {
       agenda.complete(job.reminder);
+      job.soundUntil = now() + 30000;
       for (const { dailyAgenda: daily } of presentations.values()) {
         if (!daily) continue;
         for (const [number, reference] of daily.numbers) if (sameReminder(reference, job.reminder)) daily.removed.add(number);
