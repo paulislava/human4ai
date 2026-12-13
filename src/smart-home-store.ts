@@ -391,4 +391,3 @@ export class SmartHomeStore {
     `).run(next, ...signature);
   }
 }
-

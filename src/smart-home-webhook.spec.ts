@@ -43,4 +43,3 @@ test('uses the checked address for the TLS connection and never follows redirect
   expect(connect).toHaveBeenCalledTimes(1);
   expect(resolveHost).toHaveBeenCalledTimes(1);
 });
-

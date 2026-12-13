@@ -207,4 +207,3 @@ export const sendWebhook: WebhookSender = async (webhook) => {
     agent.destroy();
   }
 };
-

@@ -1,7 +1,7 @@
 {
   "name": "human4ai-control",
-  "version": "0.3.0",
-  "description": "Настройка Human4AI, голосовые и Telegram-вопросы, фоновое ожидание CI.",
+  "version": "0.4.0",
+  "description": "Human4AI: вопросы и уведомления, ожидание CI, умные устройства и планы Codex.",
   "author": {
     "name": "Pavel Kondratov"
   }

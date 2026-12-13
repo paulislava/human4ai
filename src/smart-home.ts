@@ -519,4 +519,3 @@ function handleError(error: unknown, _req: Request, res: Response, next: NextFun
   const status = error instanceof InputError ? 400 : (error as { status?: number } | null)?.status;
   res.sendStatus(status === 413 || status === 400 || status === 415 ? status : 500);
 }
-

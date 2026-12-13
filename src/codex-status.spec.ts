@@ -99,6 +99,12 @@ it('registers a display and only queues an explicitly approved plan after the ex
     const dashboard = await request('/dashboard/codex', '', 'GET', undefined, { cookie });
     expect(await dashboard.text()).toContain('Do approved task');
     expect((await request(target + '/approve', 'office', 'POST', { presentationId: first })).status).toBe(409);
+    const approveInBrowser = (origin: string) => fetch(base + '/dashboard/codex/approve', {
+      method: 'POST', redirect: 'manual', headers: { cookie, origin },
+      body: new URLSearchParams({ presentationId: active }),
+    });
+    expect((await approveInBrowser('https://other.example')).status).toBe(403);
+    expect((await approveInBrowser('https://human4ai.example')).status).toBe(303);
     expect((await request(target + '/approve', 'office', 'POST', { presentationId: active })).status).toBe(204);
     expect((await request(queue, 'reader')).status).toBe(401);
     expect(await (await request(queue, 'executor')).json()).toEqual({ id: active, sessionId: prompt.sessionId, profile: 'codex', plan: prompt.plan });

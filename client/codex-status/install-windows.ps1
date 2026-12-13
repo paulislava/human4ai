@@ -25,9 +25,21 @@ if (-not $BrowserPath -or -not (Test-Path -LiteralPath $BrowserPath -PathType Le
   throw 'Install Chrome or set BrowserPath to the local Chromium executable.'
 }
 $BrowserPath = (Resolve-Path -LiteralPath $BrowserPath).ProviderPath
-$node = (Get-Command node.exe -CommandType Application).Source
-& $node -e 'require("node:sqlite")'
-if ($LASTEXITCODE -ne 0) {
+$node = $null
+foreach ($candidate in Get-Command node.exe -CommandType Application -All -ErrorAction SilentlyContinue) {
+  $path = $candidate.Source
+  if (-not [IO.Path]::IsPathRooted($path)) { continue }
+  try {
+    & $path --no-warnings -e 'require(''node:sqlite'')' 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+      $node = $path
+      break
+    }
+  } catch {
+    continue
+  }
+}
+if (-not $node) {
   throw 'Install a Node.js version with node:sqlite.'
 }
 
@@ -87,7 +99,7 @@ discoverProfiles(readSettings(process.env.HUMAN4AI_CODEX_STATUS_PENDING).profile
   }
   if (Test-Path -LiteralPath $configPath) {
     $changed = [IO.File]::ReadAllText($configPath) -cne $json
-    [IO.File]::Replace($pendingConfig, $configPath, $null)
+    [IO.File]::Replace($pendingConfig, $configPath, [System.Management.Automation.Language.NullString]::Value)
   } else {
     $changed = $true
     [IO.File]::Move($pendingConfig, $configPath)

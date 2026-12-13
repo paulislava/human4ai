@@ -281,4 +281,3 @@ test('persists notification changes and only settles the delivery revision that 
   store.unlink(family);
   expect(store.dueCallback()).toBeUndefined();
 });
-

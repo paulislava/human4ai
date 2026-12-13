@@ -1,15 +1,15 @@
 {
   "name": "human4ai-control",
-  "version": "0.3.0",
-  "description": "Настройка Human4AI, голосовые и Telegram-вопросы, фоновое ожидание CI.",
+  "version": "0.4.0",
+  "description": "Human4AI: вопросы и уведомления, ожидание CI, умные устройства и планы Codex.",
   "author": {
     "name": "Pavel Kondratov"
   },
   "skills": "./skills/",
   "interface": {
     "displayName": "human4ai Control",
-    "shortDescription": "Настройка Human4AI, вопросы и ожидание CI.",
-    "longDescription": "Управление через human4ai и автономные команды ожидания GitLab/GitHub с сохранением результата и длительной проверкой статуса.",
+    "shortDescription": "Вопросы, ожидание CI, умные устройства и планы Codex.",
+    "longDescription": "Управление через Human4AI, голосовые и Telegram-вопросы, ожидание CI, виртуальные выключатели, статус сессий и показ планов Codex.",
     "developerName": "Pavel Kondratov",
     "category": "Productivity",
     "capabilities": [
