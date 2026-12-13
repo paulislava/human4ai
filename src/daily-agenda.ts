@@ -322,7 +322,7 @@ export class DailyAgenda {
     const sync = remindersAt === undefined ? '' :
       `<span class="sync" aria-label="Последняя синхронизация напоминаний"><span class="sync-icon" aria-hidden="true">⟳</span> <time datetime="${new Date(remindersAt).toISOString()}">${dateLabel(dateAt(remindersAt), snapshot.date)}, ${clock.format(remindersAt)}</time></span>`;
     return `<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>План ${dateLabel(snapshot.date, snapshot.date)}</title>
-    <style>body{background:#131923;color:#f5f7fa;font:clamp(16px,2.1vw,26px)/1.4 system-ui;padding:clamp(1rem,4vw,3rem);margin:auto}main{max-width:62rem;margin-inline:auto}
+    <style>body{background:#131923;color:#f5f7fa;font:clamp(16px,2.1vw,26px)/1.4 system-ui;padding:clamp(1rem,4vw,3rem) clamp(1rem,4vw,3rem) 0;margin:auto}main{max-width:62rem;margin-inline:auto}
     header{display:flex;align-items:baseline;justify-content:space-between;gap:.65em 1.5em;flex-wrap:wrap}
     h1,h2{color:#b6c1d5}h1{margin:0;font-weight:700}h2{font-weight:400;font-size:1.08em;margin:1.4em 0 .35em}p,.sync{color:#b6c1d5}.sync{margin-left:auto;white-space:nowrap;font-size:.72em;font-variant-numeric:tabular-nums}.sync[data-mac-connected="true"] .sync-icon{color:#9ee9b0}
     ul{padding:0;margin:0;list-style:none}li{display:grid;grid-template-columns:2em minmax(7em,auto) minmax(0,1fr);align-items:center;gap:.65em;padding:.5em 0;border-bottom:1px solid #45536a}
@@ -348,6 +348,8 @@ function agendaLiveScript(nonce: string, revision: string, calendarVersion: numb
       const motion = matchMedia('(prefers-reduced-motion: reduce)');
       let scrollFrame;
       let scrollDirection = 1;
+      let scrollPosition = window.scrollY;
+      let appliedScrollY = scrollPosition;
       let previousFrame = performance.now();
       let resumeAt = previousFrame + 1000;
       function scrollLimit() {
@@ -360,11 +362,13 @@ function agendaLiveScript(nonce: string, revision: string, calendarVersion: numb
         previousFrame = now;
         if (elapsed) {
           const limit = scrollLimit();
-          const position = Math.max(0, Math.min(limit,
-            window.scrollY + scrollDirection * window.innerHeight * elapsed / 3000));
-          window.scrollTo(0, position);
-          if (position <= 0 || position >= limit) {
-            scrollDirection = position <= 0 ? 1 : -1;
+          if (window.scrollY !== appliedScrollY) scrollPosition = window.scrollY;
+          scrollPosition = Math.max(0, Math.min(limit,
+            scrollPosition + scrollDirection * window.innerHeight * elapsed / 10000));
+          window.scrollTo(0, scrollPosition);
+          appliedScrollY = window.scrollY;
+          if (scrollPosition <= 0 || scrollPosition >= limit) {
+            scrollDirection = scrollPosition <= 0 ? 1 : -1;
             resumeAt = now + 1000;
           }
         }

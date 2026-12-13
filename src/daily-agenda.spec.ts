@@ -95,6 +95,7 @@ test('merges today by time and reads it aloud while earlier reminders stay in th
   expect(today).not.toContain('🔔');
   expect(shown.html).not.toContain('Без времени');
   expect(shown.html).toContain('h1,h2{color:#b6c1d5}');
+  expect(shown.html).toMatch(/body\{[^}]*padding:clamp\(1rem,4vw,3rem\) clamp\(1rem,4vw,3rem\) 0;/);
   expect(shown.html).toContain('h1{margin:0;font-weight:700}');
   expect(shown.html).toContain('h2{font-weight:400;');
   expect(shown.html).not.toContain('<strong>');
@@ -137,7 +138,7 @@ test('speaks the calendar and reminder directly with zeros pronounced separately
   ]);
 });
 
-test('scrolls the agenda at one third of the screen per second with one-second pauses at both edges', async () => {
+test('scrolls the agenda at one tenth of the screen per second with one-second pauses at both edges', async () => {
   const vm = await import('node:vm');
   const now = Date.parse('2026-12-13T08:00:00Z');
   const agenda = new DailyAgenda(() => now);
@@ -163,7 +164,7 @@ test('scrolls the agenda at one third of the screen per second with one-second p
   const window = {
     innerHeight: 300,
     get scrollY() { return scrollPosition; },
-    scrollTo: (_x: number, y: number) => { scrollPosition = y; },
+    scrollTo: (_x: number, y: number) => { scrollPosition = Math.round(y); },
     addEventListener: (name: string, callback: EventListener) => windowListeners.set(name, callback),
   };
   const context = {
@@ -186,7 +187,7 @@ test('scrolls the agenda at one third of the screen per second with one-second p
   };
   vm.runInNewContext(script, context);
   const advance = (milliseconds: number) => {
-    const count = Math.ceil(milliseconds / 50);
+    const count = Math.ceil(milliseconds / 10);
     for (let index = 0; index < count; index++) {
       timestamp += milliseconds / count;
       const scheduled = [...frames.values()];
@@ -197,13 +198,13 @@ test('scrolls the agenda at one third of the screen per second with one-second p
   advance(1000);
   expect(scrollPosition).toBe(0);
   advance(1000);
-  expect(scrollPosition).toBeCloseTo(100, 0);
-  advance(8000);
+  expect(scrollPosition).toBeCloseTo(30, 0);
+  advance(29000);
   expect(scrollPosition).toBeCloseTo(900, 0);
   advance(1000);
   expect(scrollPosition).toBeCloseTo(900, 0);
   advance(1000);
-  expect(scrollPosition).toBeCloseTo(800, 0);
+  expect(scrollPosition).toBeCloseTo(870, 0);
   windowListeners.get('wheel')?.({} as Event);
   scrollPosition = 450;
   advance(500);
