@@ -96,7 +96,7 @@ test('merges today by time and reads it aloud while earlier reminders stay in th
   expect(shown.html).not.toContain('Без времени');
   expect(shown.html).toContain('h1,h2{color:#b6c1d5}');
   expect(shown.html).toMatch(/body\{[^}]*padding:[^;]* 0;/);
-  expect(shown.html).toContain('h1{margin:0;font-weight:700}');
+  expect(shown.html).toContain('h1{margin:0;font-weight:700;');
   expect(shown.html).toContain('h2{font-weight:400;');
   expect(shown.html).not.toContain('<strong>');
   expect(shown.html.match(/font-weight:700/g)).toEqual(['font-weight:700']);
@@ -401,4 +401,12 @@ test('distinguishes identical calendar events with different resource identities
   shown.updateCalendar('delete', first);
   expect(shown.calendarEvent(1)).toBeUndefined();
   expect(shown.calendarEvent(2)).toEqual(second);
+});
+
+test('sizes the plan text relative to screen width at about double the previous size', async () => {
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  agenda.accept({ collectedAt: now, date: '2026-12-13', events: [], reminders: [] });
+  const html = (await agenda.renderForPresentation())!.html;
+  expect(html).toMatch(/body\{[^}]*font:2\.85vw\/1 system-ui/);
 });
