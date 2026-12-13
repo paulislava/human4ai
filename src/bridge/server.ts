@@ -42,7 +42,7 @@ export class BridgeServer {
 
   attach(server: http.Server): void {
     server.on('upgrade', (request, socket, head) => {
-      const path = new URL(request.url ?? '/', 'http://localhost').pathname;
+      const path = request.url?.split('?', 1)[0];
       if (path !== '/api/bridge') return;
 
       const clientId = this.authenticate(request.headers.authorization);

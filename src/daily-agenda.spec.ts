@@ -12,7 +12,7 @@ test('accepts only current iCloud agenda, keeps latest data and escapes it on th
   expect(agenda.accept({ ...snapshot, collectedAt: now - 60000, events: [] })).toBe(true);
   expect(agenda.render()).toContain('&lt;script&gt;leave calendar&lt;/script&gt;');
   expect(agenda.render()).not.toContain('private');
-  expect(agenda.render()).toContain('Просрочено');
+  expect(agenda.render()).toMatch(/00:30.*Overdue/s);
   now += 24 * 3600000;
   expect(agenda.render()).toBeUndefined();
 });
@@ -40,13 +40,13 @@ test('prefers current cloud calendar, preserves Mac reminders and falls back on 
   const record = (title: string) => ({ title, startAt: now, endAt: now + 60000, allDay: false });
   agenda.accept({ collectedAt: now, date: '2026-12-13', events: [record('Mac calendar item')], reminders: [{ title: 'Mac reminder', dueAt: null, overdue: false }] });
   const cloud = await agenda.renderForPresentation(async () => [record('Cloud calendar item')]);
-  expect(cloud).toContain('Cloud calendar item');
-  expect(cloud).toContain('Mac reminder');
-  expect(cloud).not.toContain('Mac calendar item');
-  expect(await agenda.renderForPresentation(async () => [])).not.toContain('Mac calendar item');
-  expect(await agenda.renderForPresentation(async () => { throw new Error('offline'); })).toContain('Mac calendar item');
+  expect(cloud?.html).toContain('Cloud calendar item');
+  expect(cloud?.html).toContain('Mac reminder');
+  expect(cloud?.html).not.toContain('Mac calendar item');
+  expect((await agenda.renderForPresentation(async () => []))?.html).not.toContain('Mac calendar item');
+  expect((await agenda.renderForPresentation(async () => { throw new Error('offline'); }))?.html).toContain('Mac calendar item');
   const withoutSnapshot = new DailyAgenda(() => now);
-  expect(await withoutSnapshot.renderForPresentation(async () => [record('Cloud calendar item')])).toContain('Cloud calendar item');
+  expect((await withoutSnapshot.renderForPresentation(async () => [record('Cloud calendar item')]))?.html).toContain('Cloud calendar item');
 });
 
 test('a reminders-only snapshot preserves the previous calendar only for the same day', async () => {
@@ -57,7 +57,7 @@ test('a reminders-only snapshot preserves the previous calendar only for the sam
   expect(agenda.accept({ collectedAt: now, date: '2026-12-13', calendarAvailable: false, events: [], reminders: [{ title: 'New reminder', dueAt: null, overdue: false }] })).toBe(true);
   expect(agenda.render()).toContain('Cached calendar item');
   expect(agenda.render()).toContain('New reminder');
-  expect(agenda.render()).toContain('Напоминания на 11:01');
+  expect(agenda.render()).toContain('13.12.2026, 11:01');
   now += 86400000;
   expect(agenda.accept({ collectedAt: now, date: '2026-12-14', calendarAvailable: false, events: [], reminders: [] })).toBe(true);
   expect(agenda.render()).not.toContain('Cached calendar item');
@@ -68,4 +68,42 @@ test('a reminders-only snapshot preserves the previous calendar only for the sam
 test('an agenda presentation expires at midnight in Yekaterinburg', () => {
   const at = Date.parse('2026-12-13T18:58:55.300Z');
   expect(agendaExpiresAt(at)).toBe(Date.parse('2026-12-13T19:00:00Z'));
+});
+
+test('merges today by time and reads it aloud while earlier reminders stay in the overdue section', async () => {
+  const now = Date.parse('2026-12-13T08:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  expect(agenda.accept({
+    collectedAt: now, date: '2026-12-13',
+    events: [{ title: 'Planning meeting', startAt: Date.parse('2026-12-13T07:00:00Z'), endAt: now, allDay: false }],
+    reminders: [
+      { title: 'Earlier reminder', dueDate: '2026-12-12', dueAt: null, overdue: true },
+      { title: 'Morning reminder', dueDate: '2026-12-13', dueAt: Date.parse('2026-12-13T06:30:00Z'), overdue: true },
+      { title: 'Untimed reminder', dueDate: '2026-12-13', dueAt: null, overdue: false },
+      { title: 'Legacy old reminder', dueAt: null, overdue: true },
+    ],
+  })).toBe(true);
+  const shown = (await agenda.renderForPresentation())!;
+  expect(shown.html).toContain('<h1>План дня 13.12.2026</h1>');
+  expect(shown.html).toMatch(/aria-label="Последняя синхронизация напоминаний"[^>]*>.*13\.12\.2026, 13:00/s);
+  expect(shown.html).not.toContain('Снимок Mac');
+  const [today, overdue] = shown.html.split('<h2>Просрочено</h2>');
+  expect(today).toMatch(/11:30.*Morning reminder.*12:00.*Planning meeting.*Без времени.*Untimed reminder/s);
+  expect(today).toContain('aria-label="Календарь"');
+  expect(today).toContain('aria-label="Напоминания"');
+  expect(today).not.toContain('Earlier reminder');
+  expect(overdue).toMatch(/12\.12\.2026.*Без времени.*Earlier reminder.*Legacy old reminder/s);
+  expect(shown.speechChunks.join(' ')).toMatch(/11:30.*Morning reminder.*12:00.*Planning meeting/s);
+  expect(shown.speechChunks.join(' ')).not.toContain('Earlier reminder');
+});
+
+
+test('announces the end of an event carried over from the previous day', async () => {
+  const now = Date.parse('2026-12-13T01:00:00Z');
+  const agenda = new DailyAgenda(() => now);
+  const shown = (await agenda.renderForPresentation(async () => [
+    { title: 'Night shift', startAt: Date.parse('2026-12-12T18:00:00Z'), endAt: Date.parse('2026-12-13T02:00:00Z'), allDay: false },
+  ]))!;
+  expect(shown.html).toContain('До 07:00');
+  expect(shown.speechChunks.join(' ')).toContain('продолжается до 07:00. Night shift.');
 });

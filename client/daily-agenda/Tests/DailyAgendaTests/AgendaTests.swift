@@ -43,16 +43,18 @@ private func instant(_ text: String) -> Date {
         reminder("Выполнено", 12, 10, complete: true),
     ]))
     #expect(snapshot.reminders.map(\.title) == [
-        "Вчера", "Сегодня, 11 прошло", "Сегодня, время не указано", "Сегодня в 14",
+        "Сегодня, 11 прошло", "Сегодня, время не указано", "Сегодня в 14", "Вчера",
     ])
-    #expect(snapshot.reminders.map(\.overdue) == [true, true, false, false])
+    #expect(snapshot.reminders.map(\.overdue) == [true, false, false, true])
     #expect(snapshot.reminders.map(\.dueAt) == [
-        nil, 1_797_141_600_000, nil, 1_797_152_400_000,
+        1_797_141_600_000, nil, 1_797_152_400_000, nil,
     ])
     let json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)) as? [String: Any])
     let reminders = try #require(json["reminders"] as? [[String: Any]])
-    #expect(reminders[0]["dueAt"] is NSNull)
-    #expect(Set(reminders[0].keys) == Set(["title", "dueAt", "overdue"]))
+    #expect(reminders[3]["dueAt"] is NSNull)
+    #expect(reminders[3]["dueDate"] as? String == "2026-12-12")
+    #expect(reminders[1]["dueDate"] as? String == "2026-12-13")
+    #expect(Set(reminders[0].keys) == Set(["title", "dueDate", "dueAt", "overdue"]))
 }
 
 @Test func `matches only the explicitly named iCloud type of account`() {
@@ -99,4 +101,16 @@ private func instant(_ text: String) -> Date {
     let json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)) as? [String: Any])
     #expect(json["calendarAvailable"] as? Bool == false)
     #expect((json["events"] as? [[String: Any]])?.isEmpty == true)
+}
+
+
+@Test func `retains reminders for today when the snapshot is full of older reminders`() {
+    let day = AgendaDay(at: instant("2026-12-13T08:00:00Z"))
+    let earlier = (1...200).map { index in
+        ReminderInput(title: "Earlier \(index)", due: DateComponents(year: 2026, month: 12, day: 12), completed: false)
+    }
+    let today = ReminderInput(title: "Today", due: DateComponents(year: 2026, month: 12, day: 13), completed: false)
+    let snapshot = day.snapshot(from: AgendaRecords(events: [], reminders: earlier + [today]))
+    #expect(snapshot.reminders.count == 200)
+    #expect(snapshot.reminders.contains { $0.title == "Today" })
 }

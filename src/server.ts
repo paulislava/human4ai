@@ -55,10 +55,7 @@ export function createServer(
   const statusOptions = codexStatusOptions(process.env, config.publicUrl);
   if (statusOptions) {
     statusOptions.readCalendar = makeICloudCalendarReader(process.env);
-    app.use(createCodexStatus(store.db, statusOptions, async (text, station) => {
-      const result = await voice.speak(text, station);
-      if (!result.ok) throw new Error('Voice unavailable');
-    }, Date.now, smartHome && {
+    const codexStatus = createCodexStatus(store.db, statusOptions, Date.now, smartHome && {
       async display(target, screen) {
         const url = new URL(`/api/codex/presentations/${encodeURIComponent(target)}`, config.publicUrl).href;
         const headers = { Authorization: `Bearer ${screen.token}` };
@@ -84,7 +81,10 @@ export function createServer(
       retireApproval(target, revision) {
         smartHome.remove(`codex-plan:${target}:${revision}`);
       },
-    }).router);
+    });
+    app.use(codexStatus.router);
+    app.locals.attachCodexStatus = codexStatus.attach;
+    app.locals.closeCodexStatus = codexStatus.close;
   }
 
 

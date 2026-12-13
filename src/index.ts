@@ -44,6 +44,12 @@ export async function startRuntime(options: RuntimeOptions = {}) {
     const askService = new AskService(askStore, telegram, config.defaultTimeoutMs, voice);
     const app = createServer(store, orchestrator, { store: askStore, service: askService }, voice, undefined, options.localMcpAuth);
     bridge.attach(server);
+    app.locals.attachCodexStatus?.(server);
+    server.on('upgrade', (req, socket) => {
+      const path = req.url?.split('?', 1)[0];
+      if (path === '/api/bridge' || (req.url === '/dashboard/codex/live' && app.locals.attachCodexStatus)) return;
+      socket.destroy();
+    });
     telegram.startPolling(
       ({ replyToMessageId, messageId, text }) => {
         if (!askService.handleReply(replyToMessageId, text, messageId)) orchestrator.handleTelegramReply(replyToMessageId, text, messageId);
@@ -60,7 +66,7 @@ export async function startRuntime(options: RuntimeOptions = {}) {
         voice: askService.isAvailable('voice'),
       },
       async close(): Promise<void> {
-        telegram!.stopPolling(); bridge!.close();
+        telegram!.stopPolling(); bridge!.close(); app.locals.closeCodexStatus?.();
         await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
         store!.close();
       },

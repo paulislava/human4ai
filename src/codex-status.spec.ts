@@ -16,7 +16,7 @@ const opts = {
 it('isolates collectors and readers and refreshes the rolling activity window', async () => {
   const db = new Database(':memory:');
   let now = Date.now();
-  const status = createCodexStatus(db, opts, async () => {}, () => now);
+  const status = createCodexStatus(db, opts, () => now);
   const server = express().use(express.json()).use(status.router).listen(0, '127.0.0.1');
   await new Promise<void>(resolve => server.once('listening', resolve));
   const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
@@ -36,6 +36,15 @@ it('isolates collectors and readers and refreshes the rolling activity window', 
     const report = await (await request('/api/codex/status', 'reader')).json();
     expect(report.sessions).toHaveLength(1);
     const open = await (await request('/api/codex/presentations/living-room', 'living', 'POST', { action: 'open', requestId: 'test-open' })).json();
+    const station = '/api/codex/presentations/living-room/station-command';
+    const command = await (await request(station, 'living')).json();
+    expect(command).toMatchObject({ revision: open.presentationId, action: 'open' });
+    expect(command.speechText).toContain('Статус Кодекса за последние сутки.');
+    expect(command.speechText).toContain('Причина: не указана.');
+    expect(Date.parse(command.speechExpiresAt)).toBeGreaterThan(now);
+    expect((await request(station + '?after=' + open.presentationId, 'living')).status).toBe(204);
+    now += 90001;
+    expect(await (await request(station, 'living')).json()).not.toHaveProperty('speechText');
     const localUrl = new URL(open.url);
     const redirect = await fetch(base + localUrl.pathname + localUrl.search, { redirect: 'manual' });
     expect(redirect.status).toBe(303);
@@ -63,7 +72,7 @@ it('registers a display and only queues an explicitly approved plan after the ex
   const status = createCodexStatus(db, {
     ...opts, planToken: 'planner', executionToken: 'executor', agendaToken: 'agenda',
     targets: { ...opts.targets, office: { ...opts.targets.office, deviceName: 'Example display', room: 'Office', approvalName: 'Approve' } },
-  }, async () => {}, Date.now, enrollment);
+  }, Date.now, enrollment);
   const server = express().use(express.json()).use(status.router).listen(0, '127.0.0.1');
   await new Promise<void>(resolve => server.once('listening', resolve));
   const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
@@ -84,6 +93,12 @@ it('registers a display and only queues an explicitly approved plan after the ex
     expect((await request(target + '/daily-agenda', 'living', 'POST', {})).status).toBe(401);
     expect((await request(target + '/daily-agenda', 'office', 'POST', {})).status).toBe(200);
     const agendaCommand = await (await request(target + '/command', 'desktop-collector')).json();
+    expect(agendaCommand).not.toHaveProperty('speechChunks');
+    expect((await request(target + '/station-command', 'living')).status).toBe(401);
+    const stationAgenda = await (await request(target + '/station-command', 'office')).json();
+    expect(stationAgenda.speechChunks.join(' ')).toContain('Показываю план на сегодня.');
+    expect(stationAgenda.speechChunks.join(' ')).toContain('Test reminder');
+    expect(Date.parse(stationAgenda.speechExpiresAt)).toBeGreaterThan(time);
     const agendaOpen = new URL(agendaCommand.url);
     const agendaTicket = await fetch(base + agendaOpen.pathname + agendaOpen.search, { redirect: 'manual' });
     const agendaCookie = agendaTicket.headers.get('set-cookie')!.split(';')[0];
@@ -112,10 +127,12 @@ it('registers a display and only queues an explicitly approved plan after the ex
     expect(enrollment.retireApproval).toHaveBeenCalledWith('office', first);
     const cmd = await (await request(target + '/command', 'desktop-collector')).json();
     expect(cmd.revision).toBe(active);
+    expect(await (await request(target + '/station-command', 'office')).json()).not.toHaveProperty('speechText');
     const open = new URL(cmd.url);
     const ticket = await fetch(base + open.pathname + open.search, { redirect: 'manual' });
     const cookie = ticket.headers.get('set-cookie')!.split(';')[0];
     const dashboard = await request('/dashboard/codex', '', 'GET', undefined, { cookie });
+    expect(dashboard.headers.get('content-security-policy')).not.toContain('connect-src');
     expect(await dashboard.text()).toContain('Do approved task');
     expect((await request(target + '/approve', 'office', 'POST', { presentationId: first })).status).toBe(409);
     const approveInBrowser = (origin: string) => fetch(base + '/dashboard/codex/approve', {
@@ -133,6 +150,65 @@ it('registers a display and only queues an explicitly approved plan after the ex
     expect((await request(queue, 'executor')).status).toBe(204);
     expect((await publish()).status).toBe(404);
   } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    db.close();
+  }
+});
+
+it('streams accepted snapshots only to an authorized current status window', async () => {
+  const WebSocket = (await import('ws')).default;
+  const db = new Database(':memory:');
+  let now = Date.now();
+  const status = createCodexStatus(db, opts, () => now);
+  const server = express().use(express.json()).use(status.router).listen(0, '127.0.0.1');
+  status.attach(server);
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+  const put = (snapshot: unknown) => fetch(base + '/api/codex/snapshots/mac', { method: 'PUT', headers: { authorization: 'Bearer mac-collector', 'content-type': 'application/json' }, body: JSON.stringify(snapshot) });
+  let ws: InstanceType<typeof WebSocket> | undefined;
+  try {
+    expect((await put({ collectedAt: now - 5 * 3600000 + 1, sessions: [
+      { id: 'old', title: 'Уходящая сессия', profile: 'codex', lastActivityAt: now - 24 * 3600000 + 1 },
+    ] })).status).toBe(204);
+    const opened = await (await fetch(base + '/api/codex/presentations/living-room', { method: 'POST', headers: { authorization: 'Bearer living', 'content-type': 'application/json' }, body: JSON.stringify({ action: 'open', requestId: 'live' }) })).json();
+    const url = new URL(opened.url);
+    const ticket = await fetch(base + url.pathname + url.search, { redirect: 'manual' });
+    const cookie = ticket.headers.get('set-cookie')!.split(';')[0];
+    const connect = (origin: string, value = cookie) => new WebSocket(base.replace('http:', 'ws:') + '/dashboard/codex/live', { headers: { origin, cookie: value } });
+    const page = await fetch(base + '/dashboard/codex', { headers: { cookie } });
+    expect(page.headers.get('content-security-policy')).toContain("connect-src 'self' wss://human4ai.example");
+    expect(await page.text()).toContain('/dashboard/codex/live');
+    const noCookie = connect('https://human4ai.example', '');
+    await expect(new Promise((resolve, reject) => { noCookie.once('open', resolve); noCookie.once('error', reject); })).rejects.toThrow();
+    const bad = connect('https://other.example');
+    await expect(new Promise((resolve, reject) => { bad.once('open', resolve); bad.once('error', reject); })).rejects.toThrow();
+    ws = connect('https://human4ai.example');
+    const initial = new Promise<void>((resolve, reject) => { ws!.once('message', () => resolve()); ws!.once('error', reject); });
+    await initial;
+    const aging = new Promise<string>(resolve => ws!.once('message', data => resolve(data.toString())));
+    now += 2;
+    expect(JSON.parse(await aging)).toMatchObject({ type: 'update' });
+    expect(await (await fetch(base + '/dashboard/codex', { headers: { cookie } })).text()).not.toContain('Уходящая сессия');
+    const message = new Promise<string>(resolve => ws!.once('message', data => resolve(data.toString())));
+    now += 1;
+    expect((await put({ collectedAt: now, sessions: [{ id: 'live', title: 'Новый статус', profile: 'codex', lastActivityAt: now }] })).status).toBe(204);
+    expect(JSON.parse(await message)).toMatchObject({ type: 'update' });
+    const closed = new Promise<void>(resolve => ws!.once('close', () => resolve()));
+    await fetch(base + '/api/codex/presentations/living-room', { method: 'POST', headers: { authorization: 'Bearer living', 'content-type': 'application/json' }, body: JSON.stringify({ action: 'close', requestId: 'close-live' }) });
+    await closed;
+    const revoked = connect('https://human4ai.example');
+    await expect(new Promise((resolve, reject) => { revoked.once('open', resolve); revoked.once('error', reject); })).rejects.toThrow();
+    const reopened = await (await fetch(base + '/api/codex/presentations/living-room', { method: 'POST', headers: { authorization: 'Bearer living', 'content-type': 'application/json' }, body: JSON.stringify({ action: 'open', requestId: 'expiry' }) })).json();
+    const secondUrl = new URL(reopened.url);
+    const secondTicket = await fetch(base + secondUrl.pathname + secondUrl.search, { redirect: 'manual' });
+    const secondCookie = secondTicket.headers.get('set-cookie')!.split(';')[0];
+    const expiring = connect('https://human4ai.example', secondCookie);
+    await new Promise<void>((resolve, reject) => { expiring.once('open', resolve); expiring.once('error', reject); });
+    const expired = new Promise<void>(resolve => expiring.once('close', () => resolve()));
+    now += 3600001;
+    await expired;
+  } finally {
+    ws?.terminate();
     await new Promise<void>(resolve => server.close(() => resolve()));
     db.close();
   }

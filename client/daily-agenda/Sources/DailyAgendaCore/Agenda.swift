@@ -48,16 +48,18 @@ public struct AgendaSnapshot: Encodable, Sendable {
 
     public struct Reminder: Encodable, Sendable {
         public let title: String
+        public let dueDate: String
         public let dueAt: Int64?
         public let overdue: Bool
 
         private enum CodingKeys: String, CodingKey {
-            case title, dueAt, overdue
+            case title, dueDate, dueAt, overdue
         }
 
         public func encode(to encoder: any Encoder) throws {
             var values = encoder.container(keyedBy: CodingKeys.self)
             try values.encode(title, forKey: .title)
+            try values.encode(dueDate, forKey: .dueDate)
             try values.encode(dueAt, forKey: .dueAt)
             try values.encode(overdue, forKey: .overdue)
         }
@@ -101,8 +103,7 @@ public struct AgendaDay: Sendable {
     }
 
     public func snapshot(from records: AgendaRecords) -> AgendaSnapshot {
-        let date = Self.calendar.dateComponents([.year, .month, .day], from: start)
-        let label = String(format: "%04d-%02d-%02d", date.year!, date.month!, date.day!)
+        let label = dateLabel(start)
         let events = records.events.compactMap(event).sorted {
             ($0.startAt, $0.endAt, $0.title) < ($1.startAt, $1.endAt, $1.title)
         }
@@ -110,10 +111,18 @@ public struct AgendaDay: Sendable {
             return ($0.output.overdue ? 0 : 1, $0.date, $0.output.title) <
                 ($1.output.overdue ? 0 : 1, $1.date, $1.output.title)
         }.map(\.output)
+        let today = reminders.filter { $0.dueDate == label }
+        let earlier = reminders.filter { $0.dueDate != label }
+        let retained = today.prefix(200) + earlier.prefix(max(0, 200 - today.count))
         return AgendaSnapshot(
             collectedAt: milliseconds(now), date: label, calendarAvailable: records.calendarAvailable ? nil : false,
-            events: Array(events.prefix(200)), reminders: Array(reminders.prefix(200))
+            events: Array(events.prefix(200)), reminders: Array(retained)
         )
+    }
+
+    private func dateLabel(_ date: Date) -> String {
+        let parts = Self.calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
     }
 
     private func event(_ input: EventInput) -> AgendaSnapshot.Event? {
@@ -139,7 +148,7 @@ public struct AgendaDay: Sendable {
               let date = Self.calendar.date(from: components), date < end else { return nil }
         let overdue = hasTime ? date < now : date < start
         return (date, AgendaSnapshot.Reminder(
-            title: title, dueAt: hasTime ? milliseconds(date) : nil, overdue: overdue
+            title: title, dueDate: dateLabel(date), dueAt: hasTime ? milliseconds(date) : nil, overdue: overdue
         ))
     }
 }

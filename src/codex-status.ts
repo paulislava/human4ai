@@ -1,4 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { Server, IncomingMessage } from 'node:http';
+import WebSocket, { WebSocketServer } from 'ws';
 import Database from 'better-sqlite3';
 import { Request, Response, Router, urlencoded } from 'express';
 import { PlanQueue } from './codex-plan';
@@ -45,6 +47,7 @@ type Draft = { title: string; html: string; plan: string; sessionId: string; pro
 type Presentation = {
   id: string; action: 'open' | 'close'; expires: number;
   agendaHtml?: string;
+  speech?: ({ speechText: string } | { speechChunks: string[] }) & { speechExpiresAt: string };
   plan?: { title: string; html: string; text: string; viewed: boolean; approved: boolean };
 };
 const token = () => randomBytes(32).toString('hex');
@@ -121,7 +124,6 @@ export function codexStatusOptions(env: NodeJS.ProcessEnv, publicUrl: string): O
 export function createCodexStatus(
   db: Database.Database,
   options: Options,
-  speak: (text: string, station: string) => Promise<unknown>,
   now = Date.now,
   enrollment?: Enrollment,
 ) {
@@ -137,7 +139,9 @@ export function createCodexStatus(
   const requests = new Map<string, { at: number; action: string; result: object }>();
   const tickets = new Map<string, { target: string; id: string; expires: number }>();
   const cookies = new Map<string, { target: string; id: string; expires: number }>();
-  const activeSpeech = new Map<string, Promise<void>>();
+  const live = new WebSocketServer({ noServer: true, maxPayload: 1024 });
+  const liveSessions = new Map<WebSocket, { cookie: string; version: string }>();
+  const publicOrigin = new URL(options.publicUrl);
   const revisions = new Map<string, string>();
   let staged: Draft | undefined;
   let stagedPresentation: { target: string; id: string } | undefined;
@@ -218,9 +222,10 @@ export function createCodexStatus(
     const sessions = data.sessions.map((row: unknown) => sanitize(row, collectedAt)).filter(Boolean);
     if (sessions.length !== data.sessions.length) return res.status(400).json({ error: 'invalid_session' });
     prune.run(now() - day);
-    db.prepare(`INSERT INTO codex_status_snapshots VALUES (?, ?, ?)
+    const result = db.prepare(`INSERT INTO codex_status_snapshots VALUES (?, ?, ?)
       ON CONFLICT(source) DO UPDATE SET collected_at=excluded.collected_at, sessions=excluded.sessions
       WHERE excluded.collected_at > codex_status_snapshots.collected_at`).run(source, collectedAt, JSON.stringify(sessions));
+    if (result.changes) broadcast();
     return res.sendStatus(204);
   });
 
@@ -238,6 +243,20 @@ export function createCodexStatus(
     const key = token();
     tickets.set(key, { target, id, expires: now() + 120000 });
     return `${options.publicUrl}/dashboard/codex/open?ticket=${key}`;
+  }
+
+  function statusSpeech() {
+    const report = getReport();
+    const summary = report.sessions.length
+      ? `Сессий: ${report.sessions.length}. Целей выполнено: ${report.counts.completed}. Активных: ${report.counts.active}. Проблемных: ${report.counts.stopped}.`
+      : 'За последние сутки нет данных об активных сессиях.';
+    const sources = report.sources.filter(source => source.stale).map(source =>
+      source.collectedAt === null ? `Данные ${sourceLabel(source.source)} недоступны.` :
+        `Данные ${sourceLabel(source.source)} за ${formatTime(source.collectedAt)}.`);
+    const sessions = report.sessions.slice(0, 6).map(row =>
+      `${row.title.slice(0, 75)}. ${labels[state(row)]}. Длительность: ${duration(row.goalDurationSeconds ?? row.turnDurationSeconds)}.` +
+        (isProblem(row) ? ` Причина: ${reasons[row.stopReason ?? ''] ?? 'не указана'}.` : ''));
+    return ['Статус Кодекса за последние сутки.', summary, ...sources, ...sessions].join(' ').slice(0, 1200);
   }
 
   router.post('/api/codex/presentations/:target', (req, res) => {
@@ -261,34 +280,13 @@ export function createCodexStatus(
       stagedPresentation = undefined;
     }
     revisions.set(target, id);
-    presentations.set(target, { id, action, expires: time + (action === 'open' ? hour : day) });
+    presentations.set(target, { id, action, expires: time + (action === 'open' ? hour : day),
+      ...(action === 'open' ? { speech: { speechText: statusSpeech(), speechExpiresAt: new Date(time + 90000).toISOString() } } : {}),
+    });
     for (const [key, item] of cookies) if (item.target === target) cookies.delete(key);
     for (const [key, item] of tickets) if (item.target === target) tickets.delete(key);
     const result = { presentationId: id, ...(action === 'open' && target !== 'office' ? { url: issueTicket(target, id) } : {}) };
     requests.set(key, { at: time, action, result });
-    if (action === 'open') {
-      const predecessor = activeSpeech.get(target) ?? Promise.resolve();
-      const speech = predecessor.then(async () => {
-        if (revisions.get(target) !== id) return;
-        const report = getReport();
-        const missing = report.sources.filter(source => source.stale);
-        let summary = report.sessions.length
-          ? `За последние сутки сессий Кодекса: ${report.sessions.length}. Целей выполнено: ${report.counts.completed}. Активных: ${report.counts.active}. Проблемных: ${report.counts.stopped}.`
-          : 'За последние сутки нет данных об активных сессиях Кодекса.';
-        for (const item of missing) {
-          summary += item.collectedAt === null ? ` Данные ${sourceLabel(item.source)} недоступны.` :
-            ` Данные ${sourceLabel(item.source)} за ${formatTime(item.collectedAt)}.`;
-        }
-        const lines = report.sessions.filter(row => isProblem(row) || ['active', 'in_progress'].includes(state(row))).slice(0, 6)
-          .map(row => `${row.title.slice(0, 80)}. ${labels[state(row)]}. Длительность: ${duration(row.goalDurationSeconds ?? row.turnDurationSeconds)}.` +
-            (isProblem(row) ? ` Причина: ${reasons[row.stopReason ?? ''] ?? 'не указана'}.` : ''));
-        await speak([summary, ...lines].join(' ').slice(0, 880), config.station);
-      }).catch(() => {
-        console.warn('[codex-status] voice delivery failed');
-      });
-      activeSpeech.set(target, speech);
-      void speech.finally(() => { if (activeSpeech.get(target) === speech) activeSpeech.delete(target); });
-    }
     return res.json(result);
   });
 
@@ -308,7 +306,7 @@ export function createCodexStatus(
     const target = req.params.target;
     const config = Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
     if (!config || !authorized(req, config.token)) return res.status(401).json({ error: 'unauthorized' });
-    return pollPresentation(target, target !== 'office', req, res);
+    return pollPresentation(target, target !== 'office', req, res, true);
   });
 
   router.get('/api/codex/presentations/office/command', (req, res) => {
@@ -316,7 +314,7 @@ export function createCodexStatus(
     return pollPresentation('office', true, req, res);
   });
 
-  function pollPresentation(target: string, includeUrl: boolean, req: Request, res: Response) {
+  function pollPresentation(target: string, includeUrl: boolean, req: Request, res: Response, includeSpeech = false) {
     const item = presentations.get(target);
     if (!item) {
       if (typeof req.query.after !== 'string' || req.query.after === 'reset') return res.sendStatus(204);
@@ -326,7 +324,8 @@ export function createCodexStatus(
     const revision = expired ? item.id + '-expired' : item.id;
     if (revision === req.query.after || (expired && !req.query.after)) return res.sendStatus(204);
     if (item.action === 'close' || expired) return res.json({ revision, action: 'close' });
-    return res.json({ revision, action: 'open', ...(includeUrl ? { url: issueTicket(target, item.id) } : {}) });
+    const speech = includeSpeech && item.speech && Date.parse(item.speech.speechExpiresAt) > now() ? item.speech : {};
+    return res.json({ revision, action: 'open', ...(includeUrl ? { url: issueTicket(target, item.id) } : {}), ...speech });
   }
 
   router.get('/dashboard/codex/open', (req, res) => {
@@ -342,11 +341,53 @@ export function createCodexStatus(
     return res.redirect(303, '/dashboard/codex');
   });
 
-  function browserSession(req: Request) {
-    const access = /(?:^|;\s*)codex_dashboard=([0-9a-f]{64})(?:;|$)/.exec(req.header('cookie') ?? '')?.[1];
+  function browserSession(req: { headers: IncomingMessage['headers'] }) {
+    const access = /(?:^|;\s*)codex_dashboard=([0-9a-f]{64})(?:;|$)/.exec(req.headers.cookie ?? '')?.[1];
     const session = cookies.get(access ?? '');
     return session && session.expires > now() && revisions.get(session.target) === session.id ? session : undefined;
   }
+
+  function validLive(req: { headers: IncomingMessage['headers'] }) {
+    const session = browserSession(req);
+    const presentation = session && presentations.get(session.target);
+    return Boolean(session && presentation && presentation.id === session.id && presentation.action === 'open' &&
+      presentation.expires > now() && !presentation.plan && !presentation.agendaHtml);
+  }
+  function version(report: ReturnType<typeof getReport>) {
+    return digest(JSON.stringify({ sources: report.sources, sessions: report.sessions.map(item => item.id) })).toString('hex');
+  }
+  function broadcast() {
+    if (!liveSessions.size) return;
+    const current = version(getReport());
+    for (const [socket, session] of liveSessions) {
+      if (!validLive({ headers: { cookie: session.cookie } })) socket.close(1008, 'expired');
+      else if (socket.readyState === WebSocket.OPEN && session.version !== current) {
+        session.version = current;
+        socket.send(JSON.stringify({ type: 'update', version: current }));
+      }
+    }
+  }
+  function attach(server: Server) {
+    server.on('upgrade', (req, socket, head) => {
+      if (req.url !== '/dashboard/codex/live') return;
+      if (req.headers.origin !== publicOrigin.origin || !validLive(req) || liveSessions.size >= 64) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      live.handleUpgrade(req, socket, head, ws => {
+        const current = version(getReport());
+        liveSessions.set(ws, { cookie: req.headers.cookie ?? '', version: current });
+        ws.on('close', () => liveSessions.delete(ws));
+        ws.on('message', () => ws.close(1008, 'unexpected message'));
+        ws.on('error', () => ws.terminate());
+        ws.send(JSON.stringify({ type: 'version', version: current }));
+      });
+    });
+    server.once('close', close);
+  }
+  const liveCheck = setInterval(broadcast, 1000);
+  liveCheck.unref();
 
   function approvePlan(target: string, id: unknown) {
     const item = presentations.get(target);
@@ -415,13 +456,16 @@ export function createCodexStatus(
     const screen = Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
     if (!screen || !authorized(req, screen.token)) return res.sendStatus(401);
     const before = revisions.get(target);
-    const agendaHtml = await agenda.renderForPresentation(options.readCalendar);
-    if (!agendaHtml) return res.status(404).json({ error: 'daily_agenda_unavailable' });
+    const daily = await agenda.renderForPresentation(options.readCalendar);
+    if (!daily) return res.status(404).json({ error: 'daily_agenda_unavailable' });
     if (before !== revisions.get(target)) return res.status(409).json({ error: 'presentation_changed' });
     retirePlan(target);
     const revision = token();
     revisions.set(target, revision);
-    presentations.set(target, { id: revision, action: 'open', expires: agendaExpiresAt(now()), agendaHtml });
+    const time = now();
+    const expires = agendaExpiresAt(time);
+    presentations.set(target, { id: revision, action: 'open', expires, agendaHtml: daily.html,
+      speech: { speechChunks: daily.speechChunks, speechExpiresAt: new Date(Math.min(expires, time + 90000)).toISOString() } });
     return res.json({ presentationId: revision });
   });
 
@@ -460,7 +504,10 @@ export function createCodexStatus(
       presentation.plan.viewed = true;
       return res.type('html').send(renderPlan(presentation.id, presentation.plan));
     }
-    return res.type('html').send(render(getReport()));
+    const nonce = randomBytes(16).toString('base64');
+    res.set('Content-Security-Policy', `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'self' wss://${publicOrigin.host}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`);
+    const report = getReport();
+    return res.type('html').send(render(report, nonce, version(report)));
   });
 
   router.get('/api/codex/plans/execution', (req, res) => {
@@ -560,7 +607,12 @@ export function createCodexStatus(
   });
   router.get('/mcp/codex-status', (_req, res) => res.sendStatus(405));
 
-  return { router, report: getReport };
+  function close() {
+    clearInterval(liveCheck);
+    for (const ws of liveSessions.keys()) ws.terminate();
+    live.close();
+  }
+  return { router, report: getReport, attach, close };
 }
 const escape = (text: string) => text.replace(/[&<>"']/g, character =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]!);
@@ -569,7 +621,7 @@ const formatTime = (time: number) => new Intl.DateTimeFormat('ru-RU', {
   timeZone: 'Asia/Yekaterinburg', hour: '2-digit', minute: '2-digit', day: 'numeric', month: 'short',
 }).format(time);
 type Report = ReturnType<ReturnType<typeof createCodexStatus>['report']>;
-function render(report: Report): string {
+function render(report: Report, nonce: string, version: string): string {
   const rows = report.sessions.map(row => {
     const status = state(row);
     const tone = isProblem(row) ? 'issue' : status === 'complete' ? 'success' : status === 'active' || status === 'in_progress' ? 'active' : '';
@@ -580,7 +632,13 @@ function render(report: Report): string {
   <header><h1>Статус Codex</h1><p>Последние 24 часа · ${formatTime(report.to)}</p></header>
   <div class="metrics"><div><strong>${report.sessions.length}</strong>Сессий</div><div><strong>${report.counts.completed}</strong>Целей выполнено</div><div><strong>${report.counts.active}</strong>Активных</div><div><strong>${report.counts.stopped}</strong>Остановленных</div></div>
   ${report.sources.map(item => `<p>${sourceLabel(item.source)} · ${item.collectedAt === null ? 'нет данных' : formatTime(item.collectedAt) + (item.stale ? ' · данные устарели' : '')}</p>`).join('')}
-  <main>${rows || '<p>Сессий за этот период нет.</p>'}</main></body></html>`;
+  <main>${rows || '<p>Сессий за этот период нет.</p>'}</main><script nonce="${nonce}">
+  (() => { const version = ${JSON.stringify(version)}; let retry; function connect() {
+    const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/dashboard/codex/live');
+    ws.onmessage = event => { const message = JSON.parse(event.data); if (message.version !== version) location.reload(); };
+    ws.onclose = event => { if (event.code !== 1008) retry = setTimeout(connect, 2000); };
+  } connect(); window.addEventListener('beforeunload', () => clearTimeout(retry)); })();
+  </script></body></html>`;
 }
 
 function renderPlan(id: string, plan: NonNullable<Presentation['plan']>): string {
