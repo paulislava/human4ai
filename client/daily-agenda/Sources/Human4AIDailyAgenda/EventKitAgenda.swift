@@ -49,6 +49,29 @@ struct EventKitAgenda {
         return AgendaRecords(events: calendarAvailable ? events : [], reminders: reminders, calendarAvailable: calendarAvailable)
     }
 
+    func completeReminder(_ job: ReminderCompletionJob) throws -> ReminderCompletionStatus {
+        guard Self.hasAccess(to: .reminder) else { throw AgendaReadError.accessUnavailable }
+        let calendars = try iCloudCalendars(for: .reminder)
+        guard let reminder = store.calendarItem(withIdentifier: job.reminderId) as? EKReminder,
+              let calendarID = reminder.calendar?.calendarIdentifier,
+              calendars.contains(where: { $0.calendarIdentifier == calendarID }),
+              AgendaDay.matchesReminderDeadline(reminder.dueDateComponents, date: job.dueDate, at: job.dueAt) else {
+            return .notFound
+        }
+        if reminder.isCompleted {
+            return .completed
+        }
+        guard !job.isExpired(at: Date()) else { return .failed }
+        reminder.isCompleted = true
+        do {
+            try store.save(reminder, commit: true)
+        } catch {
+            reminder.reset()
+            throw error
+        }
+        return .completed
+    }
+
     private func checkAccess() throws {
         guard Self.hasAccess(to: .event), Self.hasAccess(to: .reminder) else {
             throw AgendaReadError.accessUnavailable
@@ -77,7 +100,10 @@ struct EventKitAgenda {
                 }
                 let inputs = reminders.compactMap { reminder -> ReminderInput? in
                     guard let title = reminder.title else { return nil }
-                    return ReminderInput(title: title, due: reminder.dueDateComponents, completed: reminder.isCompleted)
+                    return ReminderInput(
+                        title: title, due: reminder.dueDateComponents, completed: reminder.isCompleted,
+                        id: reminder.calendarItemIdentifier
+                    )
                 }
                 continuation.resume(returning: inputs)
             }

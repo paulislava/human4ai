@@ -15,11 +15,13 @@ public struct EventInput: Sendable {
 }
 
 public struct ReminderInput: Sendable {
+    let id: String?
     let title: String
     let due: DateComponents?
     let completed: Bool
 
-    public init(title: String, due: DateComponents?, completed: Bool) {
+    public init(title: String, due: DateComponents?, completed: Bool, id: String? = nil) {
+        self.id = id
         self.title = title
         self.due = due
         self.completed = completed
@@ -47,17 +49,19 @@ public struct AgendaSnapshot: Encodable, Sendable {
     }
 
     public struct Reminder: Encodable, Sendable {
+        public let id: String?
         public let title: String
         public let dueDate: String
         public let dueAt: Int64?
         public let overdue: Bool
 
         private enum CodingKeys: String, CodingKey {
-            case title, dueDate, dueAt, overdue
+            case id, title, dueDate, dueAt, overdue
         }
 
         public func encode(to encoder: any Encoder) throws {
             var values = encoder.container(keyedBy: CodingKeys.self)
+            try values.encodeIfPresent(id, forKey: .id)
             try values.encode(title, forKey: .title)
             try values.encode(dueDate, forKey: .dueDate)
             try values.encode(dueAt, forKey: .dueAt)
@@ -103,7 +107,7 @@ public struct AgendaDay: Sendable {
     }
 
     public func snapshot(from records: AgendaRecords) -> AgendaSnapshot {
-        let label = dateLabel(start)
+        let label = Self.dateLabel(start)
         let events = records.events.compactMap(event).sorted {
             ($0.startAt, $0.endAt, $0.title) < ($1.startAt, $1.endAt, $1.title)
         }
@@ -120,7 +124,7 @@ public struct AgendaDay: Sendable {
         )
     }
 
-    private func dateLabel(_ date: Date) -> String {
+    private static func dateLabel(_ date: Date) -> String {
         let parts = Self.calendar.dateComponents([.year, .month, .day], from: date)
         return String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
     }
@@ -134,21 +138,31 @@ public struct AgendaDay: Sendable {
         )
     }
 
-    private func reminder(_ input: ReminderInput) -> (date: Date, output: AgendaSnapshot.Reminder)? {
-        guard !input.completed, let due = input.due,
-              let year = due.year, let month = due.month, let day = due.day,
-              let title = displayTitle(input.title) else { return nil }
+    public static func matchesReminderDeadline(_ due: DateComponents?, date: String, at: Int64?) -> Bool {
+        guard let deadline = reminderDeadline(due) else { return false }
+        return dateLabel(deadline.date) == date
+            && (deadline.hasTime ? milliseconds(deadline.date) : nil) == at
+    }
+
+    private static func reminderDeadline(_ due: DateComponents?) -> (date: Date, hasTime: Bool)? {
+        guard let due, let year = due.year, let month = due.month, let day = due.day else { return nil }
         let hasTime = due.hour != nil || due.minute != nil || due.second != nil
-        let timeZone = hasTime ? due.timeZone ?? Self.calendar.timeZone : Self.calendar.timeZone
-        let components = DateComponents(
-            timeZone: timeZone, year: year, month: month, day: day,
-            hour: due.hour, minute: due.minute, second: due.second
-        )
-        guard components.isValidDate(in: Self.calendar),
-              let date = Self.calendar.date(from: components), date < end else { return nil }
+        var dueCalendar = calendar
+        if hasTime, let timeZone = due.timeZone {
+            dueCalendar.timeZone = timeZone
+        }
+        let components = DateComponents(year: year, month: month, day: day, hour: due.hour,
+                                        minute: due.minute, second: due.second)
+        guard components.isValidDate(in: dueCalendar), let date = dueCalendar.date(from: components) else { return nil }
+        return (date, hasTime)
+    }
+
+    private func reminder(_ input: ReminderInput) -> (date: Date, output: AgendaSnapshot.Reminder)? {
+        guard !input.completed, let title = displayTitle(input.title),
+              let (date, hasTime) = Self.reminderDeadline(input.due), date < end else { return nil }
         let overdue = hasTime ? date < now : date < start
         return (date, AgendaSnapshot.Reminder(
-            title: title, dueDate: dateLabel(date), dueAt: hasTime ? milliseconds(date) : nil, overdue: overdue
+            id: input.id, title: title, dueDate: Self.dateLabel(date), dueAt: hasTime ? milliseconds(date) : nil, overdue: overdue
         ))
     }
 }

@@ -57,7 +57,7 @@ test('a reminders-only snapshot preserves the previous calendar only for the sam
   expect(agenda.accept({ collectedAt: now, date: '2026-12-13', calendarAvailable: false, events: [], reminders: [{ title: 'New reminder', dueAt: null, overdue: false }] })).toBe(true);
   expect(agenda.render()).toContain('Cached calendar item');
   expect(agenda.render()).toContain('New reminder');
-  expect(agenda.render()).toContain('13.12.2026, 11:01');
+  expect(agenda.render()).toContain('13.12, 11:01');
   now += 86400000;
   expect(agenda.accept({ collectedAt: now, date: '2026-12-14', calendarAvailable: false, events: [], reminders: [] })).toBe(true);
   expect(agenda.render()).not.toContain('Cached calendar item');
@@ -81,18 +81,20 @@ test('merges today by time and reads it aloud while earlier reminders stay in th
       { title: 'Morning reminder', dueDate: '2026-12-13', dueAt: Date.parse('2026-12-13T06:30:00Z'), overdue: true },
       { title: 'Untimed reminder', dueDate: '2026-12-13', dueAt: null, overdue: false },
       { title: 'Legacy old reminder', dueAt: null, overdue: true },
+      { title: 'Last year', dueDate: '2025-12-12', dueAt: null, overdue: true },
     ],
   })).toBe(true);
   const shown = (await agenda.renderForPresentation())!;
-  expect(shown.html).toContain('<h1>План дня 13.12.2026</h1>');
-  expect(shown.html).toMatch(/aria-label="Последняя синхронизация напоминаний"[^>]*>.*13\.12\.2026, 13:00/s);
+  expect(shown.html).toContain('<h1>План дня 13.12</h1>');
+  expect(shown.html).toMatch(/aria-label="Последняя синхронизация напоминаний"[^>]*>.*13\.12, 13:00/s);
   expect(shown.html).not.toContain('Снимок Mac');
   const [today, overdue] = shown.html.split('<h2>Просрочено</h2>');
   expect(today).toMatch(/11:30.*Morning reminder.*12:00.*Planning meeting.*Без времени.*Untimed reminder/s);
   expect(today).toContain('aria-label="Календарь"');
-  expect(today).toContain('aria-label="Напоминания"');
+  expect(today).toMatch(/aria-label="Напоминание номер 1">1<\/span>/);
+  expect(today).not.toContain('🔔');
   expect(today).not.toContain('Earlier reminder');
-  expect(overdue).toMatch(/12\.12\.2026.*Без времени.*Earlier reminder.*Legacy old reminder/s);
+  expect(overdue).toMatch(/12\.12 · Без времени.*Earlier reminder.*12\.12\.2025.*Last year.*Legacy old reminder/s);
   expect(shown.speechChunks.join(' ')).toMatch(/11:30.*Morning reminder.*12:00.*Planning meeting/s);
   expect(shown.speechChunks.join(' ')).not.toContain('Earlier reminder');
 });

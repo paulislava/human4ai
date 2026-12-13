@@ -4,10 +4,12 @@ import WebSocket, { WebSocketServer } from 'ws';
 import Database from 'better-sqlite3';
 import { Request, Response, Router, urlencoded } from 'express';
 import { PlanQueue } from './codex-plan';
-import { agendaExpiresAt, AgendaEvent, DailyAgenda } from './daily-agenda';
+import { agendaExpiresAt, AgendaEvent, DailyAgenda, ReminderReference, sameReminder } from './daily-agenda';
 
 const hour = 3600000;
 const day = 24 * hour;
+const reminderStartWindow = 2 * 60000;
+const reminderResultGrace = 15 * 60000;
 const labels: Record<string, string> = {
   complete: 'Цель выполнена', completed: 'Ход завершён', active: 'Цель активна',
   in_progress: 'Ход в работе', paused: 'Приостановлена', blocked: 'Заблокирована',
@@ -46,9 +48,14 @@ type Options = {
 type Draft = { title: string; html: string; plan: string; sessionId: string; profile: string; expires: number };
 type Presentation = {
   id: string; action: 'open' | 'close'; expires: number;
-  agendaHtml?: string;
+  dailyAgenda?: { numbers: Map<number, ReminderReference>; removed: Set<number>;
+    renderLive: (nonce: string, revision: string, removed: ReadonlySet<number>) => string };
   speech?: ({ speechText: string } | { speechChunks: string[] }) & { speechExpiresAt: string };
   plan?: { title: string; html: string; text: string; viewed: boolean; approved: boolean };
+};
+type CompletionResult = 'completed' | 'not_found' | 'failed';
+type ReminderJob = {
+  id: string; reminder: ReminderReference; expires: number; delivered: boolean; result?: CompletionResult;
 };
 const token = () => randomBytes(32).toString('hex');
 const digest = (value: string) => createHash('sha256').update(value).digest();
@@ -136,11 +143,12 @@ export function createCodexStatus(
   const prune = db.prepare('DELETE FROM codex_status_snapshots WHERE collected_at <= ?');
   prune.run(now() - day);
   const presentations = new Map<string, Presentation>();
+  const reminderJobs = new Map<string, ReminderJob>();
   const requests = new Map<string, { at: number; action: string; result: object }>();
   const tickets = new Map<string, { target: string; id: string; expires: number }>();
   const cookies = new Map<string, { target: string; id: string; expires: number }>();
   const live = new WebSocketServer({ noServer: true, maxPayload: 1024 });
-  const liveSessions = new Map<WebSocket, { cookie: string; version: string }>();
+  const liveSessions = new Map<WebSocket, { cookie: string; version: string; ready: boolean }>();
   const publicOrigin = new URL(options.publicUrl);
   const revisions = new Map<string, string>();
   let staged: Draft | undefined;
@@ -169,6 +177,7 @@ export function createCodexStatus(
     if (!db.open) { clearInterval(retention); return; }
     prune.run(now() - day);
     agenda.prune();
+    pruneReminderJobs();
     if (staged && staged.expires <= now()) staged = undefined;
     for (const [target, item] of presentations) {
       if (item.expires <= now()) retirePlan(target);
@@ -325,7 +334,8 @@ export function createCodexStatus(
     if (revision === req.query.after || (expired && !req.query.after)) return res.sendStatus(204);
     if (item.action === 'close' || expired) return res.json({ revision, action: 'close' });
     const speech = includeSpeech && item.speech && Date.parse(item.speech.speechExpiresAt) > now() ? item.speech : {};
-    return res.json({ revision, action: 'open', ...(includeUrl ? { url: issueTicket(target, item.id) } : {}), ...speech });
+    return res.json({ revision, action: 'open', ...(includeUrl ? { url: issueTicket(target, item.id) } : {}),
+      ...(item.dailyAgenda ? { kind: 'daily-agenda' } : {}), ...speech });
   }
 
   router.get('/dashboard/codex/open', (req, res) => {
@@ -347,41 +357,60 @@ export function createCodexStatus(
     return session && session.expires > now() && revisions.get(session.target) === session.id ? session : undefined;
   }
 
-  function validLive(req: { headers: IncomingMessage['headers'] }) {
+  function livePresentation(req: { headers: IncomingMessage['headers'] }) {
     const session = browserSession(req);
     const presentation = session && presentations.get(session.target);
-    return Boolean(session && presentation && presentation.id === session.id && presentation.action === 'open' &&
-      presentation.expires > now() && !presentation.plan && !presentation.agendaHtml);
+    if (session && presentation?.id === session.id && presentation.action === 'open' &&
+        presentation.expires > now() && !presentation.plan) return presentation;
   }
   function version(report: ReturnType<typeof getReport>) {
     return digest(JSON.stringify({ sources: report.sources, sessions: report.sessions.map(item => item.id) })).toString('hex');
   }
+  function agendaMessage(presentation: Presentation) {
+    return JSON.stringify({ type: 'agenda-reminders', removed: [...presentation.dailyAgenda!.removed] });
+  }
   function broadcast() {
-    if (!liveSessions.size) return;
-    const current = version(getReport());
+    let current: string | undefined;
     for (const [socket, session] of liveSessions) {
-      if (!validLive({ headers: { cookie: session.cookie } })) socket.close(1008, 'expired');
-      else if (socket.readyState === WebSocket.OPEN && session.version !== current) {
-        session.version = current;
-        socket.send(JSON.stringify({ type: 'update', version: current }));
+      const presentation = livePresentation({ headers: { cookie: session.cookie } });
+      if (!presentation) {
+        socket.close(1008, 'expired');
+        continue;
       }
+      if (socket.readyState !== WebSocket.OPEN || !session.ready) continue;
+      const next = presentation.dailyAgenda ? agendaMessage(presentation) : current ??= version(getReport());
+      if (session.version === next) continue;
+      session.version = next;
+      socket.send(presentation.dailyAgenda ? next : JSON.stringify({ type: 'update', version: next }));
     }
   }
   function attach(server: Server) {
     server.on('upgrade', (req, socket, head) => {
       if (req.url !== '/dashboard/codex/live') return;
-      if (req.headers.origin !== publicOrigin.origin || !validLive(req) || liveSessions.size >= 64) {
+      const presentation = livePresentation(req);
+      if (req.headers.origin !== publicOrigin.origin || !presentation || liveSessions.size >= 64) {
         socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;
       }
       live.handleUpgrade(req, socket, head, ws => {
-        const current = version(getReport());
-        liveSessions.set(ws, { cookie: req.headers.cookie ?? '', version: current });
+        const current = presentation.dailyAgenda ? agendaMessage(presentation) : version(getReport());
+        const session = { cookie: req.headers.cookie ?? '', version: current, ready: !presentation.dailyAgenda };
+        liveSessions.set(ws, session);
         ws.on('close', () => liveSessions.delete(ws));
-        ws.on('message', () => ws.close(1008, 'unexpected message'));
+        ws.on('message', (message, binary) => {
+          const daily = presentation.dailyAgenda;
+          if (!daily || session.ready || binary || message.toString() !== 'ready:' + presentation.id ||
+              livePresentation(req) !== presentation) {
+            ws.close(1008, 'unexpected message');
+            return;
+          }
+          session.ready = true;
+          session.version = agendaMessage(presentation);
+          ws.send(session.version);
+        });
         ws.on('error', () => ws.terminate());
-        ws.send(JSON.stringify({ type: 'version', version: current }));
+        if (!presentation.dailyAgenda) ws.send(JSON.stringify({ type: 'version', version: current }));
       });
     });
     server.once('close', close);
@@ -464,9 +493,70 @@ export function createCodexStatus(
     revisions.set(target, revision);
     const time = now();
     const expires = agendaExpiresAt(time);
-    presentations.set(target, { id: revision, action: 'open', expires, agendaHtml: daily.html,
+    presentations.set(target, { id: revision, action: 'open', expires,
+      dailyAgenda: { numbers: daily.numbers, renderLive: daily.renderLive, removed: new Set() },
       speech: { speechChunks: daily.speechChunks, speechExpiresAt: new Date(Math.min(expires, time + 90000)).toISOString() } });
     return res.json({ presentationId: revision });
+  });
+
+  function pruneReminderJobs() {
+    const time = now();
+    for (const [id, job] of reminderJobs) {
+      if (job.expires + (job.delivered ? reminderResultGrace : 0) <= time) reminderJobs.delete(id);
+    }
+  }
+
+  router.post('/api/codex/presentations/:target/daily-agenda/reminders/:number/complete', (req, res) => {
+    const target = req.params.target;
+    const screen = Object.hasOwn(options.targets, target) ? options.targets[target] : undefined;
+    if (!screen || !authorized(req, screen.token)) return res.sendStatus(401);
+    const presentation = presentations.get(target);
+    if (!presentation?.dailyAgenda || presentation.id !== req.body?.presentationId ||
+        presentation.expires <= now()) return res.sendStatus(409);
+    const visible = [...liveSessions].some(([socket, session]) => session.ready && socket.readyState === WebSocket.OPEN &&
+      livePresentation({ headers: { cookie: session.cookie } }) === presentation);
+    if (!visible) return res.sendStatus(409);
+    if (!/^[1-9]\d{0,2}$/.test(req.params.number) || Number(req.params.number) > 300) return res.sendStatus(404);
+    const number = Number(req.params.number);
+    const reference = presentation.dailyAgenda.numbers.get(number);
+    if (!reference) return res.sendStatus(404);
+    if (presentation.dailyAgenda.removed.has(number)) return res.sendStatus(204);
+    pruneReminderJobs();
+    if ([...reminderJobs.values()].some(job => !job.result && sameReminder(job.reminder, reference))) return res.sendStatus(202);
+    if (reminderJobs.size >= 300) return res.sendStatus(429);
+    const id = token();
+    reminderJobs.set(id, { id, reminder: reference, delivered: false, expires: now() + reminderStartWindow });
+    return res.sendStatus(202);
+  });
+
+  router.get('/api/daily-agenda/reminders/completions/next', (req, res) => {
+    if (!authorized(req, options.agendaToken)) return res.sendStatus(401);
+    pruneReminderJobs();
+    for (const job of reminderJobs.values()) {
+      if (job.result) continue;
+      job.delivered = true;
+      return res.json({ id: job.id, ...job.reminder, expiresAt: job.expires });
+    }
+    return res.sendStatus(204);
+  });
+
+  router.post('/api/daily-agenda/reminders/completions/:id/result', (req, res) => {
+    if (!authorized(req, options.agendaToken)) return res.sendStatus(401);
+    const result = req.body?.status;
+    if (result !== 'completed' && result !== 'not_found' && result !== 'failed') return res.sendStatus(400);
+    const job = reminderJobs.get(req.params.id);
+    if (!job?.delivered || job.expires + reminderResultGrace <= now()) return res.sendStatus(409);
+    if (job.result) return res.sendStatus(job.result === result ? 204 : 409);
+    if (result === 'completed') {
+      agenda.complete(job.reminder);
+      for (const { dailyAgenda: daily } of presentations.values()) {
+        if (!daily) continue;
+        for (const [number, reference] of daily.numbers) if (sameReminder(reference, job.reminder)) daily.removed.add(number);
+      }
+      broadcast();
+    }
+    job.result = result;
+    return res.sendStatus(204);
   });
 
   router.post('/api/codex/presentations/:source/show-staged-plan', (req, res) => {
@@ -499,13 +589,13 @@ export function createCodexStatus(
     if (!presentation || presentation.expires <= now()) return res.sendStatus(401);
     res.set('Referrer-Policy', 'same-origin');
     res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
-    if (presentation.agendaHtml) return res.type('html').send(presentation.agendaHtml);
     if (presentation.plan) {
       presentation.plan.viewed = true;
       return res.type('html').send(renderPlan(presentation.id, presentation.plan));
     }
     const nonce = randomBytes(16).toString('base64');
     res.set('Content-Security-Policy', `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'self' wss://${publicOrigin.host}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`);
+    if (presentation.dailyAgenda) return res.type('html').send(presentation.dailyAgenda.renderLive(nonce, presentation.id, presentation.dailyAgenda.removed));
     const report = getReport();
     return res.type('html').send(render(report, nonce, version(report)));
   });

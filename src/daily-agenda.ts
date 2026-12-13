@@ -12,7 +12,8 @@ const escape = (text: string) => text.replace(/[&<>"']/g, character =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]!);
 
 export interface AgendaEvent { title: string; startAt: number; endAt: number; allDay: boolean }
-interface AgendaReminder { title: string; dueDate?: string; dueAt: number | null; overdue: boolean }
+export interface ReminderReference { reminderId: string; dueDate: string; dueAt: number | null }
+interface AgendaReminder { id?: string; title: string; dueDate?: string; dueAt: number | null; overdue: boolean }
 interface Snapshot { collectedAt: number; date: string; events: AgendaEvent[]; reminders: AgendaReminder[]; calendarAvailable?: boolean }
 
 function record(input: unknown): Record<string, unknown> | undefined {
@@ -49,17 +50,23 @@ function reminder(input: unknown): AgendaReminder | undefined {
   const dueDate = row.dueDate;
   if (dueDate !== undefined && (typeof dueDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dueDate) ||
       (row.dueAt !== null && dateAt(row.dueAt) !== dueDate))) return;
-  return { title, dueAt: row.dueAt, overdue: row.overdue, ...(dueDate === undefined ? {} : { dueDate }) };
+  const id = row.id;
+  if (id !== undefined && (typeof id !== 'string' || !id || id.length > 512 || /[\x00-\x1f\x7f]/.test(id) || !dueDate)) return;
+  return { id, title, dueAt: row.dueAt, overdue: row.overdue, ...(dueDate === undefined ? {} : { dueDate }) };
 }
 
 type TimelineItem = {
   title: string; source: 'calendar' | 'reminder'; time: string; sayTime: string; order: number; date?: string;
+  number?: number; reference?: ReminderReference;
 };
 
-const dateLabel = (date: string) => date.split('-').reverse().join('.');
+const dateLabel = (date: string, today: string) =>
+  (date.slice(0, 4) === today.slice(0, 4) ? date.slice(5) : date).split('-').reverse().join('.');
+export const sameReminder = (a: ReminderReference, b: ReminderReference) =>
+  a.reminderId === b.reminderId && a.dueDate === b.dueDate && a.dueAt === b.dueAt;
 const sources = {
   calendar: { label: 'Календарь', icon: '📅', singular: 'Событие' },
-  reminder: { label: 'Напоминания', icon: '🔔', singular: 'Напоминание' },
+  reminder: { singular: 'Напоминание' },
 };
 
 function timeline(snapshot: Snapshot) {
@@ -81,6 +88,9 @@ function timeline(snapshot: Snapshot) {
     const isEarlier = date ? date < snapshot.date : reminder.overdue;
     const item: TimelineItem = {
       source: 'reminder', title: reminder.title, date,
+      ...(reminder.id && reminder.dueDate ? {
+        reference: { reminderId: reminder.id, dueDate: reminder.dueDate, dueAt: reminder.dueAt },
+      } : {}),
       time: reminder.dueAt === null ? 'Без времени' : clock.format(reminder.dueAt),
       sayTime: reminder.dueAt === null ? 'без времени' : 'в ' + clock.format(reminder.dueAt),
       order: reminder.dueAt ?? Infinity,
@@ -90,6 +100,10 @@ function timeline(snapshot: Snapshot) {
   }
   today.sort((a, b) => a.order - b.order || a.title.localeCompare(b.title, 'ru'));
   overdue.sort((a, b) => (b.date ?? '').localeCompare(a.date ?? '') || a.order - b.order || a.title.localeCompare(b.title, 'ru'));
+  let number = 0;
+  for (const item of [...today, ...overdue]) {
+    if (item.source === 'reminder') item.number = ++number;
+  }
   return { today, overdue };
 }
 
@@ -109,10 +123,13 @@ function speechChunks(lines: string[]): string[] {
   return chunks;
 }
 
-function agendaRow(item: TimelineItem, showDate = false): string {
-  const source = sources[item.source];
-  return `<li><span class="source ${item.source}" role="img" aria-label="${source.label}">${source.icon}</span>
-  <span class="time">${showDate && item.date ? dateLabel(item.date) + ' · ' : ''}${item.time}</span><strong>${escape(item.title)}</strong></li>`;
+function agendaRow(item: TimelineItem, today: string, showDate = false): string {
+  const number = item.number === undefined ? '' : ` data-reminder-number="${item.number}"`;
+  const source = item.number === undefined
+    ? `<span class="source calendar" role="img" aria-label="${sources.calendar.label}">${sources.calendar.icon}</span>`
+    : `<span class="source reminder" role="img" aria-label="Напоминание номер ${item.number}">${item.number}</span>`;
+  return `<li${number}>${source}
+  <span class="time">${showDate && item.date ? dateLabel(item.date, today) + ' · ' : ''}${item.time}</span><strong>${escape(item.title)}</strong></li>`;
 }
 
 export class DailyAgenda {
@@ -200,6 +217,14 @@ export class DailyAgenda {
     return snapshot && this.present(snapshot, snapshot.collectedAt);
   }
 
+  complete(reference: ReminderReference) {
+    const snapshot = this.currentSnapshot();
+    if (!snapshot) return;
+    const reminders = snapshot.reminders.filter(reminder => !reminder.id || !reminder.dueDate ||
+      !sameReminder(reference, { reminderId: reminder.id, dueAt: reminder.dueAt, dueDate: reminder.dueDate }));
+    if (reminders.length !== snapshot.reminders.length) this.store({ ...snapshot, reminders });
+  }
+
   private currentSnapshot() {
     if (!this.snapshot || this.snapshot.date !== dateAt(this.now())) this.prune();
     return this.snapshot;
@@ -216,31 +241,92 @@ export class DailyAgenda {
       `Событий в календаре: ${items.today.filter(item => item.source === 'calendar').length}.`;
     const reminders = remindersAt === undefined ? 'Снимок напоминаний ещё не получен.' :
       `Напоминаний на сегодня: ${items.today.filter(item => item.source === 'reminder').length}.`;
-    const spoken = items.today.map(item => `${sources[item.source].singular} ${item.sayTime}. ${item.title}.`);
+    const spoken = items.today.map(item => `${sources[item.source].singular}${item.number === undefined ? '' : ' номер ' + item.number} ${item.sayTime}. ${item.title}.`);
+    const numbers = new Map<number, ReminderReference>();
+    for (const item of [...items.today, ...items.overdue]) if (item.number && item.reference) numbers.set(item.number, item.reference);
     return {
       html: this.renderSnapshot(snapshot, remindersAt, items),
+      numbers,
+      renderLive: (nonce: string, revision: string, removed: ReadonlySet<number>) =>
+        this.renderSnapshot(snapshot, remindersAt, items, { nonce, revision, removed }),
       speechChunks: speechChunks(['Показываю план на сегодня.', calendar, reminders, ...spoken]),
     };
   }
 
-  private renderSnapshot(snapshot: Snapshot, remindersAt?: number, items = timeline(snapshot)) {
-    const today = items.today.map(item => agendaRow(item)).join('');
-    const overdue = items.overdue.map(item => agendaRow(item, true)).join('');
+  private renderSnapshot(snapshot: Snapshot, remindersAt?: number, items = timeline(snapshot),
+    live?: { nonce: string; revision: string; removed: ReadonlySet<number> }) {
+    const shown = (item: TimelineItem) => item.number === undefined || !live?.removed.has(item.number);
+    const today = items.today.filter(shown).map(item => agendaRow(item, snapshot.date)).join('');
+    const overdue = items.overdue.filter(shown).map(item => agendaRow(item, snapshot.date, true)).join('');
     const sync = remindersAt === undefined ? '' :
-      `<span class="sync" aria-label="Последняя синхронизация напоминаний"><span aria-hidden="true">⟳</span> <time datetime="${new Date(remindersAt).toISOString()}">${dateLabel(dateAt(remindersAt))}, ${clock.format(remindersAt)}</time></span>`;
+      `<span class="sync" aria-label="Последняя синхронизация напоминаний"><span aria-hidden="true">⟳</span> <time datetime="${new Date(remindersAt).toISOString()}">${dateLabel(dateAt(remindersAt), snapshot.date)}, ${clock.format(remindersAt)}</time></span>`;
     return `<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>План дня</title>
     <style>body{background:#131923;color:#f5f7fa;font:clamp(16px,2.1vw,26px)/1.4 system-ui;padding:clamp(1rem,4vw,3rem);margin:auto}main{max-width:62rem;margin-inline:auto}
     header{display:flex;align-items:baseline;justify-content:space-between;gap:.65em 1.5em;flex-wrap:wrap}
     h1{margin:0}h2{font-size:1.08em;margin:1.4em 0 .35em}p,.time,.sync{color:#b6c1d5}.sync{margin-left:auto;white-space:nowrap;font-size:.72em;font-variant-numeric:tabular-nums}
     ul{padding:0;margin:0;list-style:none}li{display:grid;grid-template-columns:2em minmax(7em,auto) minmax(0,1fr);align-items:center;gap:.65em;padding:.5em 0;border-bottom:1px solid #45536a}
     .source{display:grid;place-items:center;width:2em;height:2em;border-radius:.55em;font-size:.82em;background:#233b56}
-    .source.reminder{background:#463821}.time{font-variant-numeric:tabular-nums;font-size:.83em}strong{overflow-wrap:anywhere}
+    .source.reminder{background:#463821;color:#ffd88a;font-weight:700;font-variant-numeric:tabular-nums}.time{font-variant-numeric:tabular-nums;font-size:.83em}strong{overflow-wrap:anywhere}
     @media(max-width:520px){li{grid-template-columns:2em minmax(0,1fr)}.source{grid-row:span 2}strong{grid-column:2}}</style>
-    <header><h1>План дня ${dateLabel(snapshot.date)}</h1>${sync}</header><main>
+    <header><h1>План дня ${dateLabel(snapshot.date, snapshot.date)}</h1>${sync}</header><main>
     ${snapshot.calendarAvailable === false ? '<p>Снимок календаря недоступен.</p>' : ''}
     ${today ? `<section aria-label="Сегодня"><ul>${today}</ul></section>` : ''}
     ${!today && snapshot.calendarAvailable !== false ? (remindersAt === undefined ? '<p>На сегодня нет запланированных событий.</p>' : '<p>На сегодня нет запланированных событий и напоминаний.</p>') : ''}
     ${overdue ? `<section><h2>Просрочено</h2><ul>${overdue}</ul></section>` : ''}
-    </main></html>`;
+    </main>${live ? agendaLiveScript(live.nonce, live.revision) : ''}</html>`;
   }
+}
+
+
+function agendaLiveScript(nonce: string, revision: string) {
+  return `<script nonce="${nonce}">
+    (() => {
+      let socket;
+      let retry;
+      function remove(number) {
+        if (!Number.isInteger(number) || number < 1 || number > 300) return;
+        const row = document.querySelector('[data-reminder-number="' + number + '"]');
+        if (!row || row.dataset.removing) return;
+        row.dataset.removing = 'true';
+        const list = row.parentElement;
+        const finish = () => {
+          row.remove();
+          if (list && !list.children.length) list.closest('section')?.remove();
+        };
+        if (!row.animate || matchMedia('(prefers-reduced-motion: reduce)').matches) { finish(); return; }
+        row.style.overflow = 'hidden';
+        const animation = row.animate([
+          { opacity: 1, transform: 'translateX(0)', maxHeight: row.offsetHeight + 'px' },
+          { opacity: 0, transform: 'translateX(1.5rem)', maxHeight: '0px', paddingBlock: 0, borderWidth: 0 }
+        ], { duration: 320, easing: 'ease-in-out', fill: 'forwards' });
+        animation.onfinish = finish;
+        animation.oncancel = finish;
+      }
+      function connect() {
+        if (document.hidden || socket) return;
+        const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/dashboard/codex/live');
+        socket = ws;
+        ws.onopen = () => { if (!document.hidden && socket === ws) ws.send(${JSON.stringify('ready:' + revision)}); };
+        ws.onmessage = event => {
+          const message = JSON.parse(event.data);
+          if (message.type === 'agenda-reminders' && Array.isArray(message.removed)) message.removed.forEach(remove);
+        };
+        ws.onclose = event => {
+          if (socket !== ws) return;
+          socket = undefined;
+          if (event.code !== 1008 && !document.hidden) retry = setTimeout(connect, 2000);
+        };
+      }
+      function disconnect() {
+        clearTimeout(retry);
+        const ws = socket;
+        socket = undefined;
+        if (ws) ws.close();
+      }
+      connect();
+      document.addEventListener('visibilitychange', () => document.hidden ? disconnect() : connect());
+      window.addEventListener('pagehide', disconnect);
+      window.addEventListener('pageshow', connect);
+    })();
+  </script>`;
 }

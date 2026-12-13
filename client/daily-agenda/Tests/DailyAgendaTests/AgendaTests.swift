@@ -114,3 +114,28 @@ private func instant(_ text: String) -> Date {
     #expect(snapshot.reminders.count == 200)
     #expect(snapshot.reminders.contains { $0.title == "Today" })
 }
+
+@Test func `retains identifiers for same-name reminders in the snapshot`() throws {
+    let day = AgendaDay(at: instant("2026-12-13T08:00:00Z"))
+    let due = DateComponents(year: 2026, month: 12, day: 13)
+    let inputs = ["id-1", "id-2"].map {
+        ReminderInput(title: "Одинаковое название", due: due, completed: false, id: $0)
+    }
+    let snapshot = day.snapshot(from: AgendaRecords(events: [], reminders: inputs))
+    let json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)) as? [String: Any])
+    let reminders = try #require(json["reminders"] as? [[String: Any]])
+    #expect(Set(reminders.compactMap { $0["id"] as? String }) == ["id-1", "id-2"])
+}
+
+@Test func `completion deadline matches the snapshot occurrence only`() {
+    let allDay = DateComponents(year: 2026, month: 12, day: 13)
+    let nextOccurrence = DateComponents(year: 2026, month: 12, day: 14)
+    let timed = DateComponents(timeZone: TimeZone(identifier: "Europe/Moscow"),
+                               year: 2026, month: 12, day: 12, hour: 23)
+    #expect(AgendaDay.matchesReminderDeadline(allDay, date: "2026-12-13", at: nil))
+    #expect(!AgendaDay.matchesReminderDeadline(nextOccurrence, date: "2026-12-13", at: nil))
+    let timedAt = Int64(instant("2026-12-12T20:00:00Z").timeIntervalSince1970 * 1000)
+    #expect(AgendaDay.matchesReminderDeadline(timed, date: "2026-12-13", at: timedAt))
+    #expect(!AgendaDay.matchesReminderDeadline(timed, date: "2026-12-13", at: nil))
+    #expect(!AgendaDay.matchesReminderDeadline(timed, date: "2026-12-12", at: timedAt))
+}

@@ -7,6 +7,14 @@ public enum AgendaUploadError: Error {
 }
 
 public func agendaUploadRequest(origin: URL, token: String, snapshot: AgendaSnapshot) throws -> URLRequest {
+    var request = try agendaRequest(origin: origin, token: token, path: "/api/daily-agenda/snapshot")
+    request.httpMethod = "PUT"
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.httpBody = try JSONEncoder().encode(snapshot)
+    return request
+}
+
+func agendaRequest(origin: URL, token: String, path: String) throws -> URLRequest {
     guard var url = URLComponents(url: origin, resolvingAgainstBaseURL: false),
           let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
           url.query == nil, url.fragment == nil, ["", "/"].contains(url.path),
@@ -14,12 +22,9 @@ public func agendaUploadRequest(origin: URL, token: String, snapshot: AgendaSnap
           !token.isEmpty, token.utf8.allSatisfy({ (33...126).contains($0) }) else {
         throw AgendaUploadError.invalidSettings
     }
-    url.path = "/api/daily-agenda/snapshot"
+    url.path = path
     guard let endpoint = url.url else { throw AgendaUploadError.invalidSettings }
-    var request = URLRequest(url: endpoint, timeoutInterval: 15)
-    request.httpMethod = "PUT"
+    var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
     request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.httpBody = try JSONEncoder().encode(snapshot)
     return request
 }
