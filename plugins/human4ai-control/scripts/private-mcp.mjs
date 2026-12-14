@@ -490,9 +490,19 @@ async function callUnified(request, signal) {
         const args = params.arguments;
         const message = upstreamToolError(response.result);
         const gitHubTarget = localGitHubTarget(message, args?.url);
-        if (gitHubTarget) return result(id, await waitWithLocalCi(localGitHub, gitHubTarget, args.timeout_seconds, startedAt, signal));
         const gitLabTarget = localGitLabTarget(message, args?.url);
-        if (gitLabTarget) return result(id, await waitWithLocalCi(localGitLab, gitLabTarget, args.timeout_seconds, startedAt, signal));
+        let localResponse;
+        if (gitHubTarget) {
+          localResponse = await waitWithLocalCi(localGitHub, gitHubTarget, args.timeout_seconds, startedAt, signal);
+          if (!localResponse.isError) return result(id, localResponse);
+        }
+        // A standalone Actions job URL can also match a legacy GitLab job URL
+        // for a project ending in /actions. Keep that route on GitHub access failure.
+        if (gitLabTarget) {
+          const gitLabResponse = await waitWithLocalCi(localGitLab, gitLabTarget, args.timeout_seconds, startedAt, signal);
+          if (!gitLabResponse.isError || !localResponse) localResponse = gitLabResponse;
+        }
+        if (localResponse) return result(id, localResponse);
       }
       return response;
     }

@@ -118,15 +118,19 @@ https.request = (url, options, callback) => {
   });
   return request;
 };
-const localCiDirectory = process.env.HUMAN4AI_TEST_LOCAL_GITLAB ?? process.env.HUMAN4AI_TEST_LOCAL_GITHUB;
-if (localCiDirectory) {
+const gitLabDirectory = process.env.HUMAN4AI_TEST_LOCAL_GITLAB;
+const gitHubDirectory = process.env.HUMAN4AI_TEST_LOCAL_GITHUB;
+if (gitLabDirectory || gitHubDirectory) {
   const original = childProcess.execFile;
   const invoke = promisify(original);
-  function curlPath(command) {
-    return command === '/usr/bin/curl' || command === 'curl' ? join(localCiDirectory, 'curl') : command;
+  function curlPath(command, args) {
+    if (command !== '/usr/bin/curl' && command !== 'curl') return command;
+    const isGitLab = new URL(args.at(-1)).pathname.startsWith('/api/v4/');
+    const directory = isGitLab ? gitLabDirectory : gitHubDirectory;
+    return join(directory ?? gitLabDirectory ?? gitHubDirectory, 'curl');
   }
-  function execFile(command, ...args) { return original(curlPath(command), ...args); }
-  execFile[promisify.custom] = (command, ...args) => invoke(curlPath(command), ...args);
+  function execFile(command, ...args) { return original(curlPath(command, args[0]), ...args); }
+  execFile[promisify.custom] = (command, ...args) => invoke(curlPath(command, args[0]), ...args);
   childProcess.execFile = execFile;
 }
 syncBuiltinESMExports();
@@ -724,6 +728,7 @@ test('wait_ci reads the local gh account for GitHub.com, custom GHES and the ten
     } else {
       assert.equal(call.tokenMatched, true);
       assert.equal(call.args[0], '--disable');
+      assert.equal(call.args.some((arg) => /^-[a-z]*L[a-z]*$/i.test(arg)), false);
       assert.equal(call.args[call.args.indexOf('--proto') + 1], '=https');
       assert.equal(call.args[call.args.indexOf('--header') + 1], '@-');
     }
@@ -769,6 +774,31 @@ test('wait_ci preserves terminal results and refuses ambiguous GitHub host or un
     assert.equal(result?.content[0].text, expected);
   }
   assert.deepEqual(await local.calls(), []);
+});
+
+test('wait_ci preserves a legacy GitLab job URL when a GitHub job with the same URL shape is unavailable', { timeout: 5000 }, async (t) => {
+  const host = 'legacy-ci.example';
+  const url = `https://${host}/owner/repo/actions/jobs/11`;
+  const gitHubApi = `https://${host}/api/v3/repos/owner/repo/actions/jobs/11`;
+  const gitLabApi = `https://${host}/api/v4/projects/owner%2Frepo%2Factions/jobs/11`;
+  const gitHub = await fakeLocalGitHub(t, {
+    credentials: { [host]: 'dummy-github-token' },
+    responses: { [gitHubApi]: { status: 404, host, data: {} } },
+  });
+  const gitLab = await fakeLocalGitLab(t, {
+    tokens: { [host]: 'dummy-gitlab-token' },
+    responses: [{ status: 200, data: { id: 11, status: 'success' } }],
+  });
+  const mcp = await openMcp(t, { env: { ...gitLab.env, ...gitHub.env }, intercept: rejectExternalGitLab });
+  const { result } = await mcp.request('tools/call', { name: 'wait_ci', arguments: { url } });
+  assert.equal(result?.isError, undefined, result?.content[0]?.text);
+  assert.equal(result?.structuredContent?.project, 'owner/repo/actions');
+  assert.equal(result?.structuredContent?.outcome, 'success');
+  assert.equal(result?.structuredContent?.source, 'local_cli');
+  for (const [provider, api] of [[gitHub, gitHubApi], [gitLab, gitLabApi]]) {
+    const calls = (await provider.calls()).filter(({ command }) => command === 'curl');
+    assert.deepEqual(calls.map(({ args, tokenMatched }) => [args.at(-1), tokenMatched]), [[api, true]]);
+  }
 });
 
 test('wait_ci rejects mismatched run, attempt and redirect from the selected GitHub API', { timeout: 5000 }, async (t) => {
