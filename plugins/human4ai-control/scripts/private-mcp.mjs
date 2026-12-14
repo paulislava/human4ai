@@ -28,10 +28,17 @@ try {
       origin.pathname !== '/' || origin.search || origin.hash) throw new Error();
 
   const services = unified ? Object.keys(routes) : [service];
+  const ownerToken = config.ownerToken;
+  if (ownerToken !== undefined && (!unified || typeof ownerToken !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(ownerToken) || services.some((name) => Object.hasOwn(config, name)))) {
+    throw new Error();
+  }
   const tokens = new Set();
   for (const name of services) {
-    const token = config[name];
-    if (typeof token !== 'string' || !/^\S{32,}$/.test(token) || tokens.has(token)) throw new Error();
+    const token = ownerToken ?? config[name];
+    if (ownerToken === undefined && (typeof token !== 'string' || !/^\S{32,}$/.test(token) || tokens.has(token))) {
+      throw new Error();
+    }
     tokens.add(token);
     endpoints.set(name, { url: new URL(routes[name], origin), token });
   }

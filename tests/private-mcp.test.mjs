@@ -133,11 +133,12 @@ function result(source, request) {
   };
 }
 
-async function openMcp(t, { mode = 'all', catalogs = {}, intercept, mockClock = false } = {}) {
+async function openMcp(t, { mode = 'all', catalogs = {}, intercept, mockClock = false, ownerToken } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'human4ai-private-mcp-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const configPath = join(directory, 'mcp.json');
-  const effectiveCredentials = mode === 'all' ? credentials : { [mode]: credentials[mode] };
+  const effectiveCredentials = ownerToken ? { ownerToken }
+    : mode === 'all' ? credentials : { [mode]: credentials[mode] };
   await writeFile(configPath, JSON.stringify({ origin, ...effectiveCredentials }), { mode: 0o600 });
   const child = fork(server, [mode, configPath], {
     execArgv: ['--import', preload],
@@ -184,7 +185,7 @@ async function openMcp(t, { mode = 'all', catalogs = {}, intercept, mockClock = 
     const { origin: requestOrigin, pathname } = new URL(url);
     const service = services[pathname];
     if (requestOrigin !== origin || method !== 'POST' || !service ||
-        authorization !== `Bearer ${credentials[service.key]}`) {
+        authorization !== `Bearer ${ownerToken ?? credentials[service.key]}`) {
       reply({ status: 401 });
       return;
     }
@@ -245,6 +246,19 @@ test('all exposes the 18 upstream tools with their schemas and routes every call
       assert.deepEqual(response.result, result(pathname, { params: { arguments: args } }));
     }
   }
+});
+
+test('all discovers all 18 tools and calls each endpoint using only the dedicated owner key', { timeout: 5000 }, async (t) => {
+  const ownerToken = 'a1'.repeat(32);
+  const mcp = await openMcp(t, { ownerToken });
+  await mcp.initialize();
+  const { result: catalog } = await mcp.request('tools/list');
+  assert.equal(catalog.tools.length, 18);
+  for (const [path, { names }] of Object.entries(services)) {
+    const { result } = await mcp.request('tools/call', { name: names[0], arguments: {} });
+    assert.equal(result.structuredContent.source, path);
+  }
+  assert.equal(new Set(mcp.requests.map(({ authorization }) => authorization)).size, 1);
 });
 
 test('all discovers and routes tools added by an upstream service', { timeout: 5000 }, async (t) => {

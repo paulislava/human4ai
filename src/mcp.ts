@@ -5,6 +5,7 @@ import { config } from './config';
 import { parseAskThreadId } from './ask-thread';
 import { GitHubWaiter, isGitHubActionsUrl } from './github';
 import { GITLAB_WAIT_MAX_MS, GitLabWaiter } from './gitlab';
+import { hasOwnerMcpBearer } from './owner-mcp-auth';
 import { sendVoiceNotice } from './voice/notice';
 import { VoiceService } from './voice/voice.service';
 
@@ -261,6 +262,7 @@ export function createMcpRouter(
   voice: VoiceService,
   gitlab?: GitLabWaiter,
   github?: GitHubWaiter,
+  ownerMcpToken?: Buffer,
 ): Router {
   const router = Router();
 
@@ -490,17 +492,22 @@ export function createMcpRouter(
   }
 
   function authenticate(req: Request, res: Response, next: NextFunction): void {
+    const ownerToken = req.method === 'POST' ? ownerMcpToken : undefined;
+    if (hasOwnerMcpBearer(req, ownerToken)) {
+      next();
+      return;
+    }
     if (!config.mcp.token) {
-      res.status(503).json({ error: 'MCP_TOKEN не задан' });
+      if (ownerToken) res.status(401).json({ error: 'unauthorized' });
+      else res.status(503).json({ error: 'MCP_TOKEN не задан' });
       return;
     }
 
     const header = (req.header('authorization') ?? '').trim();
     const got = header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : header;
-    const want = config.mcp.token;
-    const ok =
-      got.length === want.length &&
-      crypto.timingSafeEqual(Buffer.from(got), Buffer.from(want));
+    const offered = Buffer.from(got);
+    const expected = Buffer.from(config.mcp.token);
+    const ok = offered.length === expected.length && crypto.timingSafeEqual(offered, expected);
 
     if (!ok) {
       res.status(401).json({ error: 'unauthorized' });

@@ -4,6 +4,7 @@ import WebSocket, { WebSocketServer } from 'ws';
 import Database from 'better-sqlite3';
 import { Request, Response, Router, urlencoded } from 'express';
 import { PlanQueue } from './codex-plan';
+import { hasOwnerMcpBearer } from './owner-mcp-auth';
 const hour = 3600000;
 const day = 24 * hour;
 const labels: Record<string, string> = {
@@ -130,6 +131,7 @@ export function createCodexStatus(
   options: Options,
   now = Date.now,
   enrollment?: Enrollment,
+  ownerMcpToken?: Buffer,
 ) {
   const router = Router();
   const plans = new PlanQueue(db, now);
@@ -541,7 +543,10 @@ export function createCodexStatus(
     profile: { type: 'string', enum: ['codex', 'codex-sokrat'] },
   };
   router.post('/mcp/plans', (req, res) => {
-    if (!authorized(req, options.planToken) || req.header('origin')) return res.sendStatus(401);
+    const isOwner = Boolean(options.planToken && options.executionToken) && hasOwnerMcpBearer(req, ownerMcpToken);
+    if (req.header('origin') || (!isOwner && !authorized(req, options.planToken))) {
+      return res.sendStatus(401);
+    }
     const { id, method, params } = req.body ?? {};
     if (id === undefined || id === null) return res.sendStatus(202);
     const reply = (result: object) => res.json({ jsonrpc: '2.0', id, result });
@@ -585,7 +590,9 @@ export function createCodexStatus(
   router.get('/mcp/plans', (_req, res) => res.sendStatus(405));
 
   router.post('/mcp/codex-status', (req, res) => {
-    if (!authorized(req, options.readToken)) return res.status(401).json({ error: 'unauthorized' });
+    if (!hasOwnerMcpBearer(req, ownerMcpToken) && !authorized(req, options.readToken)) {
+      return res.status(401).json({ error: 'unauthorized' });
+    }
     const { id, method } = req.body ?? {};
     if (id === undefined || id === null) return res.sendStatus(202);
     let result: object;

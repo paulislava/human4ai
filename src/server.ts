@@ -8,6 +8,7 @@ import { AskChannel, AskService, AskStore } from './asks';
 import { CaptchaOrchestrator } from './orchestrator';
 import { createAliceRouter } from './alice';
 import { createMcpRouter } from './mcp';
+import { readOwnerMcpToken } from './owner-mcp-auth';
 import { createOcrRouter } from './ocr';
 import { createGitLabWebhookRouter, GitLabWaitService, GitLabWaiter } from './gitlab';
 import { GitHubWaitService } from './github';
@@ -28,6 +29,25 @@ export function createServer(
   gitlabWaiter?: GitLabWaiter,
   localMcpAuth?: RequestHandler,
 ) {
+  const env = process.env;
+  const ownerMcpToken = readOwnerMcpToken(env.HUMAN4AI_OWNER_MCP_TOKEN, [
+    config.mcp.token,
+    ...config.clientTokens.keys(),
+    ...config.bridge.tokens.keys(),
+    config.voice.aliceSecret,
+    config.voice.yandexToken,
+    config.gitlab.webhookToken,
+    env.SMART_HOME_MCP_TOKEN,
+    env.SMART_HOME_YANDEX_CLIENT_SECRET,
+    env.SMART_HOME_YANDEX_DIALOGS_TOKEN,
+    env.CODEX_PLAN_MCP_TOKEN,
+    env.CODEX_PLAN_EXECUTION_TOKEN,
+    env.CODEX_STATUS_READ_TOKEN,
+    env.CODEX_STATUS_MAC_TOKEN,
+    env.CODEX_STATUS_DESKTOP_TOKEN,
+    env.CODEX_STATUS_LIVING_TOKEN,
+    env.CODEX_STATUS_OFFICE_TOKEN,
+  ]);
   const app = express();
   const gitlab =
     gitlabWaiter ??
@@ -44,14 +64,14 @@ export function createServer(
 
   app.use('/api/ocr', authenticate, createOcrRouter());
 
-  const smartHomeOptions = smartHomeConfigFromEnv(process.env, config.databasePath);
+  const smartHomeOptions = smartHomeConfigFromEnv(env, config.databasePath);
   const smartHome = smartHomeOptions ? createManagedSmartHomeRegistry(smartHomeOptions, store.db) : undefined;
-  if (smartHomeOptions) app.use(createSmartHomeRouter(smartHomeOptions, { db: store.db }));
+  if (smartHomeOptions) app.use(createSmartHomeRouter(smartHomeOptions, { db: store.db, ownerMcpToken }));
 
   // Картинки капчи в base64 — стандартного лимита в 100kb не хватает.
   app.use(express.json({ limit: '10mb' }));
 
-  const statusOptions = codexStatusOptions(process.env, config.publicUrl);
+  const statusOptions = codexStatusOptions(env, config.publicUrl);
   if (statusOptions) {
     const codexStatus = createCodexStatus(store.db, statusOptions, Date.now, smartHome && {
       async display(target, screen) {
@@ -79,7 +99,7 @@ export function createServer(
       retireApproval(target, revision) {
         smartHome.remove(`codex-plan:${target}:${revision}`);
       },
-    });
+    }, ownerMcpToken);
     app.use(codexStatus.router);
     app.locals.attachCodexStatus = codexStatus.attach;
     app.locals.closeCodexStatus = codexStatus.close;
@@ -93,7 +113,7 @@ export function createServer(
       asks: asks.service.isAvailable(),
       voice: asks.service.isAvailable('voice'),
       voiceQueue: asks.store.voicePending().length,
-      mcp: Boolean(config.mcp.token),
+      mcp: Boolean(config.mcp.token || ownerMcpToken),
       gitlab: gitlab.isConfigured(),
     });
   });
@@ -106,7 +126,7 @@ export function createServer(
     app.use(createGitLabWebhookRouter(gitlab));
   }
   if (localMcpAuth) app.post('/mcp', localMcpAuth);
-  app.use(createMcpRouter(asks, voice, gitlab, new GitHubWaitService(config.github)));
+  app.use(createMcpRouter(asks, voice, gitlab, new GitHubWaitService(config.github), ownerMcpToken));
 
   /** Колонки, которые видно из домашней локалки — для диагностики. */
   app.get('/api/voice/stations', authenticate, async (_req, res) => {

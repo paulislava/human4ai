@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import express, { NextFunction, Request, Response } from 'express';
+import { hasOwnerMcpBearer } from './owner-mcp-auth';
 import { capabilityType, digest, onOff, SmartHomeStore } from './smart-home-store';
 import { InputError, object, parseWebhooks, sendWebhook, Webhook, WebhookSender } from './smart-home-webhook';
 
@@ -203,6 +204,7 @@ export function createManagedSmartHomeRegistry(config: Pick<SmartHomeConfig, 'en
 
 export function createSmartHomeRouter(config: SmartHomeConfig, options: {
   db?: Database.Database;
+  ownerMcpToken?: Buffer;
   outbound?: WebhookSender;
   notify?: WebhookSender;
 } = {}) {
@@ -332,7 +334,8 @@ export function createSmartHomeRouter(config: SmartHomeConfig, options: {
   }
 
   function privateMcp(req: Request, res: Response, next: NextFunction) {
-    if (!sameSecret(bearer(req), config.mcpToken)) {
+    const isOwner = req.method === 'POST' && hasOwnerMcpBearer(req, options.ownerMcpToken);
+    if (!isOwner && !sameSecret(bearer(req), config.mcpToken)) {
       res.set('WWW-Authenticate', 'Bearer').sendStatus(401);
       return;
     }
