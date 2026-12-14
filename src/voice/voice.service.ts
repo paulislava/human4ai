@@ -6,7 +6,7 @@ import { BridgeStation } from '../bridge/protocol';
 
 interface VoiceBridge {
   hasCapability(capability: string): boolean;
-  stations(): BridgeStation[];
+  stations(capability?: string): BridgeStation[];
   call(method: string, params: unknown, options?: { clientId: string }): Promise<unknown>;
 }
 
@@ -36,8 +36,8 @@ export class VoiceService {
     return [...byId.values()];
   }
 
-  private bridgeStations(): BridgeStation[] {
-    return withStationMetadata(this.bridge?.stations() ?? []);
+  private bridgeStations(capability?: string): BridgeStation[] {
+    return withStationMetadata(this.bridge?.stations(capability) ?? []);
   }
 
   /** Фраза для колонки: обращение и вопрос или варианты ответа. */
@@ -84,19 +84,23 @@ export class VoiceService {
    * Проговорить текст на колонке. Ошибку не пробрасываем: вопрос остаётся в
    * очереди, его всегда можно перечитать голосом («что там»).
    */
-  async speak(text: string, target?: string | null): Promise<{ ok: boolean; detail: string }> {
+  async speak(text: string, target?: string | null, strict = false): Promise<{ ok: boolean; detail: string }> {
     const cleaned = clean(text);
     let selector = target?.trim() || config.voice.station.trim() || null;
+    if (strict && !selector) return { ok: false, detail: 'Колонка не выбрана' };
     if (this.bridge?.hasCapability('voice')) {
       let match: BridgeStation | undefined;
       try {
-        if (selector) match = exactStation(this.bridgeStations(), selector);
+        if (selector) match = strict
+          ? this.bridgeStations('voice_exact').find((station) => station.deviceId === selector)
+          : exactStation(this.bridgeStations(), selector);
       } catch (error) {
         return { ok: false, detail: (error as Error).message };
       }
       selector = match?.deviceId ?? selector;
       try {
-        const result = await this.bridge.call('voice.say', {
+        if (strict && !match) throw new Error('Выбранная колонка не найдена в голосовом мосте');
+        const result = await this.bridge.call(strict ? 'voice.say_exact' : 'voice.say', {
           text: cleaned,
           station: selector,
         }, match && { clientId: match.clientId }) as { station: string; clientId?: string };
@@ -115,7 +119,8 @@ export class VoiceService {
     if (!config.voice.yandexToken) return { ok: false, detail: 'VOICE_YANDEX_TOKEN не задан' };
 
     try {
-      const station = await resolveStation(selector);
+      const station = strict ? (await stations()).find((item) => item.deviceId === selector) : await resolveStation(selector);
+      if (!station) return { ok: false, detail: 'Выбранная колонка недоступна' };
       await say(station, cleaned);
       return { ok: true, detail: station.label };
     } catch (error) {

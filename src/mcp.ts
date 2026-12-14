@@ -6,6 +6,7 @@ import { parseAskThreadId } from './ask-thread';
 import { GitHubWaiter, isGitHubActionsUrl } from './github';
 import { GITLAB_WAIT_MAX_MS, GitLabWaiter } from './gitlab';
 import { hasOwnerMcpBearer } from './owner-mcp-auth';
+import { localNotificationsMuted, ProgressNotifications, progressInstructions } from './voice/progress';
 import { sendVoiceNotice } from './voice/notice';
 import { VoiceService } from './voice/voice.service';
 
@@ -34,6 +35,27 @@ interface RpcRequest {
   method?: string;
   params?: Record<string, unknown>;
 }
+
+const progressTool = {
+  name: 'notify_progress',
+  title: 'Уведомить о ходе работы',
+  description: progressInstructions,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      thread_id: { type: 'string', maxLength: 128, description: 'Стабильный ID чата с именем клиента.' },
+      event_id: { type: 'string', maxLength: 128, description: 'ID события. При повторе передай прежнее значение.' },
+      kind: { type: 'string', enum: ['question', 'blocker', 'result', 'stage', 'check', 'update'],
+        description: 'Вопрос, блокер, итог задачи, завершение крупного этапа, начало этапа или результат проверки, прочее изменение.' },
+      text: { type: 'string', maxLength: 500, description: 'Короткая фраза для озвучки без секретов.' },
+      agent: { type: 'string', maxLength: 64, description: 'Имя текущего агента для вопроса, например Codex или OpenClaw.' },
+      afk: { type: 'boolean', description: 'Явный АФК в текущем чате.' },
+      station: { type: 'string', maxLength: 128, description: 'Колонка или комната, которую пользователь явно указал в АФК.' },
+    },
+    required: ['thread_id', 'event_id', 'kind', 'text'],
+    additionalProperties: false,
+  },
+};
 
 const TOOLS = [
   {
@@ -88,6 +110,8 @@ const TOOLS = [
           description: 'Переопределяет дублирование голосового вопроса в Telegram. Для AFK передавай true.',
         },
         station: { type: 'string', description: 'Колонка: номер, имя или device_id.' },
+        afk: { type: 'boolean', description: 'Явный АФК в текущем чате. Голосовой вопрос доступен в Telegram и очереди навыка.' },
+        silent: { type: 'boolean', description: 'В АФК оставить вопрос в очереди и Telegram без автоматической озвучки.' },
         wait: {
           type: 'number',
           description:
@@ -263,6 +287,7 @@ export function createMcpRouter(
   gitlab?: GitLabWaiter,
   github?: GitHubWaiter,
   ownerMcpToken?: Buffer,
+  progress?: ProgressNotifications,
 ): Router {
   const router = Router();
 
@@ -311,6 +336,9 @@ export function createMcpRouter(
 
   async function callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal) {
     switch (name) {
+      case 'notify_progress':
+        if (!progress) throw new Error('Уведомления об этапах недоступны');
+        return progress.submit(args);
       case 'ask_user': {
         const question = String(args.question ?? '').trim();
         if (!question) throw new Error('question обязателен');
@@ -335,16 +363,23 @@ export function createMcpRouter(
           ? args.client.replace(/\s+/g, ' ').trim().slice(0, 64)
           : '';
         const context = typeof args.context === 'string' ? args.context : null;
+        const afkVoice = args.afk === true && channel === 'voice';
+        const requestedStation = typeof args.station === 'string' ? args.station : undefined;
+        const strict = afkVoice && !!progress;
+        const station = strict ? await progress.stationId(requestedStation) : requestedStation;
+        const silent = args.afk === true && (args.silent === true || localNotificationsMuted() || (strict && !station));
         const ask = asks.service.create({
           client: client || 'claude-code',
           threadId: parseAskThreadId(args.thread_id),
-          alsoTelegram: typeof args.also_telegram === 'boolean' ? args.also_telegram : undefined,
+          alsoTelegram: afkVoice ? true : typeof args.also_telegram === 'boolean' ? args.also_telegram : undefined,
           channel,
           kind,
           question,
           context,
           options: Array.isArray(args.options) ? (args.options as string[]) : undefined,
-          station: typeof args.station === 'string' ? args.station : null,
+          station: station ?? null,
+          silent,
+          strictStation: strict,
           timeoutMs: typeof args.timeout === 'number' ? args.timeout * 1000 : undefined,
         });
 
@@ -451,13 +486,13 @@ export function createMcpRouter(
           serverInfo: SERVER_INFO,
           instructions:
             'Вопросы Павлу. Голосовая очередь FIFO: ответ уходит той сессии, ' +
-            'которая спросила раньше.',
+            'которая спросила раньше.' + (progress ? ' ' + progressInstructions : ''),
         },
       };
     }
 
     if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
-    if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: TOOLS } };
+    if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: progress ? [...TOOLS, progressTool] : TOOLS } };
 
     if (method === 'tools/call') {
       const name = String((params as { name?: string }).name ?? '');

@@ -150,11 +150,13 @@ export class TelegramClient {
     forceReply?: boolean;
     replyToMessageId?: number;
     threadId?: number;
+    silent?: boolean;
   }): Promise<number> {
     const response = await axios.post(
       `${this.apiUrl()}/sendMessage`,
       {
         chat_id: config.telegram.chatId,
+        ...(params.silent ? { disable_notification: true } : {}),
         text: params.text,
         ...(params.threadId ? { message_thread_id: params.threadId } : {}),
         // Ссылку в вопросе не разворачиваем: превью страницы входа бесполезно.
@@ -192,11 +194,13 @@ export class TelegramClient {
     options: string[];
     replyToMessageId?: number;
     threadId?: number;
+    silent?: boolean;
   }): Promise<{ messageId: number; pollId: string }> {
     const response = await axios.post(
       `${this.apiUrl()}/sendPoll`,
       {
         chat_id: config.telegram.chatId,
+        ...(params.silent ? { disable_notification: true } : {}),
         ...(params.threadId ? { message_thread_id: params.threadId } : {}),
         ...(params.replyToMessageId
           ? {

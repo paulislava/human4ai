@@ -1,6 +1,6 @@
 {
   "name": "human4ai-control",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Human4AI: вопросы и уведомления, ожидание CI, умные устройства и планы Codex.",
   "author": {
     "name": "Pavel Kondratov"

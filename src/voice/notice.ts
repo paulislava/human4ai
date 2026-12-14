@@ -25,9 +25,11 @@ export async function sendVoiceNotice(
   text: string,
   station: string | null,
   alsoTelegram = config.voice.alsoTelegram,
+  strict = false,
 ) {
   const [spoken, telegram] = await Promise.all([
-    voice.speak(text, station),
+    strict && !station ? { ok: false, detail: 'Выбранная колонка недоступна' }
+      : strict ? voice.speak(text, station, true) : voice.speak(text, station),
     sendTelegram(text, alsoTelegram),
   ]);
   return { ...spoken, telegram };

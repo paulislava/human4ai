@@ -16,6 +16,8 @@ export function digest(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
+export const progressSwitchId = `managed-${digest('voice-progress')}`;
+
 function secret(bytes = 32): string {
   return randomBytes(bytes).toString('base64url');
 }
@@ -137,17 +139,26 @@ export class SmartHomeStore {
     return row && summary(row);
   }
 
-  private insert(id: string, details: SwitchDetails, webhooks: SwitchWebhooks): SwitchSummary {
-    const { count } = this.db.prepare('SELECT count(*) AS count FROM smart_home_switches').get() as { count: number };
-    if (count >= maxSwitches) throw new InputError('Достигнут лимит выключателей');
+  private insert(id: string, details: SwitchDetails, webhooks: SwitchWebhooks | null): SwitchSummary {
+    const { count } = this.db.prepare('SELECT count(*) AS count FROM smart_home_switches WHERE id <> ?').get(progressSwitchId) as { count: number };
+    if (id !== progressSwitchId && count >= maxSwitches) throw new InputError('Достигнут лимит выключателей');
     this.db.prepare('INSERT INTO smart_home_switches (id, name, room, version, config) VALUES (?, ?, ?, ?, ?)')
-      .run(id, details.name, details.room, randomUUID(), this.seal(id, webhooks));
+      .run(id, details.name, details.room, randomUUID(), (webhooks ? this.seal(id, webhooks) : Buffer.alloc(0)));
     this.enqueueCallback('discovery');
     return { id, ...details, on: false };
   }
 
   create(details: SwitchDetails, webhooks: SwitchWebhooks): SwitchSummary {
     return this.db.transaction(() => this.insert(randomUUID(), details, webhooks)).immediate();
+  }
+
+  ensureProgressSwitch(room: string | null) {
+    const details = { name: 'Уведомления', room };
+    return this.db.transaction(() => {
+      const row = this.get(progressSwitchId);
+      if (!row) return this.insert(progressSwitchId, details, null);
+      return row.room === room ? row : this.update(progressSwitchId, details, undefined)!;
+    }).immediate();
   }
 
   upsertManaged(key: string, details: SwitchDetails, webhooks: SwitchWebhooks): SwitchSummary {
@@ -239,6 +250,12 @@ export class SmartHomeStore {
 
   async action(id: string, on: boolean, source: 'mcp' | 'yandex', operation: string, send: WebhookSender): Promise<ActionResult> {
     if (source === 'mcp' && id.startsWith('managed-')) return { status: 'ERROR', error_code: 'DEVICE_NOT_FOUND' };
+    if (id === progressSwitchId) {
+      return this.db.transaction(() => {
+        const started = this.beginAction(id, on, source, operation);
+        return started.row ? this.finishAction(started.row, on, operation, null, true) : started.result;
+      }).immediate();
+    }
     const started = this.beginAction(id, on, source, operation);
     if (!started.row) return started.result;
     const row = started.row;
@@ -249,22 +266,25 @@ export class SmartHomeStore {
     } catch {
       // An outbound error may contain secrets in its URL, headers or payload.
     }
-    return this.db.transaction((): ActionResult => {
-      const delivered = httpStatus !== null && httpStatus >= 200 && httpStatus < 300;
-      const updated = delivered && this.db.prepare('UPDATE smart_home_switches SET enabled = ?, version = ? WHERE id = ? AND version = ?')
-        .run(Number(on), randomUUID(), id, row.version).changes === 1;
-      // A managed webhook can retire its own switch before returning a successful response.
-      const retired = delivered && id.startsWith('managed-') && !this.switchRow(id);
-      const success = updated || retired;
-      const status = success ? 'DONE' : 'ERROR';
-      const error = success ? null : 'DEVICE_UNREACHABLE';
-      this.db.prepare(`
-        UPDATE smart_home_operations SET finished = ?, status = ?, http_status = ?, error_code = ?
-        WHERE id = ?
-      `).run(Date.now(), status, httpStatus, error, operation);
-      if (updated && Boolean(row.enabled) !== on) this.enqueueCallback('state', id, Number(on));
-      return success ? { status, on } : { status, error_code: error!, on: Boolean(row.enabled) };
-    }).immediate();
+    const delivered = httpStatus !== null && httpStatus >= 200 && httpStatus < 300;
+    return this.db.transaction(() => this.finishAction(row, on, operation, httpStatus, delivered)).immediate();
+  }
+
+  private finishAction(row: SwitchRow, on: boolean, operation: string, httpStatus: number | null, delivered: boolean): ActionResult {
+    const { id } = row;
+    const updated = delivered && this.db.prepare('UPDATE smart_home_switches SET enabled = ?, version = ? WHERE id = ? AND version = ?')
+      .run(Number(on), randomUUID(), id, row.version).changes === 1;
+    // A managed webhook can retire its own switch before returning a successful response.
+    const retired = delivered && id.startsWith('managed-') && !this.switchRow(id);
+    const success = updated || retired;
+    const status = success ? 'DONE' : 'ERROR';
+    const error = success ? null : 'DEVICE_UNREACHABLE';
+    this.db.prepare(`
+      UPDATE smart_home_operations SET finished = ?, status = ?, http_status = ?, error_code = ?
+      WHERE id = ?
+    `).run(Date.now(), status, httpStatus, error, operation);
+    if (updated && Boolean(row.enabled) !== on) this.enqueueCallback('state', id, Number(on));
+    return success ? { status, on } : { status, error_code: error!, on: Boolean(row.enabled) };
   }
 
   history(id: string | undefined, limit: number) {

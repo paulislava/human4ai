@@ -62,8 +62,8 @@ export class BridgeServer {
       .sort((a, b) => a.clientId.localeCompare(b.clientId));
   }
 
-  stations(): BridgeStation[] {
-    return this.clients().flatMap((client) =>
+  stations(capability?: string): BridgeStation[] {
+    return this.clients().filter((client) => !capability || client.capabilities.includes(capability)).flatMap((client) =>
       client.stations.map((station) => ({ ...station, clientId: client.clientId })),
     );
   }

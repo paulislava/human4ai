@@ -1,6 +1,6 @@
 ---
 name: human4ai-control
-description: Use when the user says «голосовое управление», «управление через телеграм», mentions voice control in a room/on a station, says «я афк» or asks to continue in Telegram or in a room while away, or puts the standalone marker gup/vc at the start or end of a message.
+description: Use for progress notifications, questions during any Human4AI-connected task, or when the user says «голосовое управление», «управление через телеграм», mentions voice control in a room/on a station, says «я афк» or asks to continue in Telegram or in a room while away, or puts the standalone marker gup/vc at the start or end of a message.
 ---
 
 # Human4ai Control
@@ -13,24 +13,49 @@ Maintain a per-conversation control mode: `off`, `voice`, or `telegram`.
 чтением до отправки. Если подключения нет, используй обычный чат и сообщи,
 какого подключения не хватает.
 
-## Activation
+## Активация АФК
 
-- «голосовое управление» → `voice` with the default station.
-- «управление через телеграм» → `telegram`.
-- «голосовое управление в комнате N» or «на колонке N» → `voice` with station selector `N`.
-- A standalone `gup` or `vc` at either edge preserves the current mode. If mode is `off`, it enables default `voice`.
-- Strip the edge marker before interpreting the actual request.
-- An explicit activation phrase always enables its stated mode even though it is typed.
-- «отключи голосовое управление» or «обычный режим» → `off`.
+АФК включается явным сообщением пользователя «Я АФК», «Я отошёл» или
+равнозначной фразой. Храни АФК и выбор колонки только в текущем разговоре.
+Без указания комнаты используется основная колонка. В голосовом АФК
+обычный вопрос всегда отправляется в Telegram и очередь навыка Алисы через
+`ask_user` с `afk:true`, `channel:"voice"`, `also_telegram:true` и
+`client` с фактическим именем агента. Передай `station` только при прямом
+указании пользователя. Первый принятый ответ закрывает вопрос. При явном
+выборе только Telegram используй `channel:"telegram"`. Секреты и коды
+запрашивай только в Telegram.
 
-- «Я афк» и равнозначная фраза без выбора канала включают `voice` с колонкой
-  по умолчанию. Оставь `station` пустым.
-- «Я афк, продолжи в Telegram» включает `telegram`.
-- «Я афк, продолжи в гостиной» включает `voice` с колонкой в гостиной.
-  Применяй то же правило к другим явно названным комнатам.
-- В голосовом режиме AFK всегда передавай `also_telegram: true` в `ask_user`
-  и `alice_say`. Дублирование действует, когда Telegram настроен.
-  Продолжай работу самостоятельно, пока ответ пользователя не нужен.
+Обычное сообщение пользователя или команда «обычный режим» завершают АФК.
+При возвращении вызови `cancel_ask` для ожидающего вопроса. Маркеры
+`gup` и `vc` сохраняют явно включённый АФК. Выключатель «Уведомления»
+управляет общими объявлениями, АФК включается отдельно.
+
+## Уведомления о ходе работы
+
+Если Human4AI подключён, вызывай `notify_progress` после каждого
+содержательного изменения и перед вопросом вне АФК. Передавай короткую
+фразу без секретов, стабильные `thread_id` (имя клиента и ID разговора) и
+`event_id` (уникальный ID события). Для клиента без доступного ID разговора
+создай ID при первом событии и используй его до конца разговора. Типы событий
+`stage` (крупный этап завершён), `check` (этап начат или завершилась проверка,
+сборка либо деплой), `update` (прочее значимое изменение), `blocker` (нужно
+участие) и `result` (итог всей задачи, в том числе неудача). При повторе вызова
+используй тот же ID события. Передавай события и для уже начатой задачи:
+сервер проверяет актуальное состояние выключателя при каждом вызове.
+
+Перед вопросом вне АФК вызови `notify_progress` с `kind:"question"` и
+`agent` из текущего клиента (например, Codex или OpenClaw). Передай только
+безопасный текст вопроса. Затем задай вопрос во встроенном интерфейсе
+клиента. Ответ получает текущий чат. `ask_user` для этого сценария не вызывай.
+
+Для этапов в голосовом АФК передавай `afk:true` и тот же `station`, что для
+вопросов. При явном выборе только Telegram используй выбранный канал, колонки
+не задействуй. На Mac проверяй наличие
+`~/.config/paulislava/agent-notifications/muted` перед каждым объявлением.
+При наличии маркера оставляй прогресс в чате и передавай `silent:true` в
+голосовой `ask_user`: вопрос останется в очереди навыка и Telegram без
+автоматической озвучки. Если MCP недоступен или уведомление пропущено,
+продолжай работу в чате без повтора и без обхода через `alice_say`.
 
 ## Выбор колонки по комнате
 
@@ -67,7 +92,7 @@ Human4AI также отправил уведомление в Telegram.
 
 ## Typed-message rule
 
-When mode is active, any ordinary typed user message immediately switches it to `off` before processing, unless it has an edge `gup`/`vc` marker or is an explicit activation command.
+When mode is active, any ordinary typed user message immediately switches it to `off` before processing, unless it has an edge `gup`/`vc` marker in active AFK or explicitly activates AFK.
 
 If a human4ai question is pending when such a message arrives, call `cancel_ask(id)`. Treat the typed message as the user's current instruction or answer and continue normally.
 Явная команда продолжить в Telegram или на колонке следует правилам активации.
@@ -104,7 +129,7 @@ This text copy is mandatory for voice and Telegram modes. Never hide the questio
 
 If the result is `pending`, call `wait_answer` until `answered`, in batches of at most five calls, posting «Жду ответа…» between batches. Stop on `skipped`, `timeout`, or `failed`. On `failed`, keep the visible text question and continue through normal chat; do not wait silently.
 
-Use `alice_say` only for one-way announcements, not as a replacement for `ask_user`.
+Use `alice_say` for direct requests to speak specific text.
 
 ## Ответы через Алису
 

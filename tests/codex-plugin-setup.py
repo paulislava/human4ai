@@ -18,8 +18,10 @@ EXPECTED = {
         'Нет — подключить к серверу',
         'AskUserQuestion',
         'request_user_input',
+        'VOICE_PROGRESS_INTERVAL_MINUTES',
     ),
-    'human4ai-control:human4ai-mcp': ('Подключение можно начать из чата',),
+    'human4ai-control:human4ai-mcp': ('Подключение можно начать из чата', 'notify_progress'),
+    'human4ai-control:human4ai-control': ('notify_progress', 'silent:true'),
 }
 received = Queue()
 QUESTION = {
@@ -149,6 +151,7 @@ with tempfile.TemporaryDirectory() as temporary:
                     ('human4ai-control:human4ai-setup', 'Да'),
                     ('human4ai-control:human4ai-setup', 'Нет'),
                     ('human4ai-control:human4ai-mcp', None),
+                    ('human4ai-control:human4ai-control', None),
                 ]
                 for index, (name, choice) in enumerate(cases):
                     markers = EXPECTED[name]

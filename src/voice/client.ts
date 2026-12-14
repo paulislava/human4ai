@@ -27,12 +27,14 @@ export class VoiceCommandHandler {
     send({ type: 'ack', id: request.id });
     let response: BridgeResponse;
     try {
-      if (request.method !== 'voice.say') throw new Error(`неизвестный метод ${request.method}`);
+      const strict = request.method === 'voice.say_exact';
+      if (!strict && request.method !== 'voice.say') throw new Error(`неизвестный метод ${request.method}`);
       const params = request.params as { text?: unknown; station?: unknown };
       const text = String(params.text ?? '').trim();
       if (!text) throw new Error('text обязателен');
       const target = typeof params.station === 'string' ? params.station : null;
       const station = await this.dependencies.resolveStation(target);
+      if (strict && (!target || station.deviceId !== target)) throw new Error('Выбранная колонка недоступна');
       await this.dependencies.speak(station, text);
       response = {
         type: 'response',
@@ -70,7 +72,7 @@ export async function connectVoiceClient(options: VoiceClientOptions): Promise<W
     type: 'hello',
     protocol: BRIDGE_PROTOCOL,
     version: process.env.npm_package_version ?? '1.0.0',
-    capabilities: ['voice'],
+    capabilities: ['voice', 'voice_exact'],
     stations: currentStations,
   }));
 

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { createManagedSmartHomeRegistry, createSmartHomeRouter, smartHomeConfigFromEnv } from './smart-home';
-import { onOff, SmartHomeStore } from './smart-home-store';
+import { onOff, progressSwitchId, SmartHomeStore } from './smart-home-store';
 
 const token = 'mcp-only-token-for-tests';
 const redirectUri = 'https://social.yandex.net/broker/redirect';
@@ -164,22 +164,31 @@ test('Yandex account linking requires a one-use pairing code and refresh and unl
   expect((await devices(token)).status).toBe(401);
   expect((await devices(issued.access_token)).status).toBe(401);
   const id = await createSwitch();
+  new SmartHomeStore(db, Buffer.alloc(32, 57), false).ensureProgressSwitch('Гостиная');
   const discovery = await devices(refreshed.access_token);
   expect(discovery.status).toBe(200);
   const discovered = await discovery.json();
-  expect(discovered.payload.devices).toMatchObject([{ id, type: 'devices.types.switch' }]);
+  expect(discovered.payload.devices).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id, type: 'devices.types.switch' }),
+    expect.objectContaining({ id: progressSwitchId, name: 'Уведомления', room: 'Гостиная', type: 'devices.types.switch' }),
+  ]));
   expect(JSON.stringify(discovered)).not.toContain('hidden-');
 
   const yandex = (path: string, requestId: string, body: unknown) => jsonRequest(`/smart-home/v1.0/user/${path}`, {
     Authorization: `Bearer ${refreshed.access_token}`, 'X-Request-Id': requestId,
   }, body);
-  const action = async (requestId: string, on: boolean) => {
-    const response = await yandex('devices/action', requestId, { payload: { devices: [{ id, capabilities: [onOff(on)] }] } });
+  const action = async (requestId: string, on: boolean, switchId = id) => {
+    const response = await yandex('devices/action', requestId, { payload: { devices: [{ id: switchId, capabilities: [onOff(on)] }] } });
     expect(response.status).toBe(200);
     const body = await response.json();
     expect(body.request_id).toBe(requestId);
     return body.payload.devices[0].capabilities[0].state.action_result;
   };
+  expect(await action('progress-on', true, progressSwitchId)).toEqual({ status: 'DONE' });
+  const progress = await yandex('devices/query', 'check-progress', { devices: [{ id: progressSwitchId }] });
+  expect((await progress.json()).payload.devices).toEqual([{ id: progressSwitchId, capabilities: [onOff(true)] }]);
+  expect(await action('progress-off', false, progressSwitchId)).toEqual({ status: 'DONE' });
+  expect(outbound).not.toHaveBeenCalled();
   expect(await action('switch-on-1', true)).toEqual({ status: 'DONE' });
   expect(await action('switch-on-1', true)).toEqual({ status: 'DONE' });
   expect(await action('switch-on-1', false)).toEqual({ status: 'ERROR', error_code: 'INVALID_ACTION' });

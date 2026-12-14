@@ -103,12 +103,22 @@ def discover(path):
 def choose(path, device_id, stations):
     if not valid_device_id(device_id) or not any(item['deviceId'] == device_id for item in stations):
         raise ValueError('Колонка с таким device ID не найдена.')
+    rooms = {item['deviceId']: item['room'] for item in stations if item['room']}
+    encoded_rooms = json.dumps(rooms, separators=(',', ':')).replace('#', r'\u0023').replace('$', r'\u0024')
+    save_settings(path, {'VOICE_STATION': device_id, 'VOICE_STATION_ROOMS': encoded_rooms})
+
+
+def notifications(path, level, interval):
+    if level not in ('minimal', 'normal', 'detailed', 'maximum') or interval not in ('0', '5', '15', '30'):
+        raise ValueError('Неверные настройки уведомлений.')
+    save_settings(path, {'VOICE_PROGRESS_LEVEL': level, 'VOICE_PROGRESS_INTERVAL_MINUTES': interval})
+
+
+def save_settings(path, updates):
     path = Path(path)
     text, _ = settings(path)
-    rooms = {item['deviceId']: item['room'] for item in stations if item['room']}
-    lines = [line for line in text.splitlines() if line.partition('=')[0].strip() not in ('VOICE_STATION', 'VOICE_STATION_ROOMS')]
-    encoded_rooms = json.dumps(rooms, separators=(',', ':')).replace('#', r'\u0023').replace('$', r'\u0024')
-    lines += ['VOICE_STATION=' + device_id, 'VOICE_STATION_ROOMS=' + encoded_rooms]
+    lines = [line for line in text.splitlines() if line.partition('=')[0].strip() not in updates]
+    lines += [key + '=' + value for key, value in updates.items()]
     fd, temporary = tempfile.mkstemp(prefix='.stations-', dir=str(path.parent))
     try:
         os.fchmod(fd, 0o600)
@@ -128,12 +138,18 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('list')
     sub.add_parser('choose').add_argument('device_id')
+    notification_parser = sub.add_parser('notifications')
+    notification_parser.add_argument('level', choices=('minimal', 'normal', 'detailed', 'maximum'))
+    notification_parser.add_argument('interval_minutes', choices=('0', '5', '15', '30'))
     args = parser.parse_args()
     try:
-        stations = discover(args.env_file)
-        if args.command == 'list':
+        if args.command == 'notifications':
+            notifications(args.env_file, args.level, args.interval_minutes)
+        elif args.command == 'list':
+            stations = discover(args.env_file)
             print(json.dumps(stations, ensure_ascii=False))
         else:
+            stations = discover(args.env_file)
             choose(args.env_file, args.device_id, stations)
         return 0
     except (ValueError, OSError):

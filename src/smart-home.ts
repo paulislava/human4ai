@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import express, { NextFunction, Request, Response } from 'express';
 import { hasOwnerMcpBearer } from './owner-mcp-auth';
-import { capabilityType, digest, onOff, SmartHomeStore } from './smart-home-store';
+import { capabilityType, digest, onOff, progressSwitchId, SmartHomeStore } from './smart-home-store';
 import { InputError, object, parseWebhooks, sendWebhook, Webhook, WebhookSender } from './smart-home-webhook';
 
 const base = '/smart-home';
@@ -153,7 +153,7 @@ function requestId(req: Request): string | undefined {
 }
 
 function yandexDeviceList(value: unknown): Record<string, unknown>[] {
-  if (!Array.isArray(value) || value.length > 100) throw new InputError('Недопустимый список устройств');
+  if (!Array.isArray(value) || value.length > 101) throw new InputError('Недопустимый список устройств');
   const devices = value.map(object);
   const ids = new Set<unknown>();
   for (const device of devices) {
@@ -183,6 +183,8 @@ type ManagedWebhook = Omit<Webhook, 'method'> & { method?: Webhook['method'] };
 export function createManagedSmartHomeRegistry(config: Pick<SmartHomeConfig, 'encryptionKey' | 'callback'>, db: Database.Database) {
   const store = new SmartHomeStore(db, config.encryptionKey, Boolean(config.callback));
   return {
+    ensureProgressSwitch: (room: string | null) => store.ensureProgressSwitch(room),
+    progressEnabled: () => store.get(progressSwitchId)?.on === true,
     remove(key: string) {
       if (!technicalId(key)) throw new InputError('Недопустимый ключ выключателя');
       return store.removeManaged(key);

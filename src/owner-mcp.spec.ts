@@ -15,7 +15,7 @@ const rest = 'human4ai-rest-client-for-tests';
 const oauthClient = 'yandex-client-for-tests';
 const oauthSecret = 'yandex-oauth-secret-for-tests';
 const catalogs = [
-  { path: '/mcp', names: ['ask_user', 'wait_answer', 'cancel_ask', 'alice_say', 'wait_ci', 'queue_status'] },
+  { path: '/mcp', names: ['ask_user', 'wait_answer', 'cancel_ask', 'alice_say', 'wait_ci', 'queue_status', 'notify_progress'] },
   { path: '/mcp/codex-status', names: ['codex_status'] },
   { path: '/mcp/plans', names: ['show_plan', 'stage_plan'] },
   { path: '/mcp/smart-home', names: [

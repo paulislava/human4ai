@@ -29,6 +29,19 @@ describe('VoiceCommandHandler', () => {
     expect(messages[1]).toMatchObject({ ok: true, result: { station: 'Миди' } });
   });
 
+  it('для точного маршрута отвергает частичное совпадение с другой колонкой', async () => {
+    const speak = jest.fn();
+    const handler = new VoiceCommandHandler({
+      resolveStation: async () => ({ deviceId: 'other', host: 'station', port: 1961, platform: 'speaker', label: 'Миди' }),
+      speak,
+    });
+    const responses: unknown[] = [];
+    await handler.handle({ ...request, method: 'voice.say_exact', params: { text: 'Этап', station: 'main' } },
+      (message) => responses.push(message));
+    expect(responses[1]).toMatchObject({ ok: false, error: 'Выбранная колонка недоступна' });
+    expect(speak).not.toHaveBeenCalled();
+  });
+
   it('не произносит повторно уже выполненный request id', async () => {
     const spoken: string[] = [];
     const handler = new VoiceCommandHandler({

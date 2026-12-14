@@ -4,6 +4,8 @@ import { AskService, AskStore } from './asks';
 import { TelegramClient } from './telegram';
 import { VoiceService } from './voice/voice.service';
 import { createAliceRouter } from './alice';
+import * as progressModule from './voice/progress';
+import { ProgressNotifications } from './voice/progress';
 import { createMcpRouter } from './mcp';
 import { config } from './config';
 import { GitLabWaiter } from './gitlab';
@@ -63,11 +65,11 @@ function makeSetup(timeoutMs = 5_000) {
 }
 
 /** Мини-сервер только с голосовыми роутерами — без капчи и её зависимостей. */
-function makeApp(setup: ReturnType<typeof makeSetup>, gitlab?: GitLabWaiter) {
+function makeApp(setup: ReturnType<typeof makeSetup>, gitlab?: GitLabWaiter, progress?: ProgressNotifications) {
   const app = express();
   app.use(express.json());
   app.use(createAliceRouter(setup.asks));
-  app.use(createMcpRouter(setup.asks, setup.voice, gitlab));
+  app.use(createMcpRouter(setup.asks, setup.voice, gitlab, undefined, undefined, progress));
   return app;
 }
 
@@ -603,7 +605,7 @@ describe('MCP', () => {
       makeApp(setup),
       'POST',
       '/mcp',
-      rpc('tools/call', { name: 'alice_say', arguments: { text: 'сборка готова', station: 'кабинет' } }),
+      rpc('tools/call', { name: 'alice_say', arguments: { text: 'сборка готова', station: 'кабинет', also_telegram: false } }),
       auth,
     );
 
@@ -624,7 +626,7 @@ describe('MCP', () => {
       makeApp(setup),
       'POST',
       '/mcp',
-      rpc('tools/call', { name: 'alice_say', arguments: { text: 'привет' } }),
+      rpc('tools/call', { name: 'alice_say', arguments: { text: 'привет', also_telegram: false } }),
       auth,
     );
 
@@ -647,6 +649,44 @@ describe('MCP', () => {
     const app = makeApp(makeSetup());
     const res = await callJson(app, 'POST', '/mcp', { jsonrpc: '2.0', method: 'notifications/initialized' }, auth);
     expect(res.status).toBe(202);
+  });
+
+  it('сообщает о вопросе Codex без регистрации вопроса и отправки в Telegram', async () => {
+    const setup = makeSetup();
+    const db = new Database(':memory:');
+    try {
+      jest.spyOn(setup.voice, 'stations').mockResolvedValue([
+        { deviceId: 'main', label: 'Миди', host: 'station', port: 1961, platform: 'speaker' },
+      ]);
+      const progress = new ProgressNotifications(db, setup.voice, () => true, { station: 'main' }, Date.now, () => false);
+      const res = await callJson(makeApp(setup, undefined, progress), 'POST', '/mcp', rpc('tools/call', {
+        name: 'notify_progress',
+        arguments: { thread_id: 'codex:1', event_id: 'question-1', kind: 'question', text: 'Выкатить?', agent: 'Codex' },
+      }), auth);
+      expect(res.body.result.structuredContent).toMatchObject({ status: 'spoken', telegram: 'disabled' });
+      expect(setup.said).toEqual(['Новый вопрос: Выкатить? Ответьте в Codex.']);
+      expect(setup.store.voicePending()).toHaveLength(0);
+      expect(setup.sent).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('не читает следующий АФК-вопрос в чужой комнате после ответа в навыке', async () => {
+    const setup = makeSetup();
+    setup.service.create({ client: 'one', channel: 'voice', question: 'Первый вопрос?' });
+    const next = setup.service.create({
+      client: 'two', channel: 'voice', question: 'Вопрос в кабинете?', strictStation: true, station: 'office',
+    });
+    const muted = jest.spyOn(progressModule, 'localNotificationsMuted').mockReturnValue(false);
+    try {
+      const response = await callJson(makeApp(setup), 'POST', `/alice/${SECRET}`, utterance('да'));
+      expect(JSON.stringify(response.body)).not.toContain('Вопрос в кабинете?');
+      expect(setup.store.voiceHead()?.id).toBe(next.id);
+      expect(setup.said).toEqual(['вопрос: Вопрос в кабинете?']);
+    } finally {
+      muted.mockRestore();
+    }
   });
 
   it('для AFK использует колонку по умолчанию и дублирует вопрос при выключенном общем флаге', async () => {

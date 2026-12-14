@@ -1,3 +1,4 @@
+import Database from 'better-sqlite3';
 import { request, Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { TaskStore } from './db';
@@ -44,13 +45,18 @@ describe('POST /api/ocr', () => {
         server.close((error) => (error ? reject(error) : resolve()));
       });
     }
+    db?.close();
+    db = undefined;
     jest.restoreAllMocks();
     process.env = env;
   });
 
+  let db: Database.Database | undefined;
+
   async function post(body: { image: string } | string, token: string | null = credentials.client) {
     const { createServer } = require('./server') as typeof import('./server');
-    const app = createServer({} as TaskStore, {} as CaptchaOrchestrator, {
+    db = new Database(':memory:');
+    const app = createServer({ db } as TaskStore, {} as CaptchaOrchestrator, {
       store: {} as AskStore,
       service: {} as AskService,
     });

@@ -1,3 +1,4 @@
+import { localNotificationsMuted } from './voice/progress';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { config } from './config';
@@ -23,6 +24,8 @@ export interface Ask {
   /** Непрозрачный идентификатор сессии клиента. */
   threadId?: string | null;
   alsoTelegram?: boolean | null;
+  silent?: boolean;
+  strictStation?: boolean;
   channel: AskChannel;
   kind: AskKind;
   /** Что именно спрашиваем: «токен от BotFather», «код со страницы входа». */
@@ -63,6 +66,8 @@ interface AskRow {
   client: string;
   thread_id: string | null;
   also_telegram: 0 | 1 | null;
+  silent: 0 | 1 | null;
+  strict_station: 0 | 1 | null;
   channel: AskChannel | null;
   kind: AskKind;
   question: string;
@@ -134,6 +139,8 @@ export class AskStore {
       ['channel', 'TEXT'],
       ['thread_id', 'TEXT'],
       ['also_telegram', 'INTEGER'],
+      ['silent', 'INTEGER'],
+      ['strict_station', 'INTEGER'],
       ['station', 'TEXT'],
       ['spoken_at', 'INTEGER'],
       ['finalized_at', 'INTEGER'],
@@ -227,13 +234,13 @@ export class AskStore {
   create(ask: Ask): void {
     this.db
       .prepare(
-        `INSERT INTO asks (id, client, thread_id, also_telegram, channel, kind, question, context, link, options,
+        `INSERT INTO asks (id, client, thread_id, also_telegram, silent, strict_station, channel, kind, question, context, link, options,
                            status, answer, telegram_message_id, telegram_poll_id,
                            telegram_reply_message_id, telegram_anchor_message_id,
                            telegram_thread_id,
                            finalized_at, station, spoken_at,
                            created_at, expires_at)
-         VALUES (@id, @client, @threadId, @alsoTelegram, @channel, @kind, @question, @context, @link, @options,
+         VALUES (@id, @client, @threadId, @alsoTelegram, @silent, @strictStation, @channel, @kind, @question, @context, @link, @options,
                  @status, @answer, @telegramMessageId, @telegramPollId,
                  @telegramReplyMessageId, @telegramAnchorMessageId,
                  @telegramThreadId,
@@ -244,6 +251,8 @@ export class AskStore {
         ...ask,
         threadId: ask.threadId ?? null,
         alsoTelegram: ask.alsoTelegram == null ? null : Number(ask.alsoTelegram),
+        silent: Number(ask.silent === true),
+        strictStation: Number(ask.strictStation === true),
         answer: ask.kind === 'text' ? ask.answer : null,
         options: JSON.stringify(ask.options),
       });
@@ -416,6 +425,8 @@ function toAsk(row: AskRow): Ask {
     client: row.client,
     threadId: row.thread_id,
     alsoTelegram: row.also_telegram === null ? null : row.also_telegram === 1,
+    ...(row.silent ? { silent: true } : {}),
+    ...(row.strict_station ? { strictStation: true } : {}),
     // Записи, созданные до появления голосового канала, — телеграмные.
     channel: row.channel ?? 'telegram',
     kind: row.kind,
@@ -443,6 +454,8 @@ export interface CreateAskInput {
   client: string;
   threadId?: string;
   alsoTelegram?: boolean;
+  silent?: boolean;
+  strictStation?: boolean;
   question: string;
   channel?: AskChannel;
   kind?: AskKind;
@@ -491,6 +504,8 @@ export class AskService {
       client: input.client,
       threadId: input.threadId || null,
       alsoTelegram: input.alsoTelegram ?? null,
+      ...(input.silent ? { silent: true } : {}),
+      ...(input.strictStation ? { strictStation: true } : {}),
       channel: input.channel ?? 'telegram',
       // По умолчанию это обычный вопрос: секретная семантика (одноразовая
       // выдача, хранение только в памяти) включается явным kind.
@@ -626,16 +641,17 @@ export class AskService {
     if (this.store.get(ask.id)?.status !== 'pending') return;
 
     const text = this.buildText(ask);
+    const silent = ask.silent || (ask.strictStation && localNotificationsMuted());
     let anchorId: number;
     try {
-      anchorId = await this.telegram.sendQuestion({ text, threadId: threadId ?? undefined });
+      anchorId = await this.telegram.sendQuestion({ text, silent, threadId: threadId ?? undefined });
     } catch (error) {
       if (!ask.threadId || threadId === null || !isUnavailableTelegramTopic(error)) throw error;
       // Telegram явно отклонил отправку. После сетевой ошибки результат
       // неизвестен, поэтому повторять отправку по другому адресу нельзя.
       threadId = await this.telegramTopic(ask, threadId);
       if (this.store.get(ask.id)?.status !== 'pending') return;
-      anchorId = await this.telegram.sendQuestion({ text, threadId: threadId ?? undefined });
+      anchorId = await this.telegram.sendQuestion({ text, silent, threadId: threadId ?? undefined });
     }
     this.store.update(ask.id, { telegramAnchorMessageId: anchorId, telegramThreadId: threadId });
 
@@ -645,6 +661,7 @@ export class AskService {
       const poll = await this.telegram.sendPoll({
         question: ask.question,
         options: ask.options,
+        silent,
         replyToMessageId: anchorId,
         threadId: threadId ?? undefined,
       });
@@ -657,6 +674,7 @@ export class AskService {
 
     const promptId = await this.telegram.sendQuestion({
       text: 'Ответьте реплаем на это сообщение 👇',
+      silent,
       forceReply: true,
       replyToMessageId: anchorId,
       threadId: threadId ?? undefined,
@@ -699,29 +717,26 @@ export class AskService {
     if (!this.voice) return;
 
     const head = this.store.voiceHead();
-    if (!head || head.spokenAt) return;
+    if (!head || head.spokenAt || head.silent || (head.strictStation && localNotificationsMuted())) return;
 
     const queueLength = this.store.voicePending().length;
     // Пометку ставим заранее: пока идёт отправка (сеть, прокси, колонка),
     // второй вопрос успел бы позвать speakHead и проговорить то же самое.
     this.store.update(head.id, { spokenAt: Date.now() });
-    void this.voice
-      .speak(
-        this.voice.phrase({
-          question: head.question,
-          client: head.client,
-          context: head.context,
-          options: head.options,
-          queueLength,
-        }),
-        head.station,
-      )
-      .then(({ ok, detail }) => {
-        console.log(`[ask] ${head.id}: озвучен=${ok} (${detail})`);
-        // Не получилось — снимаем пометку, чтобы вопрос можно было проговорить
-        // снова (по «повтори» или когда прокси вернётся).
-        if (!ok) this.store.update(head.id, { spokenAt: null });
-      });
+    const phrase = this.voice.phrase({
+      question: head.question,
+      client: head.client,
+      context: head.context,
+      options: head.options,
+      queueLength,
+    });
+    const delivery = head.strictStation
+      ? this.voice.speak(phrase, head.station, true)
+      : this.voice.speak(phrase, head.station);
+    void delivery.then(({ ok, detail }) => {
+      console.log(`[ask] ${head.id}: озвучен=${ok} (${detail})`);
+      if (!ok) this.store.update(head.id, { spokenAt: null });
+    });
   }
 
   /**

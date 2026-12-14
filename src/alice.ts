@@ -232,10 +232,13 @@ export function createAliceRouter(asks: { store: AskStore; service: AskService }
         return;
       }
       const next = asks.store.voiceHead();
-      if (next) asks.store.update(next.id, { spokenAt: Date.now() });
-      res.json(
-        reply(next ? `Пропустил. ${describe(next, 'Следующий: ')}` : 'Пропустил. Очередь пуста.'),
-      );
+      if (next?.strictStation || next?.silent) {
+        asks.service.speakHead();
+        res.json(reply('Пропустил. В очереди есть следующий вопрос.'));
+      } else {
+        if (next) asks.store.update(next.id, { spokenAt: Date.now() });
+        res.json(reply(next ? `Пропустил. ${describe(next, 'Следующий: ')}` : 'Пропустил. Очередь пуста.'));
+      }
       return;
     }
 
@@ -248,6 +251,11 @@ export function createAliceRouter(asks: { store: AskStore; service: AskService }
 
     const who = answered.context?.trim() || answered.client || 'Клод';
     const next = asks.store.voiceHead();
+    if (next?.strictStation || next?.silent) {
+      asks.service.speakHead();
+      res.json(reply(`Передал ${who}. В очереди есть следующий вопрос.`));
+      return;
+    }
     if (next) asks.store.update(next.id, { spokenAt: Date.now() });
     res.json(
       reply(

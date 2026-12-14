@@ -1,6 +1,8 @@
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -18,6 +20,38 @@ class StationSetupTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.env = Path(self.tmp.name) / '.env'
         self.env.write_text('VOICE_YANDEX_TOKEN=secret-token\nVOICE_STATION_NAMES=id1:Моя колонка\nOTHER=keep\n', encoding='utf-8')
+
+    def test_notifications_command_preserves_settings_and_replaces_choices(self):
+        with self.env.open('a', encoding='utf-8') as stream:
+            stream.write('VOICE_PROGRESS_LEVEL=minimal\nVOICE_PROGRESS_INTERVAL_MINUTES=0\n')
+        for level, interval in [('detailed', '5'), ('maximum', '30')]:
+            result = subprocess.run([sys.executable, str(SCRIPT), '--env-file', str(self.env),
+                                     'notifications', level, interval], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            text, values = module.settings(self.env)
+            self.assertEqual(values['VOICE_PROGRESS_LEVEL'], level)
+            self.assertEqual(values['VOICE_PROGRESS_INTERVAL_MINUTES'], interval)
+            self.assertEqual(values['VOICE_YANDEX_TOKEN'], 'secret-token')
+            self.assertEqual(values['OTHER'], 'keep')
+            self.assertEqual(text.count('VOICE_PROGRESS_LEVEL='), 1)
+            self.assertEqual(text.count('VOICE_PROGRESS_INTERVAL_MINUTES='), 1)
+            self.assertEqual(os.stat(self.env).st_mode & 0o777, 0o600)
+
+    def test_notifications_rejects_invalid_values_without_changes(self):
+        before = self.env.read_bytes()
+        for level, interval in [('verbose', '15'), ('normal', '10'), ('normal', '15\nOTHER=bad')]:
+            result = subprocess.run([sys.executable, str(SCRIPT), '--env-file', str(self.env),
+                                     'notifications', level, interval], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(self.env.read_bytes(), before)
+
+    def test_notifications_replace_failure_preserves_original(self):
+        before = self.env.read_bytes()
+        with patch.object(module.os, 'replace', side_effect=OSError('failed')):
+            with self.assertRaises(OSError):
+                module.notifications(self.env, 'normal', '15')
+        self.assertEqual(self.env.read_bytes(), before)
+        self.assertEqual(list(Path(self.tmp.name).iterdir()), [self.env])
 
     def test_list_uses_room_ids_deduplicates_and_aliases(self):
         data = {'rooms': [{'id': 'r1', 'name': 'Кухня'}], 'devices': [

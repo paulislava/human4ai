@@ -12,6 +12,7 @@ import { readOwnerMcpToken } from './owner-mcp-auth';
 import { createOcrRouter } from './ocr';
 import { createGitLabWebhookRouter, GitLabWaitService, GitLabWaiter } from './gitlab';
 import { GitHubWaitService } from './github';
+import { ProgressNotifications } from './voice/progress';
 import { sendVoiceNotice } from './voice/notice';
 import { VoiceService } from './voice/voice.service';
 
@@ -66,6 +67,17 @@ export function createServer(
 
   const smartHomeOptions = smartHomeConfigFromEnv(env, config.databasePath);
   const smartHome = smartHomeOptions ? createManagedSmartHomeRegistry(smartHomeOptions, store.db) : undefined;
+  let primaryRoom: string | null = null;
+  try {
+    const room: unknown = JSON.parse(config.voice.stationRooms)?.[config.voice.station.trim()];
+    if (typeof room === 'string' && room.trim()) primaryRoom = room.trim();
+  } catch {
+    // У старых установок могут отсутствовать комнаты.
+  }
+  if (smartHomeOptions?.clientId) smartHome?.ensureProgressSwitch(primaryRoom);
+  const progress = new ProgressNotifications(store.db, voice, () => smartHome?.progressEnabled() ?? false, {
+    station: config.voice.station, level: env.VOICE_PROGRESS_LEVEL, interval: env.VOICE_PROGRESS_INTERVAL_MINUTES,
+  });
   if (smartHomeOptions) app.use(createSmartHomeRouter(smartHomeOptions, { db: store.db, ownerMcpToken }));
 
   // Картинки капчи в base64 — стандартного лимита в 100kb не хватает.
@@ -126,7 +138,7 @@ export function createServer(
     app.use(createGitLabWebhookRouter(gitlab));
   }
   if (localMcpAuth) app.post('/mcp', localMcpAuth);
-  app.use(createMcpRouter(asks, voice, gitlab, new GitHubWaitService(config.github), ownerMcpToken));
+  app.use(createMcpRouter(asks, voice, gitlab, new GitHubWaitService(config.github), ownerMcpToken, progress));
 
   /** Колонки, которые видно из домашней локалки — для диагностики. */
   app.get('/api/voice/stations', authenticate, async (_req, res) => {
