@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +31,9 @@ const protocolVersion = '2025-06-18';
 
 const transportPreload = `
 import https from 'node:https';
+import childProcess from 'node:child_process';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { syncBuiltinESMExports } from 'node:module';
 import { Readable, Writable } from 'node:stream';
 
@@ -114,6 +118,16 @@ https.request = (url, options, callback) => {
   });
   return request;
 };
+if (process.env.HUMAN4AI_TEST_LOCAL_GITLAB) {
+  const original = childProcess.execFile;
+  const invoke = promisify(original);
+  function curlPath(command) {
+    return command === '/usr/bin/curl' || command === 'curl' ? join(process.env.HUMAN4AI_TEST_LOCAL_GITLAB, 'curl') : command;
+  }
+  function execFile(command, ...args) { return original(curlPath(command), ...args); }
+  execFile[promisify.custom] = (command, ...args) => invoke(curlPath(command), ...args);
+  childProcess.execFile = execFile;
+}
 syncBuiltinESMExports();
 `;
 const preload = `data:text/javascript;base64,${Buffer.from(transportPreload).toString('base64')}`;
@@ -133,7 +147,7 @@ function result(source, request) {
   };
 }
 
-async function openMcp(t, { mode = 'all', catalogs = {}, intercept, mockClock = false, ownerToken } = {}) {
+async function openMcp(t, { mode = 'all', catalogs = {}, intercept, mockClock = false, ownerToken, env } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'human4ai-private-mcp-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const configPath = join(directory, 'mcp.json');
@@ -142,7 +156,7 @@ async function openMcp(t, { mode = 'all', catalogs = {}, intercept, mockClock = 
   await writeFile(configPath, JSON.stringify({ origin, ...effectiveCredentials }), { mode: 0o600 });
   const child = fork(server, [mode, configPath], {
     execArgv: ['--import', preload],
-    env: { ...process.env, HUMAN4AI_TEST_MOCK_CLOCK: mockClock ? '1' : '0' },
+    env: { ...process.env, ...env, HUMAN4AI_TEST_MOCK_CLOCK: mockClock ? '1' : '0' },
     stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
   });
   const closed = once(child, 'close');
@@ -224,7 +238,7 @@ async function openMcp(t, { mode = 'all', catalogs = {}, intercept, mockClock = 
     send('notifications/initialized');
     return response;
   }
-  return { initialize, request, send, requests, received, headersTimeouts };
+  return { initialize, request, send, requests, received, headersTimeouts, end: () => child.stdin.end() };
 }
 
 const byName = (a, b) => a.name.localeCompare(b.name);
@@ -343,3 +357,221 @@ test('existing single-service mode still lists and calls tools with only that se
   assert.equal(reply.result?.structuredContent.source, pathname);
   assert.deepEqual(new Set(mcp.requests.map(({ url }) => url)), new Set([`${origin}${pathname}`]));
 });
+
+const unconfiguredGitLabHost = 'ссылка должна относиться к настроенному инстансу GitLab';
+const unconfiguredGitLabServer = 'GitLab не настроен: нужны GITLAB_BASE_URL и токен API или вебхука';
+
+function toolError(request, text, isError = true) {
+  return { status: 200, body: { jsonrpc: '2.0', id: request.id, result: {
+    isError, content: [{ type: 'text', text }],
+  } } };
+}
+
+async function fakeLocalGitLab(t, { tokens = {}, globalToken, responses = [] } = {}) {
+  const directory = await mkdtemp(join(tmpdir(), 'human4ai-test-gitlab-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const calls = join(directory, 'calls.jsonl');
+  const overrideNames = ['GLAB_TOKEN', 'GITLAB_TOKEN', 'GITLAB_ACCESS_TOKEN', 'OAUTH_TOKEN', 'CI_JOB_TOKEN',
+    'GITLAB_OAUTH_TOKEN', 'GLAB_HOST', 'GITLAB_HOST', 'GITLAB_API_HOST', 'GITLAB_API_TOKEN'];
+  const launchEnv = { PATH: directory, HOME: directory, GLAB_CONFIG_DIR: directory, HUMAN4AI_TEST_LOCAL_GITLAB: directory };
+  const script = `#!${process.execPath}
+const { appendFileSync, readFileSync } = require('node:fs');
+const { basename } = require('node:path');
+const calls = ${JSON.stringify(calls)};
+const tokens = ${JSON.stringify(tokens)};
+const globalToken = ${JSON.stringify(globalToken)};
+const responses = ${JSON.stringify(responses)};
+const command = basename(process.argv[1]);
+const args = process.argv.slice(2);
+const previous = readFileSync(calls, 'utf8').split('\\n').filter(Boolean).map((line) => JSON.parse(line));
+const target = command === 'curl' ? new URL(args.at(-1)).host : args.at(-1);
+const header = command === 'curl' ? readFileSync(0, 'utf8') : null;
+appendFileSync(calls, JSON.stringify({ command, args, pid: process.pid,
+  tokenMatched: header !== null && tokens[target] !== undefined && header === 'PRIVATE-TOKEN: ' + tokens[target] + '\\n',
+  overrides: ${JSON.stringify(overrideNames)}.filter((name) => Object.hasOwn(process.env, name)),
+  home: process.env.HOME, configDirectory: process.env.GLAB_CONFIG_DIR }) + '\\n');
+if (command === 'glab') {
+  process.stdout.write((tokens[target] ?? globalToken ?? '') + '\\n');
+} else {
+  const step = responses[previous.filter(({ command }) => command === 'curl').length];
+  if (step === 'hang') setInterval(() => {}, 60000);
+  else if (!step) {
+    process.stdout.write('unsafe stdout');
+    process.stderr.write('unsafe stderr');
+    process.exitCode = 1;
+  } else process.stdout.write(JSON.stringify(step.data) + '\\n' + step.status);
+}
+`;
+  await writeFile(calls, '');
+  await writeFile(join(directory, 'config.yml'), JSON.stringify({
+    token: globalToken,
+    hosts: Object.fromEntries(Object.entries(tokens).map(([host, token]) => [host, { token }])),
+  }), { mode: 0o600 });
+  for (const command of ['glab', 'curl']) await writeFile(join(directory, command), script, { mode: 0o755 });
+  return {
+    directory,
+    env: { ...launchEnv, ...Object.fromEntries(overrideNames.map((name) => [name, 'must-not-reach-gitlab'])) },
+    calls: async () => (await readFile(calls, 'utf8')).split('\n').filter(Boolean).map((line) => JSON.parse(line)),
+  };
+}
+
+function rejectExternalGitLab({ request }, reply) {
+  if (request?.params?.name !== 'wait_ci') return false;
+  reply(toolError(request, unconfiguredGitLabHost));
+  return true;
+}
+
+async function waitForCurl(local) {
+  while (true) {
+    const call = (await local.calls()).find(({ command }) => command === 'curl');
+    if (call) return call;
+    await delay(20);
+  }
+}
+
+async function waitForExit(pid) {
+  while (true) {
+    try { process.kill(pid, 0); } catch (error) {
+      if (error.code === 'ESRCH') return;
+      throw error;
+    }
+    await delay(20);
+  }
+}
+
+test('wait_ci reads the host-scoped glab credential and requests only the selected GitLab target', { timeout: 5000 }, async (t) => {
+  const tokens = { 'custom-gitlab.test': 'dummy-first-token', 'alternate-ci.test:8443': 'dummy-second-token' };
+  const local = await fakeLocalGitLab(t, { tokens, responses: [
+    { status: 200, data: { id: 123, status: 'manual', pipeline: { id: 943 }, web_url: 'https://invalid.test/unsafe-stdout' } },
+    { status: 200, data: { id: 952, status: 'cancelled' } },
+    { status: 200, data: { id: 953, status: 'blocked' } },
+  ] });
+  const mcp = await openMcp(t, { env: local.env, intercept({ request }, reply) {
+    if (request?.params?.name !== 'wait_ci') return false;
+    const message = request.params.arguments.url.includes('custom-gitlab.test') ? unconfiguredGitLabHost : unconfiguredGitLabServer;
+    reply(toolError(request, message));
+    return true;
+  } });
+  const targets = [
+    ['https://custom-gitlab.test/team/sub/project/-/jobs/123?ref=main#log', 'job', 123, 'manual', 'manual'],
+    ['https://alternate-ci.test:8443/other/repo/-/pipelines/952', 'pipeline', 952, 'cancelled', 'canceled'],
+    ['https://alternate-ci.test:8443/other/repo/-/pipelines/953', 'pipeline', 953, 'blocked', 'manual'],
+  ];
+  for (const [url, kind, id, status, outcome] of targets) {
+    const response = await mcp.request('tools/call', { name: 'wait_ci', arguments: { url } });
+    assert.equal(response.result?.isError, undefined, response.result?.content[0]?.text);
+    const state = response.result.structuredContent;
+    assert.deepEqual(JSON.parse(response.result.content[0].text), state);
+    assert.equal(state.waitStatus, 'completed');
+    assert.equal(state.source, 'local_cli');
+    assert.equal(state.kind, kind);
+    assert.equal(state.id, id);
+    assert.equal(state.status, status);
+    assert.equal(state.outcome, outcome);
+    assert.equal(state.url, url.split('?')[0]);
+    assert.equal(state.project, kind === 'job' ? 'team/sub/project' : 'other/repo');
+  }
+  const calls = await local.calls();
+  assert.ok(calls.every(({ command }) => command === 'curl'));
+  const http = calls.filter(({ command }) => command === 'curl');
+  assert.deepEqual(http.map(({ args }) => args.at(-1)), [
+    'https://custom-gitlab.test/api/v4/projects/team%2Fsub%2Fproject/jobs/123',
+    'https://alternate-ci.test:8443/api/v4/projects/other%2Frepo/pipelines/952',
+    'https://alternate-ci.test:8443/api/v4/projects/other%2Frepo/pipelines/953',
+  ]);
+  for (const { args, tokenMatched } of http) {
+    assert.ok(tokenMatched);
+    assert.equal(args[0], '--disable');
+    assert.equal(args[args.indexOf('--proto') + 1], '=https');
+    assert.equal(args[args.indexOf('--header') + 1], '@-');
+    assert.doesNotMatch(args.join(' '), /dummy-(first|second)-token|--location/);
+  }
+  for (const call of calls) {
+    assert.deepEqual(call.overrides, []);
+    assert.equal(call.home, local.directory);
+    assert.equal(call.configDirectory, local.directory);
+  }
+});
+
+test('wait_ci ignores a global token for another port or host and rejects redirects', { timeout: 5000 }, async (t) => {
+  const tokens = { 'gitlab.example': 'dummy-token' };
+  const local = await fakeLocalGitLab(t, { tokens, globalToken: 'dummy-global-token', responses: [
+    { status: 302, data: { id: 123, status: 'success', location: 'https://unexpected.test/secret' } },
+  ] });
+  const mcp = await openMcp(t, { env: local.env, intercept: rejectExternalGitLab });
+  for (const url of [
+    longWait.url.replace('.example/', '.example:8443/'),
+    longWait.url.replace('gitlab.example/', 'unconfigured.test/'),
+    longWait.url,
+  ]) {
+    const { result } = await mcp.request('tools/call', { name: 'wait_ci', arguments: { ...longWait, url } });
+    assert.equal(result?.isError, true);
+    assert.doesNotMatch(JSON.stringify(result), /dummy-token|unexpected\.test/);
+  }
+  const calls = await local.calls();
+  assert.deepEqual(calls.filter(({ command }) => command === 'curl').map(({ args }) => args.at(-1)), [
+    'https://gitlab.example/api/v4/projects/group%2Frepo/jobs/123',
+  ]);
+  assert.ok(calls.find(({ command }) => command === 'curl').tokenMatched);
+});
+
+test('wait_ci keeps upstream errors for other requests and rejects invalid local targets', { timeout: 5000 }, async (t) => {
+  const local = await fakeLocalGitLab(t);
+  const mcp = await openMcp(t, { env: local.env, intercept({ request }, reply) {
+    if (!request?.params?.arguments?.expected) return false;
+    const { expected, isError } = request.params.arguments;
+    reply(toolError(request, expected, isError));
+    return true;
+  } });
+  const cases = [
+    ['wait_ci', 'https://custom-gitlab.test/team/project/-/jobs/123', 'unauthorized', true],
+    ['wait_ci', 'https://custom-gitlab.test/team/project/-/jobs/123', unconfiguredGitLabHost, false],
+    ['set_state', 'https://custom-gitlab.test/team/project/-/jobs/123', unconfiguredGitLabHost, true],
+    ['wait_ci', 'https://github.test/team/project/actions/runs/123/job/456', unconfiguredGitLabHost, true],
+    ['wait_ci', 'https://user:password@custom-gitlab.test/team/project/-/jobs/123', unconfiguredGitLabHost, true],
+    ['wait_ci', 'http://custom-gitlab.test/team/project/-/jobs/123', unconfiguredGitLabHost, true],
+    ['wait_ci', 'https://custom-gitlab.test/team/%2Fapi/-/jobs/123', unconfiguredGitLabHost, true],
+    ['wait_ci', 'https://custom-gitlab.test/team/project/-/jobs/0', unconfiguredGitLabHost, true],
+  ];
+  for (const [name, url, expected, isError] of cases) {
+    const { result } = await mcp.request('tools/call', { name, arguments: { url, expected, isError } });
+    assert.equal(result?.isError, isError);
+    assert.equal(result?.content[0].text, expected);
+  }
+  assert.deepEqual(await local.calls(), []);
+});
+
+test('wait_ci local deadline returns the last state without leaking CLI output', { timeout: 5000 }, async (t) => {
+  const local = await fakeLocalGitLab(t, {
+    tokens: { 'gitlab.example': 'dummy-token' },
+    responses: [{ status: 200, data: { id: 123, status: 'running' } }],
+  });
+  const mcp = await openMcp(t, { env: local.env, intercept: rejectExternalGitLab });
+  const { result: timeout } = await mcp.request('tools/call', { name: 'wait_ci', arguments: { ...longWait, timeout_seconds: 1 } });
+  assert.equal(timeout?.structuredContent?.waitStatus, 'timeout');
+  assert.equal(timeout.structuredContent.status, 'running');
+  assert.equal(timeout.structuredContent.outcome, null);
+  const { result: failure } = await mcp.request('tools/call', { name: 'wait_ci', arguments: longWait });
+  assert.equal(failure?.isError, true);
+  assert.doesNotMatch(JSON.stringify(failure), /unsafe stdout|unsafe stderr|must-not-reach-gitlab|dummy-token/);
+  assert.equal((await local.calls()).filter(({ command }) => command === 'curl').length, 2);
+});
+
+for (const ending of ['MCP cancellation', 'stdin close']) {
+  test(`${ending} stops local wait_ci and its request process`, { timeout: 5000 }, async (t) => {
+    const local = await fakeLocalGitLab(t, { tokens: { 'gitlab.example': 'dummy-token' }, responses: ['hang'] });
+    const mcp = await openMcp(t, { env: local.env, intercept: rejectExternalGitLab });
+    const pending = mcp.request('tools/call', { name: 'wait_ci', arguments: longWait }, 'local-wait');
+    pending.catch(() => {});
+    const { pid } = await Promise.race([waitForCurl(local), pending.then(() => assert.fail('wait_ci returned before requesting GitLab'))]);
+    t.after(() => {
+      try { process.kill(pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    });
+    const fast = await mcp.request('tools/call', { name: 'queue_status', arguments: {} });
+    assert.equal(fast.result?.structuredContent.source, '/mcp');
+    if (ending === 'MCP cancellation') mcp.send('notifications/cancelled', { requestId: 'local-wait' });
+    else mcp.end();
+    await waitForExit(pid);
+    assert.ok(mcp.received.every(({ id }) => id !== 'local-wait'));
+  });
+}
