@@ -79,6 +79,11 @@ cd human4ai
 - HTTP API и MCP для подключения агентов и автоматизаций.
   [OpenAPI](docs/openapi.yaml)
 
+### Автономный MCP
+
+Пакет `@paulislava/human4ai-mcp` запускает локальный daemon, общий для
+нескольких stdio-сессий. [Установка и настройка](packages/human4ai-mcp/README.md).
+
 ### Готовый Docker-образ из main
 
 После настройки файла `.env` запусти службу на Linux amd64 или arm64:

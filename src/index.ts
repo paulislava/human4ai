@@ -85,6 +85,9 @@ if (require.main === module) {
     console.log(`Вопросы в Telegram: ${runtime.diagnostics.asks ? 'доступны' : 'нет Telegram'}`);
     console.log(`Вопросы голосом: ${runtime.diagnostics.voice ? 'доступны' : 'нет токена/секрета'}`);
     console.log(`MCP: ${config.mcp.token ? '/mcp включён' : 'нет MCP_TOKEN'}`);
+    const gitLabWebhook = Boolean(config.gitlab.webhookToken);
+    const gitLabPolling = Boolean(config.gitlab.baseUrl && config.gitlab.apiToken);
+    console.log(`Ожидание GitLab CI: вебхук ${gitLabWebhook ? 'включён' : 'выключен'}, API-опрос ${gitLabPolling ? 'включён' : 'выключен'}`);
     const shutdown = () => { void runtime.close().then(() => process.exit(0)); };
     process.on('SIGINT', shutdown); process.on('SIGTERM', shutdown);
   }).catch(error => { console.error('Ошибка запуска human4ai:', error.message); process.exitCode = 1; });
