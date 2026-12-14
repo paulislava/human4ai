@@ -118,11 +118,12 @@ https.request = (url, options, callback) => {
   });
   return request;
 };
-if (process.env.HUMAN4AI_TEST_LOCAL_GITLAB) {
+const localCiDirectory = process.env.HUMAN4AI_TEST_LOCAL_GITLAB ?? process.env.HUMAN4AI_TEST_LOCAL_GITHUB;
+if (localCiDirectory) {
   const original = childProcess.execFile;
   const invoke = promisify(original);
   function curlPath(command) {
-    return command === '/usr/bin/curl' || command === 'curl' ? join(process.env.HUMAN4AI_TEST_LOCAL_GITLAB, 'curl') : command;
+    return command === '/usr/bin/curl' || command === 'curl' ? join(localCiDirectory, 'curl') : command;
   }
   function execFile(command, ...args) { return original(curlPath(command), ...args); }
   execFile[promisify.custom] = (command, ...args) => invoke(curlPath(command), ...args);
@@ -575,3 +576,312 @@ for (const ending of ['MCP cancellation', 'stdin close']) {
     assert.ok(mcp.received.every(({ id }) => id !== 'local-wait'));
   });
 }
+
+const unconfiguredGitHubHost = 'сервер GitHub Actions не совпадает с GITHUB_CI_BASE_URL';
+const unavailableGitHub = 'Ожидание GitHub Actions недоступно';
+const githubJobUrl = 'https://forge.example/owner/repo/actions/runs/42/job/9';
+const githubTokenOverrides = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_HOST'];
+
+async function fakeLocalGitHub(t, { credentials = {}, responses = {}, supportsNoRefresh = true } = {}) {
+  const directory = await mkdtemp(join(tmpdir(), 'human4ai-test-github-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const calls = join(directory, 'calls.jsonl');
+  const script = `#!${process.execPath}
+const { appendFileSync, readFileSync } = require('node:fs');
+const { basename } = require('node:path');
+const callLog = ${JSON.stringify(calls)};
+const credentials = ${JSON.stringify(credentials)};
+const responses = ${JSON.stringify(responses)};
+const command = basename(process.argv[1]);
+const args = process.argv.slice(2);
+const overrides = ${JSON.stringify(githubTokenOverrides)}.filter((name) => Object.hasOwn(process.env, name));
+if (command === 'gh') {
+  const host = args[args.indexOf('--hostname') + 1];
+  appendFileSync(callLog, JSON.stringify({ command, args, overrides, configDir: process.env.GH_CONFIG_DIR }) + '\\n');
+  if (!${supportsNoRefresh} && args.includes('--no-refresh')) {
+    process.stderr.write('unknown flag: --no-refresh\\n');
+    process.exitCode = 1;
+  } else if (credentials[host] && args[0] === 'auth' && args[1] === 'token') {
+    process.stdout.write(credentials[host] + '\\n');
+  } else {
+    process.stderr.write('unsafe CLI output');
+    process.exitCode = 1;
+  }
+} else {
+  const url = args.at(-1);
+  const { index, host, status, data, hang } = responses[url] ?? {};
+  const headers = readFileSync(0, 'utf8').split('\\n');
+  const tokenMatched = !!credentials[host] && headers.includes('Authorization: Bearer ' + credentials[host]);
+  appendFileSync(callLog, JSON.stringify({ command, args, overrides, tokenMatched, pid: process.pid }) + '\\n');
+  if (hang) setInterval(() => {}, 60000);
+  else if (status) {
+    const previous = readFileSync(callLog, 'utf8').split('\\n').filter(Boolean).map(JSON.parse)
+      .filter((call) => call.command === 'curl' && call.args.at(-1) === url).length;
+    process.stdout.write(JSON.stringify(index ? data[previous - 1] : data) + '\\n' + status);
+  } else process.exitCode = 1;
+}
+`;
+  await writeFile(calls, '');
+  for (const command of ['gh', 'curl']) await writeFile(join(directory, command), script, { mode: 0o755 });
+  return {
+    directory,
+    env: {
+      PATH: directory, HOME: directory, GH_CONFIG_DIR: directory, HUMAN4AI_TEST_LOCAL_GITHUB: directory,
+      ...Object.fromEntries(githubTokenOverrides.map((name) => [name, 'must-not-reach-github'])),
+    },
+    calls: async () => (await readFile(calls, 'utf8')).split('\n').filter(Boolean).map(JSON.parse),
+  };
+}
+
+function rejectGitHub(message = unconfiguredGitHubHost) {
+  return ({ request }, reply) => {
+    if (request?.params?.name !== 'wait_ci') return false;
+    reply(toolError(request, message));
+    return true;
+  };
+}
+
+test('wait_ci reads the local gh account for GitHub.com, custom GHES and the tenant of GHE.com', { timeout: 5000 }, async (t) => {
+  const ownerToken = 'd'.repeat(64);
+  const targets = [
+    {
+      url: 'https://github.com/owner/repo/actions/runs/12?check_suite_focus=true#logs',
+      api: 'https://api.github.com/repos/owner/repo/actions/runs/12',
+      host: 'github.com', message: 'GitHub run 12 не найден или недоступен',
+      state: { kind: 'run', id: 12, runId: 12, outcome: 'success' },
+      data: { id: 12, status: 'completed', conclusion: 'success', head_branch: 'main', head_sha: 'c0ffee', name: 'Check' },
+    },
+    {
+      url: 'https://forge.example:8443/owner/re.po/actions/runs/42/job/9',
+      api: 'https://forge.example:8443/api/v3/repos/owner/re.po/actions/jobs/9',
+      host: 'forge.example:8443', message: unconfiguredGitHubHost,
+      state: { kind: 'job', id: 9, runId: 42, outcome: 'failed' },
+      data: { id: 9, run_id: 42, status: 'completed', conclusion: 'failure' },
+    },
+    {
+      url: 'https://tenant.ghe.com/owner/repo/runs/42/jobs/10',
+      api: 'https://api.tenant.ghe.com/repos/owner/repo/actions/jobs/10',
+      host: 'tenant.ghe.com', message: 'для GitHub Enterprise нужен GITHUB_CI_API_TOKEN',
+      state: { kind: 'job', id: 10, runId: 42, outcome: 'manual' },
+      data: { id: 10, run_id: 42, status: 'waiting', conclusion: null },
+    },
+    {
+      url: 'https://forge.example:8443/owner/re.po/actions/runs/42/attempts/2',
+      api: 'https://forge.example:8443/api/v3/repos/owner/re.po/actions/runs/42/attempts/2',
+      host: 'forge.example:8443', message: 'нужна ссылка GitLab вида /group/project/-/pipelines/123 или /-/jobs/456',
+      state: { kind: 'run', id: 42, runId: 42, attempt: 2, outcome: 'canceled' },
+      data: { id: 42, run_attempt: 2, status: 'completed', conclusion: 'cancelled' },
+    },
+    {
+      url: 'https://tenant.ghe.com/owner/repo/actions/jobs/11/',
+      api: 'https://api.tenant.ghe.com/repos/owner/repo/actions/jobs/11',
+      host: 'tenant.ghe.com', message: unconfiguredGitLabHost,
+      state: { kind: 'job', id: 11, runId: 29, outcome: 'skipped' },
+      data: { id: 11, run_id: 29, status: 'completed', conclusion: 'neutral' },
+    },
+  ];
+  const local = await fakeLocalGitHub(t, {
+    credentials: { 'github.com': 'dummy-public', 'forge.example:8443': 'dummy-server', 'tenant.ghe.com': 'dummy-tenant' },
+    responses: Object.fromEntries(targets.map(({ api, data, host }) => [api, { status: 200, data, host }])),
+  });
+  const mcp = await openMcp(t, { env: local.env, ownerToken, intercept({ request }, reply) {
+    if (request?.params?.name !== 'wait_ci') return false;
+    const { message } = targets.find(({ url }) => url === request.params.arguments.url);
+    reply(toolError(request, message));
+    return true;
+  } });
+  for (const { url, state: expected, data } of targets) {
+    const { result } = await mcp.request('tools/call', { name: 'wait_ci', arguments: { url } });
+    assert.equal(result?.isError, undefined, result?.content[0]?.text);
+    const state = result.structuredContent;
+    assert.deepEqual(JSON.parse(result.content[0].text), state);
+    assert.deepEqual({
+      kind: state.kind, id: state.id, runId: state.runId, outcome: state.outcome,
+      ...(state.attempt !== undefined ? { attempt: state.attempt } : {}),
+    }, expected);
+    assert.equal(state.waitStatus, 'completed');
+    assert.equal(state.status, data.status);
+    assert.equal(state.conclusion, data.conclusion);
+    assert.equal(state.name, data.name);
+    assert.equal(state.ref, data.head_branch);
+    assert.equal(state.sha, data.head_sha);
+    assert.equal(state.source, 'local_cli');
+    assert.equal(state.url, url.split('?')[0].replace(/\/$/, ''));
+  }
+  assert.deepEqual(mcp.requests.filter(({ request }) => request.method === 'tools/call')
+    .map(({ authorization, request }) => [authorization, request.params.arguments.url]),
+  targets.map(({ url }) => ['Bearer ' + ownerToken, url]));
+  const calls = await local.calls();
+  assert.deepEqual(calls.filter(({ command }) => command === 'gh').map(({ args }) => args),
+    targets.map(({ host }) => ['auth', 'token', '--hostname', host, '--no-refresh']));
+  assert.deepEqual(calls.filter(({ command }) => command === 'curl').map(({ args }) => args.at(-1)),
+    targets.map(({ api }) => api));
+  for (const call of calls) {
+    assert.deepEqual(call.overrides, []);
+    assert.doesNotMatch(call.args.join(' '), /dummy-|--location/);
+    if (call.command === 'gh') {
+      assert.equal(call.configDir, local.directory);
+    } else {
+      assert.equal(call.tokenMatched, true);
+      assert.equal(call.args[0], '--disable');
+      assert.equal(call.args[call.args.indexOf('--proto') + 1], '=https');
+      assert.equal(call.args[call.args.indexOf('--header') + 1], '@-');
+    }
+  }
+});
+
+test('wait_ci preserves terminal results and refuses ambiguous GitHub host or unrelated errors', { timeout: 5000 }, async (t) => {
+  const local = await fakeLocalGitHub(t);
+  const mcp = await openMcp(t, { env: local.env, intercept({ request }, reply) {
+    if (!request?.params?.arguments?.expected) return false;
+    const { expected, isError } = request.params.arguments;
+    reply(toolError(request, expected, isError));
+    return true;
+  } });
+  const invalidTargets = [
+    'https://api.github.com/owner/repo/actions/runs/42',
+    'https://www.github.com/owner/repo/actions/runs/42',
+    'https://github.com:8443/owner/repo/actions/runs/42',
+    'https://extra.tenant.ghe.com/owner/repo/actions/runs/42',
+    'https://tenant.ghe.com:8443/owner/repo/actions/runs/42',
+    'https://account@forge.example/owner/repo/actions/runs/42',
+    'https://forge.example./owner/repo/actions/runs/42',
+    'http://forge.example/owner/repo/actions/runs/42',
+    'https://forge.example/owner/repo/actions/runs/0',
+    'https://forge.example/owner/repo/actions/runs/42/attempts/0',
+    'https://forge.example/owner%2Fkeys/repo/actions/runs/42',
+    'https://forge.example/other/../owner/repo/actions/runs/42',
+    'https://forge.example/group/repo/-/jobs/9',
+  ];
+  const cases = [
+    ...invalidTargets.map((url) => ['wait_ci', url, unconfiguredGitHubHost, true]),
+    ['set_state', githubJobUrl, unconfiguredGitHubHost, true],
+    ['wait_ci', githubJobUrl, 'GitHub API вернул HTTP 302', true],
+    ['wait_ci', githubJobUrl, 'GitHub API вернул HTTP 500', true],
+    ['wait_ci', githubJobUrl, 'GitHub job 10 не найден или недоступен', true],
+    ['wait_ci', githubJobUrl, 'unauthorized', true],
+    ['wait_ci', githubJobUrl, JSON.stringify({ waitStatus: 'completed', outcome: 'failed', status: 'completed' }), false],
+    ['wait_ci', githubJobUrl, JSON.stringify({ waitStatus: 'timeout', outcome: null, status: 'in_progress' }), false],
+  ];
+  for (const [name, url, expected, isError] of cases) {
+    const { result } = await mcp.request('tools/call', { name, arguments: { url, expected, isError } });
+    assert.equal(result?.isError, isError);
+    assert.equal(result?.content[0].text, expected);
+  }
+  assert.deepEqual(await local.calls(), []);
+});
+
+test('wait_ci rejects mismatched run, attempt and redirect from the selected GitHub API', { timeout: 5000 }, async (t) => {
+  const host = 'forge.example';
+  const base = 'https://forge.example/api/v3/repos/owner/repo/actions';
+  const local = await fakeLocalGitHub(t, {
+    credentials: { [host]: 'dummy-server' },
+    supportsNoRefresh: false,
+    responses: {
+      [base + '/jobs/9']: { status: 200, host, data: { id: 9, run_id: 43, status: 'completed', conclusion: 'success' } },
+      [base + '/runs/42/attempts/2']: { status: 200, host, data: { id: 42, run_attempt: 3, status: 'completed', conclusion: 'success' } },
+      [base + '/runs/42']: { status: 302, host, data: { id: 42, status: 'completed', conclusion: 'success', location: 'https://unsafe.test' } },
+    },
+  });
+  const mcp = await openMcp(t, { env: local.env, intercept: rejectGitHub('GitHub API вернул HTTP 403') });
+  for (const url of [
+    githubJobUrl,
+    githubJobUrl.replace('/job/9', '/attempts/2'),
+    githubJobUrl.replace('/job/9', ''),
+    githubJobUrl.replace('forge.example', 'missing.example'),
+  ]) {
+    const { result } = await mcp.request('tools/call', { name: 'wait_ci', arguments: { url } });
+    assert.equal(result?.isError, true);
+    assert.doesNotMatch(JSON.stringify(result), /dummy-server|unsafe\.test|unsafe CLI output|unknown flag|HTTP 403/);
+  }
+  const calls = await local.calls();
+  assert.deepEqual(calls.filter(({ command }) => command === 'curl').map(({ args }) => args.at(-1)),
+    [base + '/jobs/9', base + '/runs/42/attempts/2', base + '/runs/42']);
+  assert.ok(calls.filter(({ command }) => command === 'curl').every(({ tokenMatched }) => tokenMatched));
+  const commands = calls.filter(({ command }) => command === 'gh');
+  assert.ok(commands.some(({ args }) => args.includes('--no-refresh')));
+  assert.ok(commands.some(({ args }) => !args.includes('--no-refresh')));
+});
+
+test('wait_ci spends only the remainder of its deadline waiting for the GitHub API', { timeout: 5000 }, async (t) => {
+  const api = 'https://forge.example/api/v3/repos/owner/repo/actions/jobs/9';
+  const local = await fakeLocalGitHub(t, {
+    credentials: { 'forge.example': 'dummy-server' },
+    responses: { [api]: { status: 200, host: 'forge.example', data: { id: 9, run_id: 42, status: 'queued' } } },
+  });
+  const mcp = await openMcp(t, { env: local.env, intercept({ request }, reply) {
+    if (request?.params?.name !== 'wait_ci') return false;
+    setTimeout(() => reply(toolError(request, unavailableGitHub)), 300);
+    return true;
+  } });
+  const { result } = await mcp.request('tools/call', { name: 'wait_ci', arguments: { url: githubJobUrl, timeout_seconds: 3 } });
+  assert.equal(result?.structuredContent?.waitStatus, 'timeout');
+  assert.equal(result.structuredContent.status, 'queued');
+  assert.equal(result.structuredContent.outcome, null);
+  const [{ args }] = (await local.calls()).filter(({ command }) => command === 'curl');
+  assert.ok(Number(args[args.indexOf('--max-time') + 1]) <= 2.7);
+});
+
+test('wait_ci polls GitHub again after an in-progress response', { timeout: 6000 }, async (t) => {
+  const api = 'https://forge.example/api/v3/repos/owner/repo/actions/jobs/9';
+  const local = await fakeLocalGitHub(t, {
+    credentials: { 'forge.example': 'dummy-server' },
+    responses: { [api]: { status: 200, host: 'forge.example', index: true, data: [
+      { id: 9, run_id: 42, status: 'in_progress' },
+      { id: 9, run_id: 42, status: 'completed', conclusion: 'timed_out' },
+    ] } },
+  });
+  const mcp = await openMcp(t, { env: local.env, intercept: rejectGitHub('GitHub API вернул HTTP 401') });
+  const { result } = await mcp.request('tools/call', { name: 'wait_ci', arguments: { url: githubJobUrl, timeout_seconds: 4 } });
+  assert.equal(result?.structuredContent?.waitStatus, 'completed');
+  assert.equal(result.structuredContent.conclusion, 'timed_out');
+  assert.equal(result.structuredContent.outcome, 'failed');
+  assert.equal((await local.calls()).filter(({ command }) => command === 'curl').length, 2);
+});
+
+for (const [status, conclusion, outcome] of [
+  ['requested', 'action_required', 'manual'],
+  ['completed', 'future_conclusion', null],
+  ['completed', null],
+  ['unsafe status', null],
+]) {
+  test(`wait_ci handles GitHub status ${status} with conclusion ${conclusion}`, { timeout: 5000 }, async (t) => {
+    const host = 'forge.example';
+    const api = `https://${host}/api/v3/repos/owner/repo/actions/jobs/9`;
+    const local = await fakeLocalGitHub(t, {
+      credentials: { [host]: 'dummy-server' },
+      responses: { [api]: { status: 200, host, data: { id: 9, run_id: 42, status, conclusion } } },
+    });
+    const mcp = await openMcp(t, { env: local.env, intercept: rejectGitHub() });
+    const { result } = await mcp.request('tools/call', { name: 'wait_ci', arguments: { url: githubJobUrl, timeout_seconds: 2 } });
+    if (outcome === undefined) {
+      assert.equal(result?.isError, true);
+      assert.doesNotMatch(JSON.stringify(result), /unsafe status|dummy-server/);
+    } else {
+      assert.equal(result?.structuredContent?.waitStatus, 'completed');
+      assert.equal(result.structuredContent.status, status);
+      assert.equal(result.structuredContent.conclusion, conclusion);
+      assert.equal(result.structuredContent.outcome, outcome);
+    }
+  });
+}
+
+test('MCP cancellation aborts a local GitHub request while other tools remain available', { timeout: 5000 }, async (t) => {
+  const api = 'https://forge.example/api/v3/repos/owner/repo/actions/jobs/9';
+  const local = await fakeLocalGitHub(t, {
+    credentials: { 'forge.example': 'dummy-server' },
+    responses: { [api]: { host: 'forge.example', hang: true } },
+  });
+  const mcp = await openMcp(t, { env: local.env, intercept: rejectGitHub() });
+  const pending = mcp.request('tools/call', { name: 'wait_ci', arguments: { url: githubJobUrl } }, 'github-wait');
+  pending.catch(() => {});
+  const { pid } = await Promise.race([waitForCurl(local), pending.then(() => assert.fail('wait_ci returned before requesting GitHub'))]);
+  t.after(() => {
+    try { process.kill(pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+  });
+  const fast = await mcp.request('tools/call', { name: 'queue_status', arguments: {} });
+  assert.equal(fast.result?.structuredContent.source, '/mcp');
+  mcp.send('notifications/cancelled', { requestId: 'github-wait' });
+  await waitForExit(pid);
+  assert.ok(mcp.received.every(({ id }) => id !== 'github-wait'));
+});

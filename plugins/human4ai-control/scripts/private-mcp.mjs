@@ -151,11 +151,34 @@ const gitLabActiveStatuses = new Set([
   'created', 'waiting_for_resource', 'preparing', 'pending', 'running', 'scheduled',
   'waiting_for_callback', 'canceling',
 ]);
+const localGitHubErrors = new Set([
+  'Ожидание GitHub Actions недоступно',
+  'сервер GitHub Actions не совпадает с GITHUB_CI_BASE_URL',
+  'для GitHub Enterprise нужен GITHUB_CI_API_TOKEN',
+  'GitHub API вернул HTTP 401',
+  'GitHub API вернул HTTP 403',
+]);
+const gitHubLinkRoutingErrors = new Set([
+  ...localGitLabErrors,
+  'Ожидание GitLab CI недоступно',
+  'нужна ссылка GitLab вида /group/project/-/pipelines/123 или /-/jobs/456',
+]);
+const gitHubOutcomes = new Map([
+  ['success', 'success'], ['failure', 'failed'], ['startup_failure', 'failed'],
+  ['stale', 'failed'], ['timed_out', 'failed'], ['cancelled', 'canceled'],
+  ['neutral', 'skipped'], ['skipped', 'skipped'], ['action_required', 'manual'],
+]);
+const gitHubStatuses = new Set(['queued', 'in_progress', 'waiting', 'requested', 'pending', 'completed']);
 
-function localGitLabTarget(upstream, rawUrl) {
+function upstreamToolError(upstream) {
   const { isError, content } = upstream ?? {};
   if (isError !== true || content?.length !== 1 || content[0]?.type !== 'text' ||
-      !localGitLabErrors.has(content[0].text) || typeof rawUrl !== 'string') return null;
+      typeof content[0].text !== 'string') return null;
+  return content[0].text;
+}
+
+function localGitLabTarget(message, rawUrl) {
+  if (!localGitLabErrors.has(message) || typeof rawUrl !== 'string') return null;
 
   try {
     const text = rawUrl.trim();
@@ -188,7 +211,74 @@ function localGitLabTarget(upstream, rawUrl) {
   }
 }
 
-function localGitLabEnv() {
+function localGitHubTarget(message, rawUrl) {
+  if (!message || typeof rawUrl !== 'string') return null;
+  try {
+    const text = rawUrl.trim();
+    if (/[\u0000-\u0020\u007f\\]/.test(text)) return null;
+    // Parse the original path and authority before URL normalization can change them.
+    const link = text.match(/^https:\/\/([^/?#]+)(\/([a-z\d-]+)\/([a-z\d_.-]+)\/([^?#]+))(?:[?#].*)?$/i);
+    if (!link) return null;
+    const [, authority, path, owner, repo, route] = link;
+    if (repo === '.' || repo === '..') return null;
+    const url = new URL(text);
+    const { host, hostname, port } = url;
+    const webAuthority = authority.toLowerCase();
+    if (url.username || url.password || hostname.endsWith('.') ||
+        (webAuthority !== host && (port || webAuthority !== `${hostname}:443`))) return null;
+    const match = route.match(/^(?:actions\/(?:runs\/(\d+)(?:\/job\/(\d+)|\/attempts\/(\d+))?|jobs\/(\d+))|runs\/(\d+)\/jobs\/(\d+))\/?$/i);
+    if (!match) return null;
+    const [run, nestedJob, attempt, standaloneJob, legacyRun, legacyJob] = match.slice(1).map((value) =>
+      value === undefined ? null : Number(value));
+    if ([run, nestedJob, attempt, standaloneJob, legacyRun, legacyJob].some((id) =>
+      id !== null && (!Number.isSafeInteger(id) || id < 1))) return null;
+    const job = nestedJob ?? standaloneJob ?? legacyJob;
+    const runId = run ?? legacyRun;
+    const id = job ?? runId;
+    const kind = job === null ? 'run' : 'job';
+    const supportedError = localGitHubErrors.has(message) ||
+      message === `GitHub ${kind} ${id} не найден или недоступен` ||
+      ((standaloneJob || attempt) && gitHubLinkRoutingErrors.has(message));
+    if (!supportedError) return null;
+
+    const apiBase = githubApiBase(url);
+    if (!apiBase) return null;
+    const project = `${owner}/${repo}`;
+    const resource = kind === 'job' ? `jobs/${id}` : `runs/${id}${attempt ? `/attempts/${attempt}` : ''}`;
+    return {
+      host,
+      apiUrl: `${apiBase}/repos/${project}/actions/${resource}`,
+      state: {
+        source: 'local_cli',
+        kind,
+        id,
+        runId,
+        ...(attempt ? { attempt } : {}),
+        project,
+        url: `${url.origin}${path.replace(/\/$/, '')}`,
+        status: null,
+        conclusion: null,
+        outcome: null,
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+function githubApiBase(url) {
+  const { hostname, port, origin } = url;
+  // gh aliases subdomains to their cloud account. Accept only canonical web hosts.
+  if (hostname === 'github.com') return port ? null : 'https://api.github.com';
+  if (hostname.endsWith('.github.com') || hostname.endsWith('.github.localhost')) return null;
+  if (hostname === 'ghe.com' || hostname.endsWith('.ghe.com')) {
+    return !port && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ghe\.com$/.test(hostname)
+      ? `https://api.${hostname}` : null;
+  }
+  return `${origin}/api/v3`;
+}
+
+function localCiEnv(extra = []) {
   // The local commands only need path, user directory and connection settings.
   // In particular, no environment token can override the exact host's token.
   const connectionEnv = [
@@ -199,7 +289,7 @@ function localGitLabEnv() {
   const path = [process.env.PATH, '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin']
     .filter(Boolean).join(delimiter);
   return {
-    ...Object.fromEntries(connectionEnv.map((key) => [key, process.env[key]])),
+    ...Object.fromEntries([...connectionEnv, ...extra].map((key) => [key, process.env[key]])),
     PATH: path,
     NO_COLOR: '1',
   };
@@ -240,67 +330,135 @@ File.open(path, File::RDONLY | File::NONBLOCK) do |file|
 end
 `;
 
-function localGitLabResult(state, waitStatus) {
+function localCiResult(state, waitStatus) {
   const data = { waitStatus, ...state };
   return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data };
 }
 
-async function readLocalGitLab(target, token, timeoutMs, options) {
+function localCiError(text) {
+  return { isError: true, content: [{ type: 'text', text }] };
+}
+
+async function readLocalCi(apiUrl, headers, timeoutMs, options) {
   const curl = process.platform === 'darwin' ? '/usr/bin/curl' : 'curl';
   const request = run(curl, [
     '--disable', '--silent', '--show-error', '--proto', '=https',
     '--max-time', String(Math.max(1, timeoutMs) / 1_000),
-    '--write-out', '\n%{http_code}', '--header', '@-', '--', target.apiUrl,
+    '--write-out', '\n%{http_code}', '--header', '@-', '--', apiUrl,
   ], options);
   // CURLOPT_FOLLOWLOCATION is off by default. Keep the credential in stdin so
   // it is not visible in the command line or copied into the process environment.
   request.child.stdin.on('error', () => {});
-  request.child.stdin.end(`PRIVATE-TOKEN: ${token}\n`);
+  request.child.stdin.end(headers);
   const { stdout } = await request;
   const separator = stdout.lastIndexOf('\n');
   if (separator < 0 || !/^2[0-9]{2}$/.test(stdout.slice(separator + 1))) throw new Error();
   return JSON.parse(stdout.slice(0, separator));
 }
 
-async function waitWithLocalGitLab(target, requestedSeconds, startedAt, outerSignal) {
+async function gitLabHeaders(host, options) {
+  const ruby = process.platform === 'darwin' ? '/usr/bin/ruby' : 'ruby';
+  const configPath = await glabConfigPath();
+  const { stdout: token } = await run(ruby, ['-rdate', '-ryaml', '-e', readGlabToken, '--', configPath, host], options);
+  return /^[!-~]{1,4096}$/.test(token) ? `PRIVATE-TOKEN: ${token}\n` : null;
+}
+
+async function gitHubHeaders(host, options) {
+  const args = ['auth', 'token', '--hostname', host];
+  const ghOptions = {
+    ...options,
+    env: { ...options.env, GH_NO_UPDATE_NOTIFIER: '1', GH_PROMPT_DISABLED: '1' },
+  };
+  if (ghOptions.env.GH_CONFIG_DIR) ghOptions.env.GH_CONFIG_DIR = resolve(ghOptions.env.GH_CONFIG_DIR);
+  let output;
+  try {
+    output = await run('gh', [...args, '--no-refresh'], ghOptions);
+  } catch (error) {
+    if (error.code !== 1 || error.stderr?.split('\n', 1)[0] !== 'unknown flag: --no-refresh') throw error;
+    // Older gh releases can only read stored tokens and do not refresh them.
+    output = await run('gh', args, ghOptions);
+  }
+  const token = output.stdout.replace(/\r?\n$/, '');
+  return /^[!-~]{1,4096}$/.test(token)
+    ? `Authorization: Bearer ${token}\nAccept: application/vnd.github+json\n` : null;
+}
+
+function gitLabState(entity, state) {
+  const status = typeof entity?.status === 'string' ? entity.status.toLowerCase() : null;
+  const outcome = gitLabOutcomes.get(status) ?? null;
+  if (entity?.id !== state.id || (!outcome && !gitLabActiveStatuses.has(status))) throw new Error();
+  return { data: { status, outcome }, completed: outcome !== null };
+}
+
+function gitHubState(entity, state) {
+  if (entity?.id !== state.id ||
+      (state.attempt !== undefined && entity.run_attempt !== state.attempt)) throw new Error();
+  const runId = state.kind === 'job' ? entity.run_id : state.runId;
+  if (!Number.isSafeInteger(runId) || runId < 1 || (state.runId !== null && state.runId !== runId)) throw new Error();
+  const nonEmptyString = (value) => typeof value === 'string' && value ? value : undefined;
+  const { status } = entity;
+  if (!gitHubStatuses.has(status)) throw new Error();
+  const conclusion = nonEmptyString(entity.conclusion) ?? null;
+  if (status === 'completed' && !conclusion) throw new Error();
+  const manual = status === 'waiting' || (status === 'requested' && conclusion === 'action_required');
+  let outcome = null;
+  if (manual) outcome = 'manual';
+  else if (status === 'completed') outcome = gitHubOutcomes.get(conclusion) ?? null;
+  return {
+    completed: manual || status === 'completed',
+    data: {
+      status, conclusion, outcome, runId, name: nonEmptyString(entity.name),
+      ref: nonEmptyString(entity.head_branch), sha: nonEmptyString(entity.head_sha),
+    },
+  };
+}
+
+const localGitLab = {
+  headers: gitLabHeaders,
+  stateFromEntity: gitLabState,
+  missingToken: 'Для хоста ссылки нужен локальный токен glab.',
+  missingCommand: 'Для локального ожидания GitLab CI нужны локальная конфигурация glab, Ruby и curl.',
+  readFailure: 'Не удалось прочитать статус GitLab CI. Проверьте локальный доступ к хосту ссылки.',
+};
+const localGitHub = {
+  headers: gitHubHeaders,
+  stateFromEntity: gitHubState,
+  extraEnv: ['GH_CONFIG_DIR', 'DBUS_SESSION_BUS_ADDRESS'],
+  missingToken: 'Для хоста ссылки нужен локальный токен gh.',
+  missingCommand: 'Для локального ожидания GitHub Actions нужны gh и curl.',
+  readFailure: 'Не удалось прочитать статус GitHub Actions. Проверьте локальный доступ gh к хосту ссылки.',
+};
+
+async function waitWithLocalCi(provider, target, requestedSeconds, startedAt, outerSignal) {
   const timeoutMs = Number.isFinite(requestedSeconds) ? Math.max(1_000, Math.min(600_000, requestedSeconds * 1_000)) : 600_000;
   const expiresAt = startedAt + timeoutMs;
   const remainingMs = expiresAt - Date.now();
   let state = target.state;
-  if (remainingMs <= 0) return localGitLabResult(state, 'timeout');
+  if (remainingMs <= 0) return localCiResult(state, 'timeout');
 
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(), remainingMs);
   const signal = AbortSignal.any([outerSignal, deadline.signal]);
   const options = {
-    signal, env: localGitLabEnv(), cwd: parsePath(process.cwd()).root, maxBuffer: 1024 * 1024,
+    signal, env: localCiEnv(provider.extraEnv), cwd: parsePath(process.cwd()).root, maxBuffer: 1024 * 1024,
   };
   try {
     signal.throwIfAborted();
-    const ruby = process.platform === 'darwin' ? '/usr/bin/ruby' : 'ruby';
-    const configPath = await glabConfigPath();
-    const { stdout: token } = await run(ruby, ['-rdate', '-ryaml', '-e', readGlabToken, '--', configPath, target.host], options);
-    if (!/^[!-~]{1,4096}$/.test(token)) {
-      return { isError: true, content: [{ type: 'text', text: 'Для хоста ссылки нужен локальный токен glab.' }] };
-    }
+    const headers = await provider.headers(target.host, options);
+    if (!headers) return localCiError(provider.missingToken);
 
     while (Date.now() < expiresAt) {
-      const entity = await readLocalGitLab(target, token, expiresAt - Date.now(), options);
-      const status = typeof entity?.status === 'string' ? entity.status.toLowerCase() : null;
-      const outcome = gitLabOutcomes.get(status) ?? null;
-      if (entity?.id !== target.state.id || (!outcome && !gitLabActiveStatuses.has(status))) throw new Error();
-      state = { ...state, status, outcome, receivedAt: Date.now() };
-      if (outcome) return localGitLabResult(state, 'completed');
+      const entity = await readLocalCi(target.apiUrl, headers, expiresAt - Date.now(), options);
+      const { data, completed } = provider.stateFromEntity(entity, state);
+      state = { ...state, ...data, receivedAt: Date.now() };
+      if (completed) return localCiResult(state, 'completed');
       await delay(2_000, undefined, { signal });
     }
-    return localGitLabResult(state, 'timeout');
+    return localCiResult(state, 'timeout');
   } catch (error) {
     outerSignal.throwIfAborted();
-    if (deadline.signal.aborted || error.code === 28) return localGitLabResult(state, 'timeout');
-    const message = error.code === 'ENOENT'
-      ? 'Для локального ожидания GitLab CI нужны локальная конфигурация glab, Ruby и curl.'
-      : 'Не удалось прочитать статус GitLab CI. Проверьте локальный доступ к хосту ссылки.';
-    return { isError: true, content: [{ type: 'text', text: message }] };
+    if (deadline.signal.aborted || error.code === 28) return localCiResult(state, 'timeout');
+    return localCiError(error.code === 'ENOENT' ? provider.missingCommand : provider.readFailure);
   } finally {
     clearTimeout(timer);
   }
@@ -330,8 +488,11 @@ async function callUnified(request, signal) {
       if (response === undefined) throw new Error();
       if (entry.name === 'human4ai' && params.name === 'wait_ci') {
         const args = params.arguments;
-        const target = localGitLabTarget(response.result, args?.url);
-        if (target) return result(id, await waitWithLocalGitLab(target, args.timeout_seconds, startedAt, signal));
+        const message = upstreamToolError(response.result);
+        const gitHubTarget = localGitHubTarget(message, args?.url);
+        if (gitHubTarget) return result(id, await waitWithLocalCi(localGitHub, gitHubTarget, args.timeout_seconds, startedAt, signal));
+        const gitLabTarget = localGitLabTarget(message, args?.url);
+        if (gitLabTarget) return result(id, await waitWithLocalCi(localGitLab, gitLabTarget, args.timeout_seconds, startedAt, signal));
       }
       return response;
     }
