@@ -14,3 +14,11 @@ Every remote question is also shown in the current text chat.
 или job, вторая ждёт сохранённый результат до 300000 мс либо без ограничения
 с `--infinite`. При `in_progress` повторять длительное ожидание до итога.
 Нужны Node.js 18+ и авторизованный `glab`/`gh` для хоста из URL.
+
+## Озвучка на колонке
+
+`scripts/alice-say` произносит текст на выбранной колонке. Для списка используйте
+`alice-say --devices-online`, для озвучки — `alice-say --device 1 "Текст"`.
+Команда использует существующий конфиг assistant; зависимости перечислены в
+`scripts/alice-say-requirements.txt`. Список human4ai не подтверждает текущую
+доступность колонки.

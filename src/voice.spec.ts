@@ -6,6 +6,7 @@ import { VoiceService } from './voice/voice.service';
 import { createAliceRouter } from './alice';
 import { createMcpRouter } from './mcp';
 import { config } from './config';
+import { GitLabWaiter } from './gitlab';
 
 /** Колонки в тестах нет: запоминаем, что «прозвучало». */
 function fakeVoice() {
@@ -62,11 +63,11 @@ function makeSetup(timeoutMs = 5_000) {
 }
 
 /** Мини-сервер только с голосовыми роутерами — без капчи и её зависимостей. */
-function makeApp(setup: ReturnType<typeof makeSetup>) {
+function makeApp(setup: ReturnType<typeof makeSetup>, gitlab?: GitLabWaiter) {
   const app = express();
   app.use(express.json());
   app.use(createAliceRouter(setup.asks));
-  app.use(createMcpRouter(setup.asks, setup.voice));
+  app.use(createMcpRouter(setup.asks, setup.voice, gitlab));
   return app;
 }
 
@@ -114,10 +115,10 @@ function utterance(text: string, extra: Record<string, unknown> = {}) {
 }
 
 describe('голосовой канал', () => {
-  it('представляет вопрос как вопрос из human for ai без подсказок', () => {
+  it('обращается к получателю перед вопросом', () => {
     const phrase = new VoiceService().phrase({ question: 'Продолжать?' });
 
-    expect(phrase).toBe('Вопрос из human for ai. Продолжать?');
+    expect(phrase).toBe('Павел, Продолжать?');
   });
 
   it('озвучивает только первый вопрос очереди', async () => {
@@ -295,6 +296,20 @@ describe('вебхук навыка Алисы', () => {
     expect(setup.store.get(ask.id)!.status).toBe('pending');
   });
 
+  it('«повтори» читает варианты с настроенным именем без вопроса и контекста', async () => {
+    const previous = config.voice.recipientName;
+    config.voice.recipientName = ' Анна ';
+    try {
+      const setup = makeSetup();
+      const ask = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Что выбрать?', context: 'Контекст', options: ['персик', 'яблоко'] });
+      const res = await callJson(makeApp(setup), 'POST', `/alice/${SECRET}`, utterance('повтори'));
+      expect(res.body.response.text).toBe('Анна, вариант 1: персик, вариант 2: яблоко');
+      expect(setup.store.get(ask.id)!.status).toBe('pending');
+    } finally {
+      config.voice.recipientName = previous;
+    }
+  });
+
   it('«сколько вопросов» считает очередь', async () => {
     const setup = makeSetup();
     const app = makeApp(setup);
@@ -347,10 +362,49 @@ describe('MCP', () => {
       'wait_answer',
       'cancel_ask',
       'alice_say',
+      'wait_ci',
       'queue_status',
     ]);
     const askUser = res.body.result.tools.find((tool: { name: string }) => tool.name === 'ask_user');
     expect(askUser.description).not.toMatch(/ответь коду|запусти навык/i);
+  });
+
+  it('wait_ci остаётся одним долгим MCP-вызовом', async () => {
+    const wait = jest.fn(async () => ({
+      waitStatus: 'completed' as const,
+      source: 'webhook' as const,
+      kind: 'pipeline' as const,
+      id: 321,
+      project: 'team/service',
+      status: 'success',
+      outcome: 'success' as const,
+      url: 'https://gitlab.example/team/service/-/pipelines/321',
+    }));
+    const gitlab: GitLabWaiter = { isConfigured: () => true, wait };
+
+    const res = await callJson(
+      makeApp(makeSetup(), gitlab),
+      'POST',
+      '/mcp',
+      rpc('tools/call', {
+        name: 'wait_ci',
+        arguments: {
+          url: 'https://gitlab.example/team/service/-/pipelines/321',
+        },
+      }),
+      auth,
+    );
+
+    expect(wait).toHaveBeenCalledTimes(1);
+    expect(wait).toHaveBeenCalledWith(
+      { url: 'https://gitlab.example/team/service/-/pipelines/321' },
+      600_000,
+      expect.any(AbortSignal),
+    );
+    expect(res.body.result.structuredContent).toMatchObject({
+      waitStatus: 'completed',
+      status: 'success',
+    });
   });
 
   it('alice_say произносит текст на колонке', async () => {
@@ -424,12 +478,13 @@ describe('MCP', () => {
       '/mcp',
       rpc('tools/call', {
         name: 'ask_user',
-        arguments: { question: 'мержить?', context: 'NoSmoke', wait: 0, timeout: 5 },
+        arguments: { question: 'мержить?', client: ' Codex ', context: 'NoSmoke', wait: 0, timeout: 5 },
       }),
       auth,
     );
     const data = asked.body.result.structuredContent;
     expect(data.status).toBe('pending');
+    expect(setup.store.get(data.id)).toMatchObject({ client: 'Codex', context: 'Codex — NoSmoke' });
 
     await callJson(app, 'POST', `/alice/${SECRET}`, utterance('ответь коду да'));
 

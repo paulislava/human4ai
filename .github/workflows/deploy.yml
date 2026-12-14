@@ -67,6 +67,9 @@ jobs:
           VOICE_STATION: ${{ vars.VOICE_STATION }}
           VOICE_STATION_NAMES: ${{ vars.VOICE_STATION_NAMES }}
           MCP_TOKEN: ${{ secrets.MCP_TOKEN }}
+          GITLAB_API_TOKEN: ${{ secrets.GITLAB_API_TOKEN }}
+          GITLAB_WEBHOOK_TOKEN: ${{ secrets.GITLAB_WEBHOOK_TOKEN }}
+          GITLAB_BASE_URL: ${{ vars.GITLAB_BASE_URL }}
           VOICE_CLIENT_TOKENS: ${{ secrets.VOICE_CLIENT_TOKENS }}
           PUBLIC_URL: ${{ vars.PUBLIC_URL }}
         run: |
@@ -107,6 +110,9 @@ jobs:
             -e VOICE_STATION="$VOICE_STATION" \
             -e VOICE_STATION_NAMES="$VOICE_STATION_NAMES" \
             -e MCP_TOKEN="$MCP_TOKEN" \
+            -e GITLAB_API_TOKEN="$GITLAB_API_TOKEN" \
+            -e GITLAB_WEBHOOK_TOKEN="$GITLAB_WEBHOOK_TOKEN" \
+            -e GITLAB_BASE_URL="$GITLAB_BASE_URL" \
             -e VOICE_CLIENT_TOKENS="$VOICE_CLIENT_TOKENS" \
             -e PUBLIC_URL="$PUBLIC_URL" \
             "$IMAGE")

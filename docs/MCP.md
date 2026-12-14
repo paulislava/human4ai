@@ -1,7 +1,8 @@
 # Подключить MCP human4ai к агентам
 
-Сервер даёт четыре инструмента: `ask_user` (спросить человека — голосом на
-колонке или реплаем в Telegram), `wait_answer`, `cancel_ask`, `queue_status`.
+Сервер даёт инструменты `ask_user` (спросить человека — голосом на колонке или
+реплаем в Telegram), `wait_answer`, `cancel_ask`, `alice_say`, `wait_ci`
+и `queue_status`.
 
 Проще всего — одной командой из репозитория:
 
@@ -70,7 +71,8 @@ curl -s "$MCP_URL" -H "Authorization: Bearer $TOKEN" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | head -c 200
 ```
 
-Ждём список из `ask_user`, `wait_answer`, `cancel_ask`, `queue_status`.
+Ждём список из `ask_user`, `wait_answer`, `cancel_ask`, `alice_say`,
+`wait_ci`, `queue_status`.
 `401` → не тот токен; пусто/таймаут → служба не поднята или адрес недоступен
 (проверь `curl $URL/api/health`).
 
@@ -85,6 +87,37 @@ FIFO — ответ уходит той сессии, которая спрос�
 Секреты (`kind: "secret"`) голосом не спрашиваются — только в Telegram; ответ
 выдаётся один раз, стирается из базы и удаляется из чата.
 
+### Ожидание GitLab CI
+
+`wait_ci` принимает ссылку на pipeline/job либо `project` и один из
+`pipeline_id`/`job_id`. Это один долгий вызов: human4ai ждёт webhook и при
+доступности GitLab API параллельно использует polling fallback. Агент не должен
+сам ходить в API или повторно вызывать tool. Максимум ожидания — 600 секунд; на
+таймауте возвращается последнее состояние.
+
+Службе нужны настройки:
+
+```dotenv
+GITLAB_BASE_URL=https://gitlab.example.com
+GITLAB_API_TOKEN=<токен со scope read_api>
+GITLAB_WEBHOOK_TOKEN=<секрет X-Gitlab-Token>
+GITLAB_POLL_INTERVAL_MS=5000
+```
+
+Webhook URL: `<PUBLIC_URL>/api/gitlab/webhook`; в GitLab нужно включить Pipeline
+events и Job events. Webhook-состояния сохраняются в SQLite и переживают рестарт.
+Можно настроить только webhook, только API polling или оба режима. Токены
+хранятся только на сервере и никогда не передаются в MCP-аргументах.
+
+### Фоновое отслеживание CI
+
+`human4ai-ci-track start --url <URL>` запускает локальный фоновый процесс.
+Он использует настроенный `glab` или `gh` для GitLab CI или GitHub Actions
+и сохраняет результат локально. `human4ai-ci-status <ID>` читает результат
+или ждёт его, пока фоновый процесс продолжает работу. Параметр `--job-name`
+выбирает job по точному имени. Параметр `--on-success` задаёт команду,
+которую трекер запустит после успеха выбранного pipeline или job.
+
 ## Правила
 
 - Значение `MCP_TOKEN` **не печатать** в ответ пользователю — только подставлять
@@ -93,3 +126,17 @@ FIFO — ответ уходит той сессии, которая спрос�
   они будут получать 401 и молча терять инструменты.
 - Не прописывай MCP руками в `~/.claude.json`, `~/.codex/config.toml` или
   `~/.openclaw/openclaw.json`: CLI-команды делают это корректно и проверяют связь.
+
+## Автономный stdio
+
+Вместо удалённого HTTP-сервера можно использовать npm-пакет
+`@paulislava/human4ai-mcp`. Команда MCP-клиента — `npx`, аргументы —
+`["-y", "@paulislava/human4ai-mcp"]`. Пакет содержит серверный runtime и
+сам запускает один локальный daemon для всех сессий пользователя.
+
+Нужен Node.js 22+. Настройки интеграций задаются в `~/.human4ai/.env`;
+MCP-токен удалённого сервера не требуется. Для Telegram нужен отдельный бот.
+Голосовой callback Алисы требует отдельно настроенного публичного HTTPS-маршрута.
+Команды `--status` и `--stop` показывают состояние и останавливают daemon.
+После изменения настроек или остановки daemon переподключить MCP-клиенты.
+[Подробная настройка](../packages/human4ai-mcp/README.md).

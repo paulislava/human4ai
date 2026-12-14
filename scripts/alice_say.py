@@ -1,0 +1,1 @@
+../plugins/human4ai-control/scripts/alice_say.py

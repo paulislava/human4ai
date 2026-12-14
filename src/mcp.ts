@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { NextFunction, Request, Response, Router } from 'express';
 import { Ask, AskChannel, AskService, AskStore } from './asks';
 import { config } from './config';
+import { GITLAB_WAIT_MAX_MS, GitLabWaiter } from './gitlab';
 import { VoiceService } from './voice/voice.service';
 
 /**
@@ -62,6 +63,11 @@ const TOOLS = [
           type: 'array',
           items: { type: 'string' },
           description: 'Варианты ответа: зачитываются на колонке, в Telegram уходят опросом.',
+        },
+        client: {
+          type: 'string',
+          maxLength: 64,
+          description: 'Имя клиента, который задаёт вопрос, например Codex.',
         },
         context: {
           type: 'string',
@@ -138,6 +144,45 @@ const TOOLS = [
     },
   },
   {
+    name: 'wait_ci',
+    title: 'Дождаться GitLab pipeline/job',
+    description:
+      'Одним вызовом дождаться завершения GitLab pipeline или job. Human4ai сам ' +
+      'ждёт webhook и параллельно опрашивает GitLab API, если он доступен — НЕ ' +
+      'вызывай инструмент повторно и не опрашивай GitLab самостоятельно, пока ' +
+      'вызов не вернулся. Передай готовую ' +
+      'ссылку GitLab либо project и ровно один из pipeline_id/job_id. Возвращает ' +
+      'terminal status, timeout через 600 секунд или interrupted при отмене вызова.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: {
+          type: 'string',
+          description:
+            'Ссылка на pipeline или job, например https://gitlab.example/group/project/-/pipelines/123.',
+        },
+        project: {
+          type: 'string',
+          description: 'Путь group/project; нужен только когда url не передан.',
+        },
+        pipeline_id: {
+          type: 'number',
+          description: 'ID pipeline; передавай вместе с project и без job_id.',
+        },
+        job_id: {
+          type: 'number',
+          description: 'ID job; передавай вместе с project и без pipeline_id.',
+        },
+        timeout_seconds: {
+          type: 'number',
+          minimum: 1,
+          maximum: 600,
+          description: 'Максимум ожидания; по умолчанию и не больше 600 секунд.',
+        },
+      },
+    },
+  },
+  {
     name: 'queue_status',
     title: 'Очередь вопросов',
     description: 'Голосовая очередь: порядок, кто спрашивает, сколько ждёт. Плюс список колонок.',
@@ -199,6 +244,7 @@ function result(ask: Ask | null, id?: string) {
 export function createMcpRouter(
   asks: { store: AskStore; service: AskService },
   voice: VoiceService,
+  gitlab?: GitLabWaiter,
 ): Router {
   const router = Router();
 
@@ -244,7 +290,7 @@ export function createMcpRouter(
     return result(ask, id);
   }
 
-  async function callTool(name: string, args: Record<string, unknown>) {
+  async function callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal) {
     switch (name) {
       case 'ask_user': {
         const question = String(args.question ?? '').trim();
@@ -266,12 +312,16 @@ export function createMcpRouter(
           );
         }
 
+        const client = typeof args.client === 'string'
+          ? args.client.replace(/\s+/g, ' ').trim().slice(0, 64)
+          : '';
+        const context = typeof args.context === 'string' ? args.context : null;
         const ask = asks.service.create({
-          client: 'claude-code',
+          client: client || 'claude-code',
           channel,
           kind,
           question,
-          context: typeof args.context === 'string' ? args.context : null,
+          context: client ? [client, context?.trim()].filter(Boolean).join(' — ') : context,
           options: Array.isArray(args.options) ? (args.options as string[]) : undefined,
           station: typeof args.station === 'string' ? args.station : null,
           timeoutMs: typeof args.timeout === 'number' ? args.timeout * 1000 : undefined,
@@ -312,6 +362,29 @@ export function createMcpRouter(
         return { ok: true, station: detail };
       }
 
+      case 'wait_ci': {
+        if (!gitlab) throw new Error('GitLab waiter не подключён к MCP');
+
+        const requestedSeconds =
+          typeof args.timeout_seconds === 'number' && Number.isFinite(args.timeout_seconds)
+            ? args.timeout_seconds
+            : GITLAB_WAIT_MAX_MS / 1000;
+        const timeoutMs = Math.max(
+          1_000,
+          Math.min(GITLAB_WAIT_MAX_MS, requestedSeconds * 1_000),
+        );
+        return gitlab.wait(
+          {
+            url: typeof args.url === 'string' ? args.url : undefined,
+            project: typeof args.project === 'string' ? args.project : undefined,
+            pipelineId: typeof args.pipeline_id === 'number' ? args.pipeline_id : undefined,
+            jobId: typeof args.job_id === 'number' ? args.job_id : undefined,
+          },
+          timeoutMs,
+          signal,
+        );
+      }
+
       case 'queue_status': {
         const now = Date.now();
         return {
@@ -331,7 +404,7 @@ export function createMcpRouter(
     }
   }
 
-  async function handle(message: RpcRequest) {
+  async function handle(message: RpcRequest, signal?: AbortSignal) {
     const { id, method, params = {} } = message;
     if (id === undefined || id === null) return null; // уведомление: ответа не ждут
 
@@ -361,7 +434,7 @@ export function createMcpRouter(
       >;
 
       try {
-        const data = await callTool(name, args);
+        const data = await callTool(name, args, signal);
         return {
           jsonrpc: '2.0',
           id,
@@ -408,14 +481,19 @@ export function createMcpRouter(
 
   router.post('/mcp', authenticate, async (req: Request, res: Response) => {
     const body = req.body;
+    const controller = new AbortController();
+    req.once('aborted', () => controller.abort());
+    res.once('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
 
     if (Array.isArray(body)) {
-      const answers = (await Promise.all(body.map(handle))).filter(Boolean);
+      const answers = (await Promise.all(body.map((message) => handle(message, controller.signal)))).filter(Boolean);
       answers.length ? res.json(answers) : res.status(202).end();
       return;
     }
 
-    const answer = await handle(body ?? {});
+    const answer = await handle(body ?? {}, controller.signal);
     answer ? res.json(answer) : res.status(202).end();
   });
 

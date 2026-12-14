@@ -79,6 +79,8 @@ export const config = {
     yandexToken: process.env.VOICE_YANDEX_TOKEN ?? '',
     /** Колонка по умолчанию: номер, имя или device_id. */
     station: process.env.VOICE_STATION ?? '',
+    /** Имя получателя голосовых вопросов. */
+    recipientName: process.env.VOICE_RECIPIENT_NAME ?? 'Павел',
     /** Подписи колонок: «device_id:имя, device_id:имя». */
     stationNames: process.env.VOICE_STATION_NAMES ?? '',
     /** Статический список станций: «device_id:host:port:platform:имя, …». */
@@ -108,6 +110,18 @@ export const config = {
      * забрать значение, а валяться ей на сервере дольше незачем.
      */
     secretLinkTtlMs: Number(process.env.SECRET_LINK_TTL_MS ?? 30 * 60 * 1000),
+  },
+
+  /** GitLab CI: webhook будит ожидание, API polling служит независимым fallback. */
+  gitlab: {
+    /** Корень инстанса, например https://git.sberdevices.ru. */
+    baseUrl: (process.env.GITLAB_BASE_URL ?? '').replace(/\/+$/, ''),
+    /** Достаточно project access token / PAT со scope read_api. */
+    apiToken: process.env.GITLAB_API_TOKEN ?? '',
+    /** Секрет заголовка X-Gitlab-Token для /api/gitlab/webhook. */
+    webhookToken: process.env.GITLAB_WEBHOOK_TOKEN ?? '',
+    /** Частота опроса остаётся внутри human4ai и не расходует ходы модели. */
+    pollIntervalMs: Number(process.env.GITLAB_POLL_INTERVAL_MS ?? 5_000),
   },
 
   /** Исходящие локальные клиенты: «token:client-id,token:client-id». */

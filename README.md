@@ -194,7 +194,24 @@ claude mcp add --scope user --transport http human4ai \
 
 Инструменты: `ask_user` (channel `voice`/`telegram`, kind `text`/`secret`/`code`),
 `wait_answer`, `cancel_ask`, `alice_say` (произнести уведомление на колонке, ответа
-не ждём), `queue_status`.
+не ждём), `wait_ci`, `queue_status`.
+
+`wait_ci` ждёт pipeline или job **одним MCP-вызовом**. Агент передаёт
+готовую GitLab-ссылку (либо `project` + `pipeline_id`/`job_id`). Human4ai ждёт
+Pipeline/Job Hook и одновременно опрашивает API раз в `GITLAB_POLL_INTERVAL_MS`,
+если API доступен. Оба режима независимы: можно настроить любой один или оба;
+первый terminal result завершит вызов. События webhook хранятся в SQLite, поэтому
+работает и событие, пришедшее до MCP-вызова или рестарта.
+
+Вызов завершается на `success`, `failed`, `canceled`, `skipped` или `manual`;
+если состояние не стало терминальным, через 600 секунд возвращается
+`waitStatus: "timeout"` и последнее увиденное состояние. При разрыве MCP-соединения
+останавливаются и ожидание webhook, и polling.
+
+Для webhook нужен `GITLAB_WEBHOOK_TOKEN`; URL —
+`<PUBLIC_URL>/api/gitlab/webhook`, события Pipeline и Job. Для fallback polling
+нужны `GITLAB_BASE_URL` и `GITLAB_API_TOKEN` со scope `read_api`. API-токен
+отправляется только на настроенный `GITLAB_BASE_URL`.
 
 **Секрет в ответ MCP не отдаётся.** Значение в ответе осело бы в контексте модели
 и в истории сессии, поэтому вместо него приходит одноразовая ссылка:
@@ -224,6 +241,11 @@ POST /api/voice/skip       снять первый вопрос
 ```
 
 ## API
+
+Контракт HTTP API описан в [OpenAPI 3.0](docs/openapi.yaml). Импортируйте
+файл в Swagger Editor, чтобы просмотреть запросы, ответы и схемы авторизации.
+Сообщения голосового WebSocket-моста описаны в
+[`src/bridge/protocol.ts`](src/bridge/protocol.ts).
 
 ```
 POST /api/captcha/solve      синхронно: ждёт до timeout_ms → { answer }
@@ -387,6 +409,13 @@ GigaChat и Claude сравниваются по точности, а разны
   `https://human4ai.paulislava.space/api`;
 - реакции: 👀 на взятый ответ, 👍 на подошедший, 👎 после `reject`.
 
+### Автономный MCP через stdio
+
+`npx -y @paulislava/human4ai-mcp` запускает локальный human4ai без удалённого
+сервера. Все stdio-сессии используют один daemon и SQLite в `~/.human4ai`.
+Нужен Node.js 22+. Настройки Telegram, Алисы и GitLab задаются в
+`~/.human4ai/.env`. [Настройка пакета](packages/human4ai-mcp/README.md).
+
 ## Фоновое ожидание CI
 
 В проекте и автономном плагине human4ai-control есть общие команды
@@ -395,3 +424,20 @@ GigaChat и Claude сравниваются по точности, а разны
 команда статуса длительно ждёт локальный результат и возвращает его раньше
 таймаута при завершении. При `in_progress` длительное ожидание повторяется.
 Подробнее: [команды CI](ai/features/background-ci-tracker.md).
+
+## Команда alice-say
+
+Команда `scripts/alice-say` произносит текст на Яндекс-Станции и использует
+существующий конфиг `~/.openclaw/workspace/scripts/assistant/config` или
+`$ASSISTANT_RUNTIME/config`. Установить Python-зависимости можно командой
+`python3 -m pip install -r scripts/alice-say-requirements.txt`.
+
+```bash
+scripts/alice-say --devices-online
+scripts/alice-say --device 1 "Проверка связи"
+```
+
+`--devices-online` показывает порядок станций human4ai; список может содержать
+сохранённые адреса и не подтверждает доступность. `--devices` показывает
+локальную конфигурацию и результаты обнаружения. Реализация находится в `plugins/human4ai-control/scripts/`; файлы в `scripts/`
+ссылаются на неё. Глобальную команду можно направить на скрипт плагина.
