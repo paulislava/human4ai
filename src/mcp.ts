@@ -351,7 +351,8 @@ export function createMcpRouter(
         const channel = (
           kind !== 'text' ? 'telegram' : args.channel === 'telegram' ? 'telegram' : 'voice'
         ) as AskChannel;
-        if (!asks.service.isAvailable(channel)) {
+        const afkVoice = args.afk === true && channel === 'voice';
+        if (!asks.service.isAvailable(channel) && !(afkVoice && asks.service.isAvailable('telegram'))) {
           throw new Error(
             channel === 'voice'
               ? 'голосовой канал не настроен (нет токена Яндекса или секрета навыка)'
@@ -363,7 +364,6 @@ export function createMcpRouter(
           ? args.client.replace(/\s+/g, ' ').trim().slice(0, 64)
           : '';
         const context = typeof args.context === 'string' ? args.context : null;
-        const afkVoice = args.afk === true && channel === 'voice';
         const requestedStation = typeof args.station === 'string' ? args.station : undefined;
         const strict = afkVoice && !!progress;
         const station = strict ? await progress.stationId(requestedStation) : requestedStation;

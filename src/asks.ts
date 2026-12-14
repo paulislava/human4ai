@@ -820,8 +820,9 @@ export class AskService {
     } else if (closed && replyMessageId !== undefined) {
       void this.telegram.setReaction(replyMessageId, REACTIONS.taken);
     }
-    if (!closed && ask.channel === 'voice') {
-      console.log(`[ask] ${ask.id}: реплай пришёл на уже закрытый вопрос`);
+    if (ask.channel === 'voice') {
+      if (closed) this.speakHead();
+      else console.log(`[ask] ${ask.id}: реплай пришёл на уже закрытый вопрос`);
     }
     return true;
   }
@@ -849,6 +850,7 @@ export class AskService {
     if (closed && ask.telegramMessageId) {
       void this.telegram.setReaction(ask.telegramMessageId, REACTIONS.taken);
     }
+    if (closed && ask.channel === 'voice') this.speakHead();
     return true;
   }
 

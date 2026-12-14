@@ -199,6 +199,22 @@ describe('голосовой канал', () => {
     expect(setup.store.voiceHead()).toBeNull();
   });
 
+  it.each(['reply', 'poll'])('после ответа в Telegram (%s) озвучивает следующий АФК-вопрос', (mode) => {
+    const setup = makeSetup();
+    const first = setup.service.create({ client: 'first', channel: 'voice', question: 'Первый?', options: ['Да', 'Нет'] });
+    const next = setup.service.create({ client: 'next', channel: 'voice', question: 'Следующий?' });
+    setup.store.update(first.id, { telegramMessageId: 100, telegramPollId: 'first-poll' });
+    setup.service.speakHead();
+    expect(setup.said).toEqual(['вопрос: Первый?']);
+    const answer = mode === 'poll'
+      ? () => setup.service.handlePollAnswer('first-poll', [0])
+      : () => setup.service.handleReply(100, 'Да');
+    expect(answer()).toBe(true);
+    expect(answer()).toBe(true);
+    expect(setup.store.voiceHead()?.id).toBe(next.id);
+    expect(setup.said).toEqual(['вопрос: Первый?', 'вопрос: Следующий?']);
+  });
+
   it('второй ответ на уже закрытый вопрос игнорируется', async () => {
     const setup = makeSetup();
     const ask = setup.service.create({ client: 'alpha', channel: 'voice', question: 'мержить?' });
@@ -686,6 +702,27 @@ describe('MCP', () => {
       expect(setup.said).toEqual(['вопрос: Вопрос в кабинете?']);
     } finally {
       muted.mockRestore();
+    }
+  });
+
+  it('регистрирует АФК-вопрос при отключённом голосовом транспорте', async () => {
+    const setup = makeSetup();
+    jest.spyOn(setup.voice, 'isAvailable').mockReturnValue(false);
+    const db = new Database(':memory:');
+    try {
+      const progress = new ProgressNotifications(db, setup.voice, () => false, { station: 'main' }, Date.now, () => false);
+      const res = await callJson(makeApp(setup, undefined, progress), 'POST', '/mcp', rpc('tools/call', {
+        name: 'ask_user',
+        arguments: { afk: true, channel: 'voice', question: 'Продолжить?', wait: 0 },
+      }), auth);
+      expect(res.body.result.structuredContent).toMatchObject({ status: 'pending' });
+      expect(setup.store.voiceHead()).toMatchObject({ question: 'Продолжить?', silent: true, alsoTelegram: true });
+      expect(setup.sent[0]).toContain('Продолжить?');
+      expect(setup.said).toEqual([]);
+    } finally {
+      const pending = setup.store.voiceHead();
+      if (pending) setup.service.cancel(pending.id);
+      db.close();
     }
   });
 
