@@ -57,7 +57,8 @@ hermes plugins install paulislava/human4ai --enable
 
 - Настройка новой службы и подключение к готовой из чата.
 - Вопросы через Telegram и Яндекс-Станции с текстовой копией в чате.
-- Фоновое ожидание GitLab CI и GitHub Actions.
+- Ожидание GitLab CI и GitHub Actions через Human4AI MCP `wait_ci`.
+  CLI доступен для резервного и автономного ожидания.
 - Команды `alice-say`, `human4ai-ci-track` и `human4ai-ci-status`.
   Установщик из репозитория добавляет их в PATH при запуске
   `./start.sh --only-agents`. Для CLI нужны Python 3 и Node.js 18+, а для CI
