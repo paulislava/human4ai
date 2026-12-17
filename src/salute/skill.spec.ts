@@ -190,6 +190,20 @@ it('передаёт свободный текст в первой адресн�
   }
 });
 
+it.each(['ответь агенту', 'ответь моему агенту'])('принимает свободный ответ «Джой, %s черный цвет»', async (command) => {
+  const { db, app, store, service } = fixture();
+  try {
+    const next = service.create({ client: 'agent', channel: 'voice', question: 'Когда?' });
+    const selected = service.create({ client: 'agent', channel: 'voice', question: 'Какой цвет?', options: ['белый', 'синий'] });
+    const direct = utterance(1, `Джой, ${command} черный цвет`, { newSession: true });
+    const result = await call(app, direct);
+    expect(result.json.payload.pronounceText).toContain('Ответ принят.');
+    expect(store.get(selected.id)?.answer).toBe('черный цвет');
+    await call(app, direct);
+    expect(store.get(next.id)?.status).toBe('pending');
+  } finally { db.close(); }
+});
+
 it('принимает вариант в прямом обращении к Джой и защищает следующий вопрос от повтора', async () => {
   const { db, app, store, service } = fixture();
   try {
