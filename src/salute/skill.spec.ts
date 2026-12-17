@@ -474,3 +474,29 @@ it('принимает Graph-конверт только после Bearer и з
     expect(store.get(next.id)?.status).toBe('pending');
   } finally { db.close(); }
 });
+
+it('сохраняет большой идентификатор Graph как строку и различает соседние идентификаторы', async () => {
+  const { db, app, service, store } = fixture();
+  try {
+    const first = service.create({ client: 'agent', channel: 'voice', question: 'Какой цвет?' });
+    const event = utterance(81, 'черный цвет', { newSession: true });
+    Object.assign(event.payload, { intent: 'run_app' });
+    const withId = (messageId: string) => ({ ...event, messageId });
+    const viaGraph = (messageId: string) => call(app, {
+      graph_payload: encodeURIComponent(JSON.stringify(withId(messageId))),
+    }, '', 'Bearer secret');
+
+    expect((await call(app, withId('9007199254740992'))).status).toBe(400);
+    expect((await call(app, withId('9007199254740992'), '', 'Bearer secret')).status).toBe(400);
+    expect(await viaGraph('9007199254740992')).toMatchObject({
+      status: 200, json: { messageId: '9007199254740992' },
+    });
+    expect(store.get(first.id)?.answer).toBe('черный цвет');
+
+    const second = service.create({ client: 'agent', channel: 'voice', question: 'Какой вариант?' });
+    expect((await viaGraph('9007199254740992')).json.payload.pronounceText).toBe('Сообщение уже обработано.');
+    expect(store.get(second.id)?.status).toBe('pending');
+    expect((await viaGraph('9007199254740993')).status).toBe(200);
+    expect(store.get(second.id)?.answer).toBe('черный цвет');
+  } finally { db.close(); }
+});

@@ -77,6 +77,7 @@ export function createSaluteSkillRouter(
     }
 
     let body = req.body;
+    let graphEnvelope = false;
     if (req.params.secret === undefined) {
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         res.status(400).json({ error: 'invalid SmartApp request' });
@@ -87,6 +88,7 @@ export function createSaluteSkillRouter(
           if (typeof body.graph_payload !== 'string') throw new Error('invalid envelope');
           body = JSON.parse(decodeURIComponent(body.graph_payload));
           if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('invalid payload');
+          graphEnvelope = true;
         } catch {
           res.status(400).json({ error: 'invalid SmartApp request' });
           return;
@@ -100,7 +102,11 @@ export function createSaluteSkillRouter(
     }
 
     const { sessionId, messageId, messageName, uuid } = body;
-    if (!identifier(sessionId, 36) || !Number.isSafeInteger(messageId) ||
+    // Graph can send the decimal identifier as a string. Keep that spelling
+    // for the receipt instead of rounding again in the server.
+    const validGraphMessageId = graphEnvelope && typeof messageId === 'string' &&
+      /^-?[1-9][0-9]{15,19}$/.test(messageId) && !Number.isSafeInteger(Number(messageId));
+    if (!identifier(sessionId, 36) || !(Number.isSafeInteger(messageId) || validGraphMessageId) ||
         !identifier(uuid?.userChannel, 64) ||
         !(identifier(uuid?.userId, 64) || Number.isSafeInteger(uuid?.userId))) {
       res.status(400).json({ error: 'invalid SmartApp request' });
