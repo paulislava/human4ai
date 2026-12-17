@@ -843,7 +843,7 @@ paths:
       tags:
         - Голос
       operationId: answerVoice
-      summary: Ответить на первый вопрос
+      summary: Ответить на текущий вопрос
       requestBody:
         required: true
         content:
@@ -905,7 +905,7 @@ paths:
       tags:
         - Голос
       operationId: skipVoice
-      summary: Пропустить первый вопрос
+      summary: Пропустить текущий вопрос
       responses:
         '200':
           description: Запрос обработан.

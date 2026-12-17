@@ -49,8 +49,8 @@ async function call(app: express.Express, payload: unknown, secret = baseOptions
 it('читает первый вопрос, принимает вариант и не закрывает следующий при повторе сообщения', async () => {
   const { db, app, store, service } = fixture();
   try {
-    const first = service.create({ client: 'alpha', channel: 'voice', question: 'Какой фрукт?', options: ['Персик', 'Яблоко'] });
     const next = service.create({ client: 'beta', channel: 'voice', question: 'Когда?' });
+    const first = service.create({ client: 'alpha', channel: 'voice', question: 'Какой фрукт?', options: ['Персик', 'Яблоко'] });
     const start = await call(app, utterance(1, 'Ответь агенту', { newSession: true }));
     expect(start).toMatchObject({ status: 200, json: { messageId: 1, sessionId: 'connection-1', messageName: 'ANSWER_TO_USER', payload: { finished: false, pronounceTextType: 'application/text' } } });
     expect(start.json.payload.pronounceText).toMatch(/Какой фрукт\?.*Яблоко/);
@@ -73,8 +73,8 @@ it('читает первый вопрос, принимает вариант и
 it('не переносит устаревший ответ на следующий вопрос после ответа в Telegram', async () => {
   const { db, app, store, service } = fixture();
   try {
-    const first = service.create({ client: 'alpha', channel: 'voice', question: 'Первый?' });
     const next = service.create({ client: 'beta', channel: 'voice', question: 'Второй?' });
+    const first = service.create({ client: 'alpha', channel: 'voice', question: 'Первый?' });
     store.update(first.id, { telegramMessageId: 321 });
     await call(app, utterance(1, 'Ответь агенту', { newSession: true }));
     service.handleReply(321, 'ответ Telegram');
@@ -91,8 +91,8 @@ it('не переносит устаревший ответ на следующ�
 it('сохраняет защиту от повторного сообщения после перезапуска роутера', async () => {
   const { db, app, store, service } = fixture();
   try {
-    const first = service.create({ client: 'alpha', channel: 'voice', question: 'Первый?' });
     const next = service.create({ client: 'beta', channel: 'voice', question: 'Второй?' });
+    const first = service.create({ client: 'alpha', channel: 'voice', question: 'Первый?' });
     await call(app, utterance(1, 'Ответь агенту', { newSession: true }));
     const answer = utterance(2, 'да');
     await call(app, answer);
@@ -193,8 +193,8 @@ it('передаёт свободный текст в первой адресн�
 it('принимает вариант в прямом обращении к Джой и защищает следующий вопрос от повтора', async () => {
   const { db, app, store, service } = fixture();
   try {
-    const first = service.create({ client: 'agent', channel: 'voice', question: 'Выбери фрукт', options: ['Персик', 'Яблоко'] });
     const next = service.create({ client: 'agent', channel: 'voice', question: 'Когда?' });
+    const first = service.create({ client: 'agent', channel: 'voice', question: 'Выбери фрукт', options: ['Персик', 'Яблоко'] });
     const direct = utterance(1, 'Джой, ответь агенту вариант 1', { newSession: true });
     await call(app, direct);
     expect(store.get(first.id)?.answer).toBe('Персик');
@@ -217,7 +217,7 @@ it('привязывает последовательность реплик п�
     };
     await call(app, onMini(1, 'Ответь агенту', true));
     const answer = await call(app, onMini(2, 'Проверка Джой'));
-    expect(answer.json.payload.pronounceText).toContain('Передал');
+    expect(answer.json.payload.pronounceText).toBe('Ответ принят.');
     expect(store.get(first.id)?.answer).toBe('Проверка Джой');
   } finally {
     db.close();
@@ -330,7 +330,34 @@ it('в прямом обращении принимает десятый вар�
     const question = service.create({ client: 'agent', channel: 'voice', question: 'Что выбрать?', options });
     const result = await call(app, utterance(1, 'Джой, передай моему агенту ответ десять', { newSession: true }));
     expect(store.get(question.id)?.answer).toBe(options[9]);
-    expect(result.json.payload).toMatchObject({ pronounceText: 'Ответ принят. Очередь пуста.', finished: true });
+    expect(result.json.payload).toMatchObject({ pronounceText: 'Ответ принят.', finished: true });
+  } finally { db.close(); }
+});
+
+it('после ответа сразу читает следующий вопрос и принимает ответ на него', async () => {
+  const { db, app, store, service } = fixture();
+  try {
+    const next = service.create({ client: 'b', channel: 'voice', question: 'Второй?' });
+    const first = service.create({ client: 'a', channel: 'voice', question: 'Первый?' });
+    await call(app, utterance(1, 'Запусти моего агента', { newSession: true }));
+    const result = await call(app, utterance(2, 'да'));
+    expect(result.json.payload.pronounceText).toBe('Ответ принят. Осталось 1 вопрос, вопрос 1: Второй?');
+    await call(app, utterance(3, 'нет'));
+    expect(store.get(first.id)?.answer).toBe('да');
+    expect(store.get(next.id)?.answer).toBe('нет');
+  } finally { db.close(); }
+});
+
+it('после прямого ответа продолжает диалог со следующим вопросом', async () => {
+  const { db, app, store, service } = fixture();
+  try {
+    const next = service.create({ client: 'b', channel: 'voice', question: 'Второй?' });
+    const first = service.create({ client: 'a', channel: 'voice', question: 'Первый?' });
+    const result = await call(app, utterance(1, 'Джой, передай моему агенту да', { newSession: true }));
+    expect(result.json.payload).toMatchObject({ pronounceText: 'Ответ принят. Осталось 1 вопрос, вопрос 1: Второй?', finished: false });
+    await call(app, utterance(2, 'нет'));
+    expect(store.get(first.id)?.answer).toBe('да');
+    expect(store.get(next.id)?.answer).toBe('нет');
   } finally { db.close(); }
 });
 
@@ -341,18 +368,18 @@ it('сохраняет Джой в произвольном ответе', async
     await call(app, utterance(1, 'Запусти моего агента', { newSession: true }));
     const result = await call(app, utterance(2, 'Джой умеет отвечать'));
     expect(store.get(question.id)?.answer).toBe('Джой умеет отвечать');
-    expect(result.json.payload.pronounceText).toMatch(/^Передал agent\./);
+    expect(result.json.payload.pronounceText).toBe('Ответ принят.');
   } finally { db.close(); }
 });
 
 it.each(['пропуск вопроса', 'пропусти вопрос'])('пропускает прочитанный вопрос по команде «%s»', async (text) => {
   const { db, app, store, service } = fixture();
   try {
-    const first = service.create({ client: 'a', channel: 'voice', question: 'Первый?' });
     const next = service.create({ client: 'b', channel: 'voice', question: 'Второй?' });
+    const first = service.create({ client: 'a', channel: 'voice', question: 'Первый?' });
     await call(app, utterance(1, 'Ответь агенту', { newSession: true }));
     const result = await call(app, utterance(2, text));
-    expect(result.json.payload.pronounceText).toContain('Пропустил');
+    expect(result.json.payload.pronounceText).toBe('Вопрос пропущен. Осталось 1 вопрос, вопрос 1: Второй?');
     expect(store.get(first.id)?.status).toBe('skipped');
     expect(store.get(next.id)?.status).toBe('pending');
   } finally { db.close(); }

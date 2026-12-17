@@ -1,5 +1,6 @@
 import type { Ask, AskService, AskStore, VoiceQuestionRef } from '../asks';
 import { clean, truncateForSpeech, VoiceService } from './voice.service';
+import { VOICE_ANSWER_ACCEPTED, VOICE_QUESTION_SKIPPED, voiceFollowupPrefix } from './followup';
 
 const REPEAT = /^(повтори|что там|какой вопрос|вопрос|что спраш[а-яё]*|ещ[ёе] раз)$/iu;
 const SKIP = /^(пропусти|пропусти вопрос|пропуск вопроса|пропустить|отмени|отменить|неважно|не важно|потом|позже|дальше|следующий)$/iu;
@@ -99,11 +100,12 @@ export function voiceDialogue(
     store.voicePending(Date.now(), afterQuestionId).filter((ask) => ask.kind === 'text');
   const canContinue = options.canContinue ?? true;
 
-  function read(ask: Ask, prefix = '', withOptions = false): VoiceDialogueReply {
+  function read(ask: Ask, prefix = '', withOptions = false, includeRecipient = true): VoiceDialogueReply {
     if (ask.spokenAt === null) store.update(ask.id, { spokenAt: Date.now() });
     const text = voice.phrase({
       ...ask,
       includeQuestionWithOptions: withOptions,
+      includeRecipient,
       maxLength: VOICE_REPLY_LIMIT - prefix.length,
     });
     return reply(prefix + text, { question: { id: ask.id, attempt: ask.attempt ?? 0 } });
@@ -138,23 +140,21 @@ export function voiceDialogue(
 
   function afterClose(prefix: string): VoiceDialogueReply {
     const next = service.currentVoiceQuestion();
-    if (!next) return reply(prefix + ' Очередь пуста.');
+    if (!next) return reply(prefix);
     if (options.inlineNext === false || next.strictStation || next.silent) {
       service.speakHead();
-      return reply(prefix + ' В очереди есть следующий вопрос.');
+      return reply(prefix);
     }
-    return read(next, prefix + (prefix === 'Пропустил.' ? ' Следующий: ' : ' Следующий вопрос: '), options.requireRead);
+    return read(next, voiceFollowupPrefix(prefix, queue().length), true, false);
   }
 
   const expected = head ? { id: head.id, attempt: head.attempt ?? 0 } : undefined;
   if (SKIP.test(utterance)) {
-    return service.skipVoiceHead(expected) ? afterClose('Пропустил.') : reply('Очередь пуста.');
+    return service.skipVoiceHead(expected) ? afterClose(VOICE_QUESTION_SKIPPED) : reply('Очередь пуста.');
   }
 
   const option = voiceOption(utterance, head?.options.length ?? 0);
   const answered = service.answerVoiceHead(option === undefined ? utterance : String(option), expected);
   if (!answered) return reply('Сейчас никто не спрашивает, ответ некому передать.');
-  if (option !== undefined && options.optionConfirmation) return afterClose(options.optionConfirmation);
-  const who = truncateForSpeech(clean(answered.context ?? '') || clean(answered.client) || 'агенту', 120);
-  return afterClose(`Передал ${who}.`);
+  return afterClose(VOICE_ANSWER_ACCEPTED);
 }

@@ -1,5 +1,6 @@
 import type { AskStore, AskService } from '../asks';
 import type { VoiceService } from '../voice/voice.service';
+import { VOICE_ANSWER_ACCEPTED, VOICE_QUESTION_SKIPPED } from '../voice/followup';
 
 export interface SaluteShortEvent {
   eventId: string;
@@ -25,7 +26,6 @@ export function createSaluteShortAnswerHandler(
   { store, service }: { store: AskStore; service: AskService },
   options: SaluteShortAnswerOptions,
   callbacks: {
-    onAnswerAccepted?: (deviceId: string) => void | Promise<void>;
     onQueueAsked?: (deviceId: string) => void;
     onRepeatAsked?: (deviceId: string, question: NonNullable<ReturnType<AskService['saluteQuestionForEvent']>>) => void;
   } = {},
@@ -71,12 +71,8 @@ export function createSaluteShortAnswerHandler(
     const expected = { id: question.id, attempt: question.attempt ?? 0 };
     const accepted = intent === 'skip' ? service.skipVoiceHead(expected) : service.answerVoiceHead(answer, expected);
     if (accepted) {
-      const acknowledgment = intent !== 'skip' ? callbacks.onAnswerAccepted?.(options.deviceId) : undefined;
-      if (acknowledgment) {
-        void acknowledgment.catch(() => undefined).then(() => service.speakHead());
-      } else {
-        service.speakHead();
-      }
+      const confirmation = intent === 'skip' ? VOICE_QUESTION_SKIPPED : VOICE_ANSWER_ACCEPTED;
+      service.speakHead(confirmation, { station: options.deviceId, provider: 'salute' });
     }
     return accepted !== null;
   };

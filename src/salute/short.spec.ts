@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3';
 import { AskService, AskStore } from '../asks';
 import type { TelegramClient } from '../telegram';
-import type { VoiceService } from '../voice/voice.service';
+import { VoiceService } from '../voice/voice.service';
 import { createSaluteShortAnswerHandler, SaluteShortEvent } from './short';
 
 const DEVICE = 'salute:speaker';
@@ -15,8 +15,8 @@ const options = {
 function fixture(callbacks?: Parameters<typeof createSaluteShortAnswerHandler>[2]) {
   const db = new Database(':memory:');
   const store = new AskStore(db);
-  const speak = jest.fn(async () => ({ ok: true, detail: 'ok', provider: 'salute', deviceId: DEVICE }));
-  const voice = { speak, phrase: () => 'Вопрос?' } as unknown as VoiceService;
+  const voice = new VoiceService();
+  const speak = jest.spyOn(voice, 'speak').mockResolvedValue({ ok: true, detail: 'ok', provider: 'salute', deviceId: DEVICE });
   const service = new AskService(store, {} as TelegramClient, 60_000, voice);
   const handle = createSaluteShortAnswerHandler({ store, service }, options, callbacks);
   return { db, store, service, handle, speak };
@@ -27,25 +27,48 @@ function event(overrides: Partial<SaluteShortEvent> = {}): SaluteShortEvent {
   return { eventId: 'event', accountId: 'account', homeId: 'home', scenarioId: 'scenario-yes', triggerType: 'PHRASES', occurredAt: NOW + 1000, ...overrides };
 }
 
-it('передаёт следующую озвучку после подтверждения принятого ответа', async () => {
-  let confirm!: () => void;
-  const onAnswerAccepted = jest.fn(() => new Promise<void>(resolve => { confirm = resolve; }));
-  const { db, service, store, handle, speak } = fixture({ onAnswerAccepted });
+it('подтверждает ответ на новый вопрос и читает старый вопрос одной фразой', async () => {
+  const { db, service, store, handle, speak } = fixture();
   const clock = jest.spyOn(Date, 'now').mockReturnValue(NOW);
   try {
     const first = service.create({ client: 'alpha', channel: 'voice', question: 'Первый?', station: DEVICE });
-    service.create({ client: 'beta', channel: 'voice', question: 'Второй?', station: DEVICE });
+    const second = service.create({ client: 'beta', channel: 'voice', question: 'Второй?', station: DEVICE });
     service.speakHead();
     await Promise.resolve();
     clock.mockReturnValue(NOW + 2000);
 
     expect(handle(event())).toBe(true);
-    expect(store.get(first.id)?.answer).toBe('да');
-    expect(onAnswerAccepted).toHaveBeenCalledWith(DEVICE);
-    expect(speak).toHaveBeenCalledTimes(1);
-    confirm();
+    expect(store.get(second.id)?.answer).toBe('да');
+    expect(store.get(first.id)?.status).toBe('pending');
     await new Promise(resolve => setImmediate(resolve));
     expect(speak).toHaveBeenCalledTimes(2);
+    expect(speak.mock.lastCall?.[0]).toBe('Ответ принят. Осталось 1 вопрос, вопрос 1: Первый?');
+  } finally {
+    await new Promise(resolve => setImmediate(resolve));
+    clock.mockRestore();
+    db.close();
+  }
+});
+
+it('озвучивает пропуск и первый оставшийся вопрос одним сообщением', async () => {
+  const db = new Database(':memory:');
+  const store = new AskStore(db);
+  const voice = new VoiceService();
+  const speak = jest.spyOn(voice, 'speak').mockResolvedValue({ ok: true, detail: 'ok', provider: 'salute', deviceId: DEVICE });
+  const service = new AskService(store, {} as TelegramClient, 60_000, voice);
+  const handle = createSaluteShortAnswerHandler({ store, service }, options);
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(NOW);
+  try {
+    const oldest = service.create({ client: 'alpha', channel: 'voice', question: 'Первый вопрос?', station: DEVICE });
+    const newest = service.create({ client: 'beta', channel: 'voice', question: 'Новый вопрос?', station: DEVICE });
+    service.speakHead();
+    await new Promise(resolve => setImmediate(resolve));
+    clock.mockReturnValue(NOW + 2000);
+
+    expect(handle(event({ scenarioId: 'scenario-skip' }))).toBe(true);
+    expect(store.get(newest.id)?.status).toBe('skipped');
+    expect(store.get(oldest.id)?.status).toBe('pending');
+    expect(speak.mock.lastCall?.[0]).toBe('Вопрос пропущен. Осталось 1 вопрос, вопрос 1: Первый вопрос?');
   } finally {
     await new Promise(resolve => setImmediate(resolve));
     clock.mockRestore();
@@ -65,16 +88,16 @@ it('закрывает точно доставленный вопрос и не 
 
     clock.mockReturnValue(NOW + 2000);
     expect(handle(event())).toBe(true);
-    expect(store.get(first.id)?.answer).toBe('да');
+    expect(store.get(next.id)?.answer).toBe('да');
     await Promise.resolve();
     expect(handle(event())).toBe(false);
     expect(handle(event({ eventId: 'old-distinct' }))).toBe(false);
-    expect(store.get(next.id)?.status).toBe('pending');
+    expect(store.get(first.id)?.status).toBe('pending');
 
     clock.mockReturnValue(NOW + 4000);
     expect(handle(event({ occurredAt: NOW + 3000 }))).toBe(false);
     expect(handle(event({ eventId: 'second', occurredAt: NOW + 3000, scenarioId: 'scenario-no' }))).toBe(true);
-    expect(store.get(next.id)?.answer).toBe('нет');
+    expect(store.get(first.id)?.answer).toBe('нет');
   } finally {
     clock.mockRestore();
     db.close();
@@ -152,24 +175,17 @@ it('сообщает запрос очереди без вопроса один 
   } finally { clock.mockRestore(); db.close(); }
 });
 
-it('сообщает только принятый ответ, но не пропуск', async () => {
-  const { db, store, service } = fixture();
+it('при пропуске последнего вопроса произносит только подтверждение', async () => {
+  const { db, speak, service, handle } = fixture();
   const clock = jest.spyOn(Date, 'now').mockReturnValue(NOW);
-  const onAnswerAccepted = jest.fn();
   try {
-    const handle = createSaluteShortAnswerHandler({ store, service }, options, { onAnswerAccepted });
-    service.create({ client: 'a', channel: 'voice', question: 'Первый?', station: DEVICE });
-    service.create({ client: 'b', channel: 'voice', question: 'Второй?', station: DEVICE });
+    service.create({ client: 'a', channel: 'voice', question: 'Последний?', station: DEVICE });
     service.speakHead(); await Promise.resolve();
     clock.mockReturnValue(NOW + 2000);
-    expect(handle(event())).toBe(true);
-    expect(handle(event())).toBe(false);
-    expect(onAnswerAccepted).toHaveBeenCalledTimes(1);
-    expect(onAnswerAccepted).toHaveBeenCalledWith(DEVICE);
-    await Promise.resolve(); clock.mockReturnValue(NOW + 4000);
-    expect(handle(event({ eventId: 'skip', scenarioId: 'scenario-skip', occurredAt: NOW + 3000 }))).toBe(true);
-    expect(onAnswerAccepted).toHaveBeenCalledTimes(1);
+    expect(handle(event({ scenarioId: 'scenario-skip' }))).toBe(true);
+    expect(handle(event({ scenarioId: 'scenario-skip' }))).toBe(false);
     await new Promise(resolve => setImmediate(resolve));
+    expect(speak.mock.lastCall?.[0]).toBe('Вопрос пропущен.');
   } finally { await new Promise(resolve => setImmediate(resolve)); clock.mockRestore(); db.close(); }
 });
 

@@ -56,9 +56,6 @@ export async function startRuntime(options: RuntimeOptions = {}) {
       const settings = JSON.parse(process.env.SALUTE_SHORT_ANSWERS) as SaluteShortAnswerOptions;
       const queue = { store: askStore, service: askService };
       const handleShortAnswer = createSaluteShortAnswerHandler(queue, settings, {
-        onAnswerAccepted: async (deviceId) => {
-          await voice.speak('Ответ принят.', deviceId, true, 'salute');
-        },
         onRepeatAsked: createSaluteRepeatCallback(voice, askStore, askService),
         onQueueAsked: (deviceId) => {
           const { text } = voiceDialogue(queue, 'какие вопросы', {}, { canContinue: false });

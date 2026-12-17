@@ -123,10 +123,10 @@ describe('голосовой канал', () => {
     expect(phrase).toBe('Павел, Продолжать?');
   });
 
-  it('озвучивает только первый вопрос очереди', async () => {
+  it('озвучивает только новейший вопрос очереди', async () => {
     const setup = makeSetup();
-    const first = setup.service.create({ client: 'alpha', channel: 'voice', question: 'первый?' });
     const second = setup.service.create({ client: 'beta', channel: 'voice', question: 'второй?' });
+    const first = setup.service.create({ client: 'alpha', channel: 'voice', question: 'первый?' });
 
     void setup.service.run(first.id);
     void setup.service.run(second.id);
@@ -136,10 +136,10 @@ describe('голосовой канал', () => {
     expect(setup.store.voiceHead()!.id).toBe(first.id);
   });
 
-  it('ответ голосом уходит тому, кто спросил раньше', async () => {
+  it('ответ голосом уходит новейшему вопросу, затем оставшемуся', async () => {
     const setup = makeSetup();
-    const first = setup.service.create({ client: 'alpha', channel: 'voice', question: 'первый?' });
     const second = setup.service.create({ client: 'beta', channel: 'voice', question: 'второй?' });
+    const first = setup.service.create({ client: 'alpha', channel: 'voice', question: 'первый?' });
 
     const running = Promise.all([setup.service.run(first.id), setup.service.run(second.id)]);
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -201,8 +201,8 @@ describe('голосовой канал', () => {
 
   it.each(['reply', 'poll'])('после ответа в Telegram (%s) озвучивает следующий АФК-вопрос', (mode) => {
     const setup = makeSetup();
-    const first = setup.service.create({ client: 'first', channel: 'voice', question: 'Первый?', options: ['Да', 'Нет'] });
     const next = setup.service.create({ client: 'next', channel: 'voice', question: 'Следующий?' });
+    const first = setup.service.create({ client: 'first', channel: 'voice', question: 'Первый?', options: ['Да', 'Нет'] });
     setup.store.update(first.id, { telegramMessageId: 100, telegramPollId: 'first-poll' });
     setup.service.speakHead();
     expect(setup.said).toEqual(['вопрос: Первый?']);
@@ -268,14 +268,14 @@ describe('вебхук навыка Алисы', () => {
   it('срезает обёртку «ответь коду» и передаёт ответ первому', async () => {
     const setup = makeSetup();
     const app = makeApp(setup);
-    const first = setup.service.create({ client: 'NoSmoke', channel: 'voice', question: 'мержить?' });
     const second = setup.service.create({ client: 'assistant', channel: 'voice', question: 'деплоить?' });
+    const first = setup.service.create({ client: 'NoSmoke', channel: 'voice', question: 'мержить?' });
     void setup.service.run(first.id);
     void setup.service.run(second.id);
     await new Promise((resolve) => setTimeout(resolve, 20));
 
     const res = await callJson(app, 'POST', `/alice/${SECRET}`, utterance('алиса ответь коду да, мержь'));
-    expect(res.body.response.text).toContain('Передал NoSmoke');
+    expect(res.body.response.text).toContain('Ответ принят.');
     expect(res.body.response.text).toContain('деплоить?');
     expect(setup.store.get(first.id)!.answer).toBe('да, мержь');
     expect(setup.store.get(second.id)!.status).toBe('pending');
@@ -307,8 +307,8 @@ describe('вебхук навыка Алисы', () => {
   it('повтор прямого обращения к Моему агенту не отвечает на следующий вопрос', async () => {
     const setup = makeSetup();
     const app = makeApp(setup);
-    const first = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Первый?' });
     const second = setup.service.create({ client: 'beta', channel: 'voice', question: 'Второй?' });
+    const first = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Первый?' });
     const body = utterance('Передай моему агенту да', { new: true, message_id: 0 });
     await callJson(app, 'POST', `/alice/${SECRET}`, body);
     await callJson(app, 'POST', `/alice/${SECRET}`, body);
@@ -331,8 +331,8 @@ describe('вебхук навыка Алисы', () => {
   it('ответ после чтения не переходит к новому вопросу после ответа в Telegram', async () => {
     const setup = makeSetup();
     const app = makeApp(setup);
-    const first = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Первый?' });
     const second = setup.service.create({ client: 'beta', channel: 'voice', question: 'Второй?' });
+    const first = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Первый?' });
     setup.store.update(first.id, { telegramMessageId: 321 });
 
     const open = await callJson(app, 'POST', `/alice/${SECRET}`, utterance('', { message_id: 1, new: true }));
@@ -391,8 +391,8 @@ describe('вебхук навыка Алисы', () => {
   it('«сколько вопросов» предлагает прочитать очередь, а «да» читает её только в следующей реплике', async () => {
     const setup = makeSetup();
     const app = makeApp(setup);
-    const head = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Первый?' });
-    setup.service.create({ client: 'beta', channel: 'voice', question: 'Второй?' });
+    setup.service.create({ client: 'alpha', channel: 'voice', question: 'Первый?' });
+    const head = setup.service.create({ client: 'beta', channel: 'voice', question: 'Второй?' });
 
     const count = await callJson(app, 'POST', `/alice/${SECRET}`, utterance('сколько вопросов', { message_id: 1 }));
     expect(count.body.response.text).toBe('В очереди 2. Прочитать вопросы?');
@@ -437,7 +437,7 @@ describe('вебхук навыка Алисы', () => {
     expect(setup.store.get(ask.id)?.answer).toBe('два');
   });
 
-  it('срезает настроенное имя навыка «Ответь Смиту» и сохраняет FIFO', async () => {
+  it('срезает настроенное имя навыка «Ответь Смиту» и отвечает на новейший вопрос', async () => {
     const previous = config.voice.agentAddressForm;
     config.voice.agentAddressForm = 'Смиту';
     try {
@@ -447,18 +447,18 @@ describe('вебхук навыка Алисы', () => {
       const second = setup.service.create({ client: 'Смит', channel: 'voice', question: 'Второй?' });
 
       const open = await callJson(app, 'POST', `/alice/${SECRET}`, utterance('ответь Смиту'));
-      expect(open.body.response.text).toContain('Первый?');
+      expect(open.body.response.text).toContain('Второй?');
       expect(setup.store.get(first.id)?.status).toBe('pending');
 
       const list = await callJson(app, 'POST', `/alice/${SECRET}`, utterance('Алиса, ответь Смиту, какие вопросы'));
       expect(list.body.response.text).toMatch(/Первый\?.*Второй\?/);
 
       await callJson(app, 'POST', `/alice/${SECRET}`, utterance('ответь Смиту: да'));
-      expect(setup.store.get(first.id)?.answer).toBe('да');
-      expect(setup.store.get(second.id)?.status).toBe('pending');
+      expect(setup.store.get(second.id)?.answer).toBe('да');
+      expect(setup.store.get(first.id)?.status).toBe('pending');
 
       await callJson(app, 'POST', `/alice/${SECRET}`, utterance('ответь Смитушке'));
-      expect(setup.store.get(second.id)?.answer).toBe('ответь Смитушке');
+      expect(setup.store.get(first.id)?.answer).toBe('ответь Смитушке');
     } finally {
       config.voice.agentAddressForm = previous;
     }
@@ -725,10 +725,10 @@ describe('MCP', () => {
 
   it('не читает следующий АФК-вопрос в чужой комнате после ответа в навыке', async () => {
     const setup = makeSetup();
-    setup.service.create({ client: 'one', channel: 'voice', question: 'Первый вопрос?' });
     const next = setup.service.create({
       client: 'two', channel: 'voice', question: 'Вопрос в кабинете?', strictStation: true, station: 'office',
     });
+    setup.service.create({ client: 'one', channel: 'voice', question: 'Первый вопрос?' });
     const muted = jest.spyOn(progressModule, 'localNotificationsMuted').mockReturnValue(false);
     try {
       const response = await callJson(makeApp(setup), 'POST', `/alice/${SECRET}`, utterance('да'));

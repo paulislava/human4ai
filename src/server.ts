@@ -203,7 +203,7 @@ export function createServer(
     });
   });
 
-  /** Ответить первому в очереди из терминала — фолбэк, когда Алисы под рукой нет. */
+  /** Ответить на текущий голосовой вопрос из терминала. */
   app.post('/api/voice/answer', authenticate, (req: Request, res: Response) => {
     const text = String(req.body?.text ?? '').trim();
     if (!text) {
@@ -220,7 +220,7 @@ export function createServer(
     res.json({ answered: { id: answered.id, client: answered.client }, next: asks.store.voiceHead() });
   });
 
-  /** Пропустить первый вопрос: клиент уйдёт в терминальный фолбэк. */
+  /** Пропустить текущий голосовой вопрос. */
   app.post('/api/voice/skip', authenticate, (_req, res) => {
     const skipped = asks.service.skipVoiceHead();
     if (!skipped) {

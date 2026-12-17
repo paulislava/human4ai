@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { config } from './config';
 import { isUnavailableTelegramTopic, REACTIONS, TelegramClient } from './telegram';
-import { VoiceService } from './voice/voice.service';
+import { voiceFollowupPrefix } from './voice/followup';
+import type { VoiceProvider } from './voice/stations';
+import { SPEECH_TEXT_LIMIT, VoiceService } from './voice/voice.service';
 
 /**
  * `secret` и `code` — значения, которые нельзя оставлять на диске:
@@ -12,9 +14,7 @@ import { VoiceService } from './voice/voice.service';
 export type AskKind = 'secret' | 'code' | 'text';
 export type AskStatus = 'pending' | 'answered' | 'timeout' | 'taken' | 'skipped' | 'failed';
 /**
- * Куда уходит вопрос: реплаем в Telegram или голосом на Яндекс-Станцию.
- * Голосовой канал строго FIFO — вслух звучит только первый вопрос очереди,
- * и ответ Павла достаётся тому, кто спросил раньше.
+ * Куда уходит вопрос: реплаем в Telegram или на колонку.
  */
 export type AskChannel = 'telegram' | 'voice';
 
@@ -157,6 +157,7 @@ export class AskStore {
       ['spoken_at', 'INTEGER'],
       ['attempt', 'INTEGER NOT NULL DEFAULT 0'],
       ['voice_delivery_attempt', 'INTEGER'],
+      ['voice_draining', 'INTEGER NOT NULL DEFAULT 0'],
       ['salute_delivery_attempt', 'INTEGER'],
       ['salute_delivery_device_id', 'TEXT'],
       ['salute_delivered_at', 'INTEGER'],
@@ -249,7 +250,7 @@ export class AskStore {
   }
 
   create(ask: Ask): void {
-    this.db
+    const insert = () => this.db
       .prepare(
         `INSERT INTO asks (id, client, thread_id, also_telegram, silent, strict_station, channel, kind, question, context, link, options,
                            status, answer, telegram_message_id, telegram_poll_id,
@@ -273,6 +274,19 @@ export class AskStore {
         answer: ask.kind === 'text' ? ask.answer : null,
         options: JSON.stringify(ask.options),
       });
+    const now = Date.now();
+    if (ask.channel === 'voice' && ask.kind === 'text' && ask.status === 'pending' && ask.expiresAt > now) {
+      this.changeVoiceHead(now, () => {
+        this.db.prepare(`
+          UPDATE asks SET voice_draining = 0
+          WHERE channel = 'voice' AND kind = 'text' AND status = 'pending'
+            AND expires_at > ? AND voice_draining
+        `).run(now);
+        insert();
+      });
+    } else {
+      insert();
+    }
   }
 
   get(id: string): Ask | null {
@@ -300,15 +314,15 @@ export class AskStore {
   }
 
   /**
-   * Первый неотвеченный голосовой вопрос — им и «говорит» очередь.
-   * Просроченные пропускаем: их клиенты уже перестали ждать.
+   * Новый вопрос звучит первым. После голосового ответа или пропуска разбираем
+   * оставшиеся вопросы в порядке регистрации до появления нового вопроса.
    */
   voiceHead(now = Date.now()): Ask | null {
     const row = this.db
       .prepare(
         `SELECT * FROM asks
-          WHERE channel = 'voice' AND status = 'pending' AND expires_at > ?
-          ORDER BY rowid LIMIT 1`,
+          WHERE channel = 'voice' AND kind = 'text' AND status = 'pending' AND expires_at > ?
+          ORDER BY CASE WHEN voice_draining THEN rowid ELSE -rowid END LIMIT 1`,
       )
       .get(now) as AskRow | undefined;
     return row ? toAsk(row) : null;
@@ -359,10 +373,51 @@ export class AskStore {
   }
 
   skipPending(ask: Ask): boolean {
-    return this.db.prepare(`
+    const now = Date.now();
+    return this.closeCurrentVoiceQuestion(ask, now, () => this.db.prepare(`
       UPDATE asks SET status = 'skipped'
       WHERE id = ? AND attempt = ? AND status = 'pending' AND expires_at > ?
-    `).run(ask.id, ask.attempt ?? 0, Date.now()).changes === 1;
+    `).run(ask.id, ask.attempt ?? 0, now).changes === 1);
+  }
+
+  private voiceDrainingQuery(): string {
+    return `EXISTS (SELECT 1 FROM asks
+      WHERE channel = 'voice' AND kind = 'text' AND status = 'pending'
+        AND expires_at > @now AND voice_draining)`;
+  }
+
+  private changeVoiceHead(now: number, change: () => void): void {
+    this.db.transaction(() => {
+      const previous = this.voiceHead(now);
+      change();
+      if (!previous || this.voiceHead(now)?.id === previous.id) return;
+
+      // Запоздалый ответ, сказанный уже для нового вопроса, не должен выбрать
+      // вытесненный вопрос даже после его возврата в начало очереди.
+      this.db.prepare(`
+        UPDATE asks SET spoken_at = NULL, voice_delivery_attempt = NULL,
+          salute_delivery_attempt = NULL, salute_delivery_device_id = NULL, salute_delivered_at = NULL
+        WHERE id = ? AND attempt = ? AND status = 'pending'
+          AND (voice_delivery_attempt = attempt OR salute_delivery_attempt = attempt)
+      `).run(previous.id, previous.attempt ?? 0);
+    }).immediate();
+  }
+
+  private closeCurrentVoiceQuestion(ask: Ask, now: number, close: () => boolean): boolean {
+    return this.db.transaction(() => {
+      const current = this.voiceHead(now);
+      if (current?.id !== ask.id || current.attempt !== (ask.attempt ?? 0) || !close()) return false;
+
+      // Пометка живёт в оставшихся вопросах. Новая очередь после отмены или
+      // истечения всех вопросов снова начинается с самого нового.
+      this.db.prepare(`
+        UPDATE asks SET voice_draining = 1, spoken_at = NULL, voice_delivery_attempt = NULL,
+          salute_delivery_attempt = NULL, salute_delivery_device_id = NULL, salute_delivered_at = NULL
+        WHERE channel = 'voice' AND kind = 'text' AND status = 'pending'
+          AND expires_at > ? AND NOT voice_draining
+      `).run(now);
+      return true;
+    }).immediate();
   }
 
   update(id: string, patch: Partial<Ask>): void {
@@ -394,17 +449,25 @@ export class AskStore {
     }
 
     if (sets.length === 0) return;
-    this.db.prepare(`UPDATE asks SET ${sets.join(', ')} WHERE id = @id`).run(values);
+    const update = () => this.db.prepare(`UPDATE asks SET ${sets.join(', ')} WHERE id = @id`).run(values);
+    if (patch.status === 'pending') {
+      const now = Date.now();
+      sets.push(`voice_draining = channel IS 'voice' AND kind = 'text' AND (${this.voiceDrainingQuery()})`);
+      values.now = now;
+      this.changeVoiceHead(now, update);
+    } else {
+      update();
+    }
     if (patch.status && patch.status !== 'answered') this.clearSecretAnswer(id);
   }
 
-  recordAnswer(ask: Ask, answer: string, replyMessageId: number | null): boolean {
+  recordAnswer(ask: Ask, answer: string, replyMessageId: number | null, byVoice = false): boolean {
     const now = Date.now();
-    const changed = this.db.prepare(`
+    const close = () => this.db.prepare(`
       UPDATE asks SET status = 'answered', answer = ?, telegram_reply_message_id = ?
       WHERE id = ? AND attempt = ? AND status = 'pending' AND expires_at > ?
-    `).run(ask.kind === 'text' ? answer : null, replyMessageId, ask.id, ask.attempt ?? 0, now);
-    if (changed.changes !== 1) return false;
+    `).run(ask.kind === 'text' ? answer : null, replyMessageId, ask.id, ask.attempt ?? 0, now).changes === 1;
+    if (!(byVoice ? this.closeCurrentVoiceQuestion(ask, now, close) : close())) return false;
 
     if (ask.kind !== 'text') {
       const secret = { value: answer, expiresAt: ask.expiresAt };
@@ -539,6 +602,7 @@ export class AskService {
   private readonly creatingTopics = new Map<string, Promise<number | null>>();
   private readonly deletingReplies = new Map<number, Promise<boolean>>();
   private readonly running = new Map<string, Promise<Ask>>();
+  private readonly speaking = new Map<string, { attempt: number; acknowledgment?: string }>();
 
   constructor(
     private readonly store: AskStore,
@@ -769,39 +833,86 @@ export class AskService {
     }
   }
 
-  /** Проговорить первый вопрос очереди, если он ещё не звучал. */
-  speakHead(): void {
-    if (!this.voice) return;
-
+  /** Озвучить текущий вопрос. После ответа или пропуска добавить подтверждение и число оставшихся вопросов. */
+  speakHead(acknowledgment?: string, replyTarget?: { station?: string | null; provider?: VoiceProvider }): void {
+    const voice = this.voice;
+    if (!voice) return;
     const head = this.currentVoiceQuestion();
-    if (!head || head.spokenAt || head.silent || (head.strictStation && localNotificationsMuted())) return;
+    const sayAcknowledgment = () => acknowledgment
+      ? voice.speak(acknowledgment, replyTarget?.station, Boolean(replyTarget?.station), replyTarget?.provider)
+      : undefined;
+    if (!head || head.silent || (head.strictStation && (!head.station || localNotificationsMuted()))) {
+      void sayAcknowledgment();
+      return;
+    }
+    if (!acknowledgment && head.spokenAt !== null) return;
 
-    const queueLength = this.store.voicePending().length;
-    // Пометку ставим заранее: пока идёт отправка (сеть, прокси, колонка),
-    // второй вопрос успел бы позвать speakHead и проговорить то же самое.
+    const question = { id: head.id, attempt: head.attempt ?? 0 };
+    const previous = this.speaking.get(head.id);
+    if (previous?.attempt === question.attempt &&
+      (!acknowledgment || previous.acknowledgment === acknowledgment)) return;
+    const speaking = { attempt: question.attempt, acknowledgment };
+    this.speaking.set(head.id, speaking);
+    const stillReserved = () => this.speaking.get(head.id) === speaking;
+    let displaced = false;
+    const isCurrent = () => {
+      if (!stillReserved()) return false;
+      const current = this.currentVoiceQuestion(question) !== null;
+      displaced ||= !current;
+      return current;
+    };
+
+    // Сохраняем резерв до отправки, чтобы повторный запуск не озвучивал вопрос с неизвестным результатом.
     const spokenAt = Date.now();
     this.store.update(head.id, { spokenAt });
-    const phrase = this.voice.phrase({
+    const queueLength = this.store.voicePending().filter((ask) => ask.kind === 'text').length;
+    const separateTarget = Boolean(acknowledgment && head.station && replyTarget?.station && head.station !== replyTarget.station);
+    const prefix = acknowledgment ? voiceFollowupPrefix(separateTarget ? '' : acknowledgment, queueLength).trimStart() : '';
+    const phrase = prefix + voice.phrase({
       question: head.question,
       client: head.client,
       context: head.context,
       options: head.options,
       queueLength,
+      ...(acknowledgment ? {
+        includeRecipient: false,
+        includeQuestionWithOptions: true,
+        maxLength: SPEECH_TEXT_LIMIT - prefix.length,
+      } : {}),
     });
-    const question = { id: head.id, attempt: head.attempt ?? 0 };
-    const isCurrent = () => this.currentVoiceQuestion(question) !== null;
-    const delivery = this.voice.speak(phrase, head.station, head.strictStation === true, undefined, isCurrent);
-    void delivery.then(({ ok, detail, provider, deviceId, outcomeUnknown }) => {
-      console.log(`[ask] ${head.id}: озвучен=${ok} (${detail})`);
-      if (!isCurrent()) return;
-      if (ok && provider === 'salute' && deviceId) {
-        this.store.recordSaluteDelivery(question, deviceId, Date.now());
+    const station = head.station ?? replyTarget?.station ?? null;
+    const strict = head.strictStation === true || Boolean(replyTarget?.station && station === replyTarget.station);
+    const provider = separateTarget ? undefined : replyTarget?.provider;
+
+    void (async () => {
+      let reconsider = false;
+      try {
+        if (separateTarget) await sayAcknowledgment();
+        const result = isCurrent()
+          ? await voice.speak(phrase, station, strict, provider, isCurrent)
+          : { ok: false, detail: 'Изменился текущий вопрос' };
+        console.log(`[ask] ${head.id}: озвучен=${result.ok} (${result.detail})`);
+        if (!stillReserved()) return;
+        if (result.ok && isCurrent()) {
+          if (result.provider === 'salute' && result.deviceId) {
+            this.store.recordSaluteDelivery(question, result.deviceId, Date.now());
+          }
+          this.store.recordVoiceDelivery(question);
+          return;
+        }
+        // Успешную доставку вытесненного вопроса нельзя использовать для его следующего хода.
+        // Освобождаем резерв при известном результате, чтобы снова прочитать вопрос по его очереди.
+        const reserved = this.store.get(head.id);
+        if (!result.outcomeUnknown && reserved?.status === 'pending' && reserved.attempt === question.attempt &&
+          reserved.spokenAt === spokenAt && !this.store.hasVoiceDelivery(question)) {
+          this.store.update(head.id, { spokenAt: head.spokenAt });
+          reconsider = displaced && this.currentVoiceQuestion(question) !== null;
+        }
+      } finally {
+        if (stillReserved()) this.speaking.delete(head.id);
       }
-      if (ok) this.store.recordVoiceDelivery(question);
-      if (!ok && !outcomeUnknown && !this.store.hasVoiceDelivery(question) && this.store.get(head.id)?.spokenAt === spokenAt) {
-        this.store.update(head.id, { spokenAt: null });
-      }
-    });
+      if (reconsider) this.speakHead();
+    })();
   }
 
   saluteQuestionForEvent(deviceId: string, occurredAt: number): Ask | null {
@@ -843,7 +954,7 @@ export class AskService {
     replyMessageId = ask.telegramReplyMessageId,
   ): Ask | null {
     const answer = this.resolveOption(ask, text.trim());
-    if (!this.store.recordAnswer(ask, answer, replyMessageId)) return null;
+    if (!this.store.recordAnswer(ask, answer, replyMessageId, how === 'голосом')) return null;
     this.wakeWaiter(ask.id);
 
     if (how === 'голосом' && ask.telegramMessageId) {

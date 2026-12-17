@@ -1,3 +1,5 @@
+import { VOICE_ANSWER_ACCEPTED, voiceFollowupPrefix } from './followup';
+
 describe('формат голосового вопроса', () => {
   const original = process.env.VOICE_RECIPIENT_NAME;
   afterEach(() => {
@@ -34,4 +36,23 @@ describe('формат голосового вопроса', () => {
   it('читает очищенный вопрос при пустом списке вариантов', () => {
     expect(phrase(undefined, { question: '  **Продолжать?** ', options: [] })).toBe('Павел, Продолжать?');
   });
+
+  it('читает вопрос и варианты без повторного обращения после номера вопроса', () => {
+    const input = {
+      question: 'Что выбрать?',
+      options: ['яблоко', 'персик'],
+      includeQuestionWithOptions: true,
+      includeRecipient: false,
+    };
+    expect(phrase('Павел', input)).toBe('Что выбрать? Вариант 1: яблоко, вариант 2: персик');
+  });
+
+  it.each([[1, 'вопрос'], [2, 'вопроса'], [5, 'вопросов'], [11, 'вопросов'], [14, 'вопросов'], [21, 'вопрос'], [24, 'вопроса']])(
+    'согласует число ожидающих вопросов %i',
+    (remaining, noun) => {
+      expect(voiceFollowupPrefix(VOICE_ANSWER_ACCEPTED, remaining)).toBe(
+        `Ответ принят. Осталось ${remaining} ${noun}, вопрос 1: `,
+      );
+    },
+  );
 });

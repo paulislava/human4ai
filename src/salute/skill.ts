@@ -172,11 +172,11 @@ export function createSaluteSkillRouter(
     const result = voiceDialogue(asks, text, previous, {
       fresh,
       requireRead: !direct,
-      inlineNext: !direct,
+      inlineNext: Boolean(dialogueKey),
       canContinue: Boolean(dialogueKey),
       optionConfirmation: 'Ответ принят.',
     });
-    const finished = direct || !dialogueKey;
+    const finished = !dialogueKey || (direct && !result.state.question);
     if (dialogueKey) {
       if (finished) states.delete(dialogueKey);
       else states.set(dialogueKey, { state: result.state, expiresAt: now + DIALOGUE_TTL_MS });

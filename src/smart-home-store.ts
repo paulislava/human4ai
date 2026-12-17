@@ -300,7 +300,7 @@ export class SmartHomeStore {
     if (!started.row) return started.result;
     let result: ActionResult;
     try {
-      result = on ? await run() : { status: 'DONE' };
+      result = await run();
     } catch {
       result = { status: 'ERROR', error_code: 'DEVICE_UNREACHABLE' };
     }
@@ -309,13 +309,13 @@ export class SmartHomeStore {
     return result;
   }
 
-  rejectPulse(id: string, operation: string): ActionResult {
+  rejectPulse(id: string, on: boolean, operation: string): ActionResult {
     const now = Date.now();
     this.db.prepare(`
       INSERT OR IGNORE INTO smart_home_operations
         (id, device_id, requested, source, started, finished, previous, status, error_code)
-      VALUES (?, ?, 1, 'yandex', ?, ?, 0, 'ERROR', 'INVALID_ACTION')
-    `).run(operation, id, now, now);
+      VALUES (?, ?, ?, 'yandex', ?, ?, 0, 'ERROR', 'INVALID_ACTION')
+    `).run(operation, id, Number(on), now, now);
     return { status: 'ERROR', error_code: 'INVALID_ACTION' };
   }
 

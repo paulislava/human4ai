@@ -64,6 +64,23 @@ beforeEach(async () => {
   await start();
 });
 
+test('an off action from a bare Alice phrase reads the voice queue once', async () => {
+  const registry = new SmartHomeStore(db, Buffer.alloc(32, 57), false);
+  const { code: pairing } = registry.issuePairingCode();
+  const flow = registry.beginLink('state', '');
+  const { code } = registry.authorize(flow, pairing)!;
+  const { access_token } = registry.issueTokens('authorization_code', code)!;
+  const headers = { Authorization: `Bearer ${access_token}`, 'X-Request-Id': 'bare-queue' };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await jsonRequest('/smart-home/v1.0/user/devices/action', headers, {
+      payload: { devices: [{ id: aliceControlId('queue'), capabilities: [onOff(false)] }] },
+    });
+    expect(response.status).toBe(200);
+  }
+  expect(speak).toHaveBeenCalledTimes(1);
+  expect(speak.mock.lastCall?.[0]).toBe('Очередь пуста.');
+});
+
 test('one Alice control set uses the global question delivered to Salute and replay never advances the queue', async () => {
   const registry = new SmartHomeStore(db, Buffer.alloc(32, 57), false);
   const { code: pairing } = registry.issuePairingCode();
@@ -94,9 +111,6 @@ test('one Alice control set uses the global question delivered to Salute and rep
   const second = asks.service.create({
     client: 'test', channel: 'voice', kind: 'text', question: 'Второй вопрос?', options: ['Раз', 'Два'], station: 'salute:mini',
   });
-  const silent = asks.service.create({
-    client: 'test', channel: 'voice', kind: 'text', question: 'Тихий вопрос?', options: ['Да'], silent: true,
-  });
   expect(await action('before-delivery', 'Вариант 1')).toMatchObject({ status: 'ERROR' });
   asks.service.speakHead();
   await Promise.resolve();
@@ -105,22 +119,26 @@ test('one Alice control set uses the global question delivered to Salute and rep
   expect(await discover()).toEqual(devices);
   asks.service.speakHead();
   expect(speak).not.toHaveBeenCalled();
-  expect(await action('select', 'Вариант 2')).toEqual({ status: 'DONE' });
-  expect(asks.store.get(first.id)).toMatchObject({ status: 'answered', answer: 'Нет' });
-  expect(speak).toHaveBeenLastCalledWith(expect.any(String), 'salute:mini', false, undefined, expect.any(Function));
-  expect(await action('select', 'Вариант 2')).toEqual({ status: 'DONE' });
+  expect(await action('select', 'Вариант 2', false)).toEqual({ status: 'DONE' });
+  expect(asks.store.get(second.id)).toMatchObject({ status: 'answered', answer: 'Два' });
+  expect(speak.mock.lastCall?.[0]).toContain('Ответ принят. Осталось 1 вопрос, вопрос 1: Первый вопрос?');
+  expect(await action('select', 'Вариант 2', false)).toEqual({ status: 'DONE' });
 
   expect(await action('out-of-range', 'Вариант 10')).toMatchObject({ status: 'ERROR' });
-  expect(await action('off', 'Вариант 1', false)).toEqual({ status: 'DONE' });
-  expect(await action('read-queue', 'Очередь вопросов')).toEqual({ status: 'DONE' });
-  expect(speak).toHaveBeenLastCalledWith(expect.stringContaining('Второй вопрос?'), undefined, false, undefined, expect.any(Function));
-  expect(speak.mock.lastCall?.[0]).not.toContain('Тихий вопрос?');
+  expect(await action('read-queue', 'Очередь вопросов', false)).toEqual({ status: 'DONE' });
+  expect(speak).toHaveBeenLastCalledWith(expect.stringContaining('Первый вопрос?'), undefined, false, undefined, expect.any(Function));
   expect(await action('repeat', 'Повтор вопроса')).toEqual({ status: 'DONE' });
-  expect(speak).toHaveBeenLastCalledWith(expect.stringContaining('Второй вопрос?'), undefined, false, undefined, expect.any(Function));
-  expect(speak.mock.lastCall?.[0]).toContain('Вариант 1: Раз');
-  expect(asks.store.get(second.id)?.status).toBe('pending');
+  expect(speak).toHaveBeenLastCalledWith(expect.stringContaining('Первый вопрос?'), undefined, false, undefined, expect.any(Function));
+  expect(speak.mock.lastCall?.[0]).toContain('Вариант 1: Да');
+  expect(asks.store.get(first.id)?.status).toBe('pending');
   expect(await action('skip', 'Пропуск вопроса')).toEqual({ status: 'DONE' });
-  expect(asks.store.get(second.id)?.status).toBe('skipped');
+  expect(asks.store.get(first.id)?.status).toBe('skipped');
+  expect(speak.mock.lastCall?.[0]).toBe('Вопрос пропущен.');
+  const silent = asks.service.create({
+    client: 'test', channel: 'voice', kind: 'text', question: 'Тихий вопрос?', options: ['Да'], silent: true,
+  });
+  expect(await action('silent-queue', 'Очередь вопросов')).toEqual({ status: 'DONE' });
+  expect(speak.mock.lastCall?.[0]).toBe('Очередь пуста.');
   expect(await action('silent-repeat', 'Повтор вопроса')).toMatchObject({ status: 'ERROR' });
   expect(await action('silent-skip', 'Пропуск вопроса')).toMatchObject({ status: 'ERROR' });
   expect(asks.store.get(silent.id)?.status).toBe('pending');
@@ -154,7 +172,7 @@ test('a Yandex batch with multiple close commands rejects them and still reads t
   const ids = [aliceControlId(1), aliceControlId('skip'), aliceControlId('queue')];
   const action = async (devices: string[]) => {
     const response = await jsonRequest('/smart-home/v1.0/user/devices/action', headers, {
-      payload: { devices: devices.map(id => ({ id, capabilities: [onOff(true)] })) },
+      payload: { devices: devices.map(id => ({ id, capabilities: [onOff(id !== ids[0])] })) },
     });
     expect(response.status).toBe(200);
     const body = await response.json();

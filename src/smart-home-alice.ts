@@ -1,6 +1,7 @@
 import type { AskService, AskStore } from './asks';
 import { aliceControlId, type ActionResult } from './smart-home-store';
 import { queuePage } from './voice/dialogue';
+import { VOICE_ANSWER_ACCEPTED, VOICE_QUESTION_SKIPPED } from './voice/followup';
 import type { VoiceService } from './voice/voice.service';
 
 export interface AliceQuestionControlsOptions {
@@ -55,7 +56,7 @@ export function createAliceQuestionControls({ asks, voice }: AliceQuestionContro
         ? asks.service.skipVoiceHead(expected)
         : asks.service.answerVoiceHead(String(command), expected);
       if (!closed) return invalid;
-      asks.service.speakHead();
+      asks.service.speakHead(command === 'skip' ? VOICE_QUESTION_SKIPPED : VOICE_ANSWER_ACCEPTED);
       return done;
     },
   };

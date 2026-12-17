@@ -523,7 +523,7 @@ export function createSmartHomeRouter(config: SmartHomeConfig, options: {
       const cap = Array.isArray(capabilities) && capabilities.length === 1 ? capabilities[0] : undefined;
       const on = cap?.type === capabilityType && cap?.state?.instance === 'on' && typeof cap.state.value === 'boolean'
         ? cap.state.value as boolean : undefined;
-      return { id, on, closes: Boolean(on && alice?.isCloseControl(id as string)) };
+      return { id, on, closes: on !== undefined && Boolean(alice?.isCloseControl(id as string)) };
     });
     const hasConflict = requested.filter(device => device.closes).length > 1;
     const devices = await Promise.all(requested.map(async ({ id, on, closes }) => {
@@ -532,7 +532,7 @@ export function createSmartHomeRouter(config: SmartHomeConfig, options: {
       }
       const key = digest(JSON.stringify(['yandex', res.locals.family, res.locals.requestId, id]));
       const hasAccess = () => store.accessFamily(bearer(req)!) === res.locals.family;
-      const { status, error_code } = hasConflict && closes ? store.rejectPulse(id as string, key)
+      const { status, error_code } = hasConflict && closes ? store.rejectPulse(id as string, on, key)
         : await act(id as string, on, 'yandex', key, hasAccess);
       return {
         id,

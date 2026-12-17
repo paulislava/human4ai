@@ -4,7 +4,7 @@ import { exactStation, providerEnabled, resolveStation, resolveVoiceTarget, Stat
 import { BridgeCallError } from '../bridge/server';
 import { BridgeStation } from '../bridge/protocol';
 
-const SPEECH_TEXT_LIMIT = 900;
+export const SPEECH_TEXT_LIMIT = 900;
 
 interface VoiceBridge {
   hasCapability(capability: string): boolean;
@@ -83,11 +83,15 @@ export class VoiceService {
     context?: string | null;
     options?: string[];
     queueLength?: number;
+    includeRecipient?: boolean;
     includeQuestionWithOptions?: boolean;
     maxLength?: number;
   }): string {
-    const recipient = clean(config.voice.recipientName) || 'Павел';
-    if (!input.options?.length) return `${recipient}, ${clean(input.question)}`;
+    const start = input.includeRecipient === false ? '' : `${clean(config.voice.recipientName) || 'Павел'}, `;
+    if (!input.options?.length) {
+      const text = start + clean(input.question);
+      return input.maxLength === undefined ? text : truncateForSpeech(text, input.maxLength);
+    }
 
     const choices = input.options.map(clean);
     const includeQuestion = input.includeQuestionWithOptions;
@@ -98,7 +102,6 @@ export class VoiceService {
     });
     const list = (values: string[]) => values.map((value, index) => labels[index] + value).join(', ');
 
-    const start = `${recipient}, `;
     const format = (text: string, values: string[]) => {
       const questionPrefix = includeQuestion ? `${text}${/[.!?…]$/.test(text) ? '' : '.'} ` : '';
       return start + questionPrefix + list(values);
