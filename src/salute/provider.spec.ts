@@ -171,6 +171,34 @@ describe('Salute transports', () => {
     } } }] });
   });
 
+  it('reuses an active answer scenario when Sber omits its description', async () => {
+    let saved: Record<string, unknown> | undefined;
+    let duplicateActive = false;
+    const methods: string[] = [];
+    const gateway: Gateway = async (_path, options) => {
+      if (!options?.method) {
+        if (!saved) return { scenarios: [] };
+        const { description: _description, ...visible } = saved;
+        return { scenarios: [{ ...visible, id: 'older-copy', is_active: duplicateActive }, visible] };
+      }
+      methods.push(options.method);
+      saved = { ...JSON.parse(options.body!), id: 'managed-scenario' };
+      return saved;
+    };
+    const cloud = new SaluteCloud(gateway);
+    const setup = (aliases: string[]) => cloud.provisionVoiceScenario(
+      'home-a', 'Human4AI · ответ второй', 'ответ второй', aliases, 'speaker-a',
+    );
+
+    await setup(['ответь агенту вариант два']);
+    const aliases = ['ответь агенту вариант два', 'вариант два'];
+    await expect(setup(aliases)).resolves.toMatchObject({ scenarioId: 'managed-scenario' });
+    await expect(setup(aliases)).resolves.toMatchObject({ scenarioId: 'managed-scenario' });
+    duplicateActive = true;
+    await expect(setup(aliases)).rejects.toThrow('несколько совпадающих сценариев');
+    expect(methods).toEqual(['POST', 'PUT']);
+  });
+
   it('обновляет только прежний пустой сценарий с совпадающими фразами и отвергает чужое действие', async () => {
     let saved: any;
     const methods: string[] = [];

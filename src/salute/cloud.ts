@@ -165,7 +165,7 @@ export class SaluteCloud {
     }
     const marker = `human4ai:answer:${scenarioKey(homeId, phrase)}`;
     return this.serialized(marker, async () => {
-      const existing = await this.findScenario(homeId, marker);
+      const existing = await this.findScenario(homeId, marker, name);
       const task = { type: 'PRONOUNCE_COMMAND', pronounce_data: { device_ids: [deviceId], phrase: '' } };
       const body = scenarioBody(homeId, name, marker, phrases, [task]);
       if (existing) {
@@ -196,10 +196,15 @@ export class SaluteCloud {
     return leaf.type === 'PHRASES' && Array.isArray(phrases) && phrases.length === expected.length && expected.every(text => phrases.includes(text));
   }
 
-  private async findScenario(homeId: string, marker: string): Promise<SaluteJson | undefined> {
+  private async findScenario(homeId: string, marker: string, voiceName?: string): Promise<SaluteJson | undefined> {
     const scenarios = list(await this.gateway(SCENARIOS), 'scenarios');
-    const matches = scenarios.filter(item => item.home_id === homeId && item.description === marker);
+    const candidates = scenarios.filter(item => item.home_id === homeId && (!voiceName || item.is_active === true));
+    const matches = candidates.filter(item => item.description === marker ||
+      (voiceName && item.name === voiceName && !string(item.description)));
     if (matches.length > 1) throw new Error('В Салюте найдено несколько совпадающих сценариев Human4AI');
+    if (voiceName && !matches.length && candidates.some(item => item.name === voiceName)) {
+      throw new Error('Название сценария ответа Салюта уже используется');
+    }
     return matches[0];
   }
 
