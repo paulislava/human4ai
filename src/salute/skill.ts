@@ -63,10 +63,38 @@ export function createSaluteSkillRouter(
   const claimRequest = db.prepare('INSERT OR IGNORE INTO salute_skill_receipts VALUES (?)');
   const states = new Map<string, { state: VoiceDialogueState; expiresAt: number }>();
 
-  router.post('/salute/skill/:secret', (req, res) => {
-    const body = req.body;
+  router.post(['/salute/skill', '/salute/skill/:secret'], (req, res) => {
+    if (req.params.secret === undefined && req.path !== '/salute/skill') {
+      res.sendStatus(404);
+      return;
+    }
+    const credential = req.params.secret !== undefined
+      ? String(req.params.secret)
+      : (req.get('authorization')?.startsWith('Bearer ') ? req.get('authorization')!.slice(7) : '');
+    if (!equalSecret(options.secret, credential)) {
+      res.status(403).json({ error: 'forbidden' });
+      return;
+    }
+
+    let body = req.body;
+    if (req.params.secret === undefined) {
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.status(400).json({ error: 'invalid SmartApp request' });
+        return;
+      }
+      if (Object.prototype.hasOwnProperty.call(body, 'graph_payload')) {
+        try {
+          if (typeof body.graph_payload !== 'string') throw new Error('invalid envelope');
+          body = JSON.parse(decodeURIComponent(body.graph_payload));
+          if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('invalid payload');
+        } catch {
+          res.status(400).json({ error: 'invalid SmartApp request' });
+          return;
+        }
+      }
+    }
     const payload = body?.payload;
-    if (!equalSecret(options.secret, String(req.params.secret)) || payload?.app_info?.projectId !== options.projectId) {
+    if (payload?.app_info?.projectId !== options.projectId) {
       res.status(403).json({ error: 'forbidden' });
       return;
     }

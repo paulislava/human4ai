@@ -30,14 +30,14 @@ function utterance(messageId: number, text: string, options: { newSession?: bool
   };
 }
 
-async function call(app: express.Express, payload: unknown, secret = baseOptions.secret) {
+async function call(app: express.Express, payload: unknown, secret = baseOptions.secret, authorization?: string) {
   const server = app.listen(0, '127.0.0.1');
   try {
     await new Promise<void>((resolve) => server.once('listening', resolve));
     const address = server.address() as { port: number };
-    const response = await fetch('http://127.0.0.1:' + address.port + '/salute/skill/' + secret, {
+    const response = await fetch('http://127.0.0.1:' + address.port + '/salute/skill' + (secret ? '/' + secret : ''), {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...(authorization && { authorization }) },
       body: JSON.stringify(payload),
     });
     return { status: response.status, json: await response.json().catch(() => undefined) };
@@ -429,6 +429,48 @@ it.each(['пропуск вопроса', 'пропусти вопрос'])('п�
     const result = await call(app, utterance(2, text));
     expect(result.json.payload.pronounceText).toBe('Вопрос пропущен. Осталось 1 вопрос, вопрос 1: Второй?');
     expect(store.get(first.id)?.status).toBe('skipped');
+    expect(store.get(next.id)?.status).toBe('pending');
+  } finally { db.close(); }
+});
+
+it('принимает Bearer на базовом маршруте и сохраняет проверки проекта и повтора', async () => {
+  const { db, app, store, service } = fixture();
+  try {
+    const next = service.create({ client: 'agent', channel: 'voice', question: 'Когда?' });
+    const question = service.create({ client: 'agent', channel: 'voice', question: 'Какой цвет?' });
+    const event = utterance(1, 'черный цвет', { newSession: true });
+    Object.assign(event.payload, { intent: 'run_app' });
+    expect((await call(app, event, '')).status).toBe(403);
+    expect((await call(app, event, '', 'Bearer wrong')).status).toBe(403);
+    expect((await call(app, event, 'wrong', 'Bearer secret')).status).toBe(403);
+    expect((await call(app, utterance(2, '', { project: 'foreign' }), '', 'Bearer secret')).status).toBe(403);
+    expect((await call(app, event, '', 'Bearer secret')).status).toBe(200);
+    expect(store.get(question.id)?.answer).toBe('черный цвет');
+    expect((await call(app, event, '', 'Bearer secret')).json.payload.pronounceText).toBe('Сообщение уже обработано.');
+    expect(store.get(next.id)?.status).toBe('pending');
+  } finally { db.close(); }
+});
+
+it('принимает Graph-конверт только после Bearer и защищает его от повтора', async () => {
+  const { db, app, store, service } = fixture();
+  try {
+    const next = service.create({ client: 'agent', channel: 'voice', question: 'Когда?' });
+    const question = service.create({ client: 'agent', channel: 'voice', question: 'Какой цвет?' });
+    const event = utterance(71, 'черный "цвет"', { newSession: true });
+    Object.assign(event.payload, { intent: 'run_app' });
+    const wrapped = { graph_payload: encodeURIComponent(JSON.stringify(event)) };
+    expect((await call(app, { graph_payload: '%' }, '', 'Bearer wrong')).status).toBe(403);
+    expect((await call(app, { graph_payload: '%' }, '', 'Bearer secret')).status).toBe(400);
+    expect((await call(app, { graph_payload: 1 }, '', 'Bearer secret')).status).toBe(400);
+    expect((await call(app, { graph_payload: encodeURIComponent(JSON.stringify(utterance(72, '', { project: 'foreign' }))) }, '', 'Bearer secret')).status).toBe(403);
+    const foreign = await call(app, { graph_payload: encodeURIComponent(JSON.stringify(utterance(73, '', { owner: 'foreign' }))) }, '', 'Bearer secret');
+    expect(foreign.json.payload.pronounceText).toContain('только владельцу');
+    expect((await call(app, { graph_payload: encodeURIComponent('[]') }, '', 'Bearer secret')).status).toBe(400);
+    expect((await call(app, { graph_payload: encodeURIComponent('{') }, '', 'Bearer secret')).status).toBe(400);
+    expect((await call(app, wrapped)).status).toBe(403);
+    expect((await call(app, wrapped, '', 'Bearer secret')).status).toBe(200);
+    expect(store.get(question.id)?.answer).toBe('черный "цвет"');
+    expect((await call(app, wrapped, '', 'Bearer secret')).json.payload.pronounceText).toBe('Сообщение уже обработано.');
     expect(store.get(next.id)?.status).toBe('pending');
   } finally { db.close(); }
 });
