@@ -1,15 +1,21 @@
 import Database from 'better-sqlite3';
 import express from 'express';
 import { AskService, AskStore } from '../asks';
+import { createServer } from '../server';
 import type { TelegramClient } from '../telegram';
 import { createSaluteSkillRouter, SaluteSkillOptions } from './skill';
 
 const baseOptions = { secret: 'secret', projectId: 'project', allowedUsers: ['owner'] };
 
-function fixture(options: SaluteSkillOptions = baseOptions) {
+function askFixture() {
   const db = new Database(':memory:');
   const store = new AskStore(db);
   const service = new AskService(store, {} as TelegramClient, 10_000);
+  return { db, store, service };
+}
+
+function fixture(options: SaluteSkillOptions = baseOptions) {
+  const { db, store, service } = askFixture();
   const app = express();
   app.use(express.json(), createSaluteSkillRouter({ store, service }, options, db));
   return { db, app, store, service };
@@ -140,6 +146,123 @@ it('проверяет путь, проект и подтверждённого 
   } finally {
     db.close();
   }
+});
+
+describe('SALUTE_SKILL_ACCESS=project', () => {
+  beforeEach(() => {
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      VOICE_PROVIDERS: 'salute',
+      SALUTE_SKILL_SECRET: baseOptions.secret,
+      SALUTE_SKILL_PROJECT_ID: baseOptions.projectId,
+      SALUTE_SKILL_ACCESS: 'project',
+      SALUTE_SKILL_ALLOWED_USERS: '',
+      SALUTE_SKILL_ENROLLMENT_CODE: '',
+    });
+  });
+
+  afterEach(() => jest.restoreAllMocks());
+
+  function projectFixture() {
+    const { db, store, service } = askFixture();
+    const buildApp = () => createServer(
+      { db } as Parameters<typeof createServer>[0], {} as Parameters<typeof createServer>[1], { store, service },
+    );
+    return { db, store, service, app: buildApp(), buildApp };
+  }
+
+  it('принимает защищённый Graph без sub и продолжает диалог, если sub появится', async () => {
+    const { db, app, store, service } = projectFixture();
+    const graph = (event: unknown, token = 'secret') => call(app, {
+      graph_payload: encodeURIComponent(JSON.stringify(event)),
+    }, '', `Bearer ${token}`);
+    try {
+      const question = service.create({ client: 'agent', channel: 'voice', question: 'Какой фрукт?', options: ['Персик', 'Яблоко'] });
+      const uuid = { userChannel: 'B2C', userId: 173 };
+      const event = { ...utterance(1, 'Агент', { newSession: true }), uuid };
+      expect((await graph(event, 'wrong')).status).toBe(403);
+      expect((await graph({ ...utterance(1, 'Агент', { project: 'foreign' }), uuid })).status).toBe(403);
+      expect((await graph({ ...event, uuid: { ...uuid, userId: '' } })).status).toBe(400);
+      const start = await graph(event);
+      expect(start).toMatchObject({ status: 200, json: { uuid, payload: { finished: false } } });
+      expect(start.json.uuid).not.toHaveProperty('sub');
+      expect(start.json.payload.pronounceText).toContain('Какой фрукт?');
+
+      const answer = await graph({ ...utterance(2, 'вариант два'), uuid: { ...uuid, sub: 'unenrolled' } });
+      expect(answer.json.payload.pronounceText).toBe('Ответ принят.');
+      expect(store.get(question.id)?.answer).toBe('Яблоко');
+    } finally { db.close(); }
+  });
+
+  it('изолирует ответы и сброс диалога по пользователю и устройству, сохраняя защиту от повтора', async () => {
+    const { db, app, store, service, buildApp } = projectFixture();
+    const event = (id: number, text: string, userId = 'visitor', device = 'speaker') => ({
+      ...utterance(id, text, { device }), uuid: { userChannel: 'B2C', userId },
+    });
+    try {
+      const next = service.create({ client: 'beta', channel: 'voice', question: 'Когда?' });
+      const first = service.create({ client: 'alpha', channel: 'voice', question: 'Какой цвет?' });
+      expect((await call(app, { ...event(1, ''), messageName: 'RUN_APP' })).json.payload.pronounceText).toContain('Какой цвет?');
+      for (const [id, user, device] of [[2, 'other', 'speaker'], [4, 'visitor', 'other-speaker']] as const) {
+        expect((await call(app, event(id, 'чужой ответ', user, device))).json.payload.pronounceText).toContain('Какой цвет?');
+        expect(store.get(first.id)?.status).toBe('pending');
+        expect((await call(app, { ...event(id + 1, '', user, device), messageName: 'CLOSE_APP' })).status).toBe(204);
+      }
+
+      const answer = event(6, 'синий');
+      expect((await call(app, answer)).json.payload.pronounceText).toContain('Ответ принят.');
+      expect(store.get(first.id)?.answer).toBe('синий');
+
+      const close = { ...event(7, ''), messageName: 'CLOSE_APP' };
+      expect((await call(app, close)).status).toBe(204);
+      expect((await call(app, event(8, 'запоздавший ответ'))).json.payload.pronounceText).toContain('Когда?');
+      expect(store.get(next.id)?.status).toBe('pending');
+
+      const restarted = buildApp();
+      expect((await call(restarted, { ...event(9, ''), messageName: 'RUN_APP' })).json.payload.pronounceText).toContain('Когда?');
+      expect((await call(restarted, answer)).json.payload.pronounceText).toBe('Сообщение уже обработано.');
+      expect((await call(restarted, close)).status).toBe(204);
+      expect(store.get(next.id)?.status).toBe('pending');
+      await call(restarted, event(10, 'завтра'));
+      expect(store.get(next.id)?.answer).toBe('завтра');
+    } finally { db.close(); }
+  });
+
+  it('сохраняет приоритет настроенного списка uuid.sub', async () => {
+    process.env.SALUTE_SKILL_ALLOWED_USERS = ' owner, other ';
+    const { db, app, service } = projectFixture();
+    try {
+      service.create({ client: 'agent', channel: 'voice', question: 'Закрытый вопрос?' });
+      const launch = utterance(1, 'Агент', { owner: 'visitor', newSession: true });
+      expect((await call(app, launch)).json.payload.pronounceText).toContain('только владельцу');
+      const { userChannel, userId } = launch.uuid;
+      expect((await call(app, { ...launch, uuid: { userChannel, userId } })).json.payload.pronounceText).toContain('только владельцу');
+      expect((await call(app, utterance(2, 'Агент', { owner: 'other', newSession: true }))).json.payload.pronounceText).toContain('Закрытый вопрос?');
+    } finally { db.close(); }
+  });
+
+  it('принимает запросы в режиме проекта после привязки владельца без изменения привязки', async () => {
+    process.env.SALUTE_SKILL_ACCESS = 'owner';
+    process.env.SALUTE_SKILL_ENROLLMENT_CODE = '82001547';
+    process.env.SALUTE_SKILL_ENROLLMENT_EXPIRES_AT = String(Date.now() + 60_000);
+    const { db, app, service, store, buildApp } = projectFixture();
+    try {
+      const question = service.create({ client: 'agent', channel: 'voice', question: 'Какой фрукт?' });
+      const enrollment = 'Привязать владельца 82001547';
+      expect((await call(app, utterance(1, enrollment))).json.payload.pronounceText).toBe('Владелец привязан.');
+
+      process.env.SALUTE_SKILL_ACCESS = 'project';
+      const projectApp = buildApp();
+      expect((await call(projectApp, utterance(2, 'Агент', { owner: 'visitor', newSession: true }))).json.payload.pronounceText).toContain('Какой фрукт?');
+      expect((await call(projectApp, utterance(3, enrollment, { owner: 'visitor' }))).json.payload.pronounceText).toBe('Привязка владельца не требуется.');
+      expect(store.get(question.id)?.status).toBe('pending');
+
+      delete process.env.SALUTE_SKILL_ACCESS;
+      const ownerApp = buildApp();
+      expect((await call(ownerApp, utterance(4, 'Агент', { owner: 'visitor', newSession: true }))).json.payload.pronounceText).toContain('только владельцу');
+      expect((await call(ownerApp, utterance(5, 'Агент', { newSession: true }))).json.payload.pronounceText).toContain('Какой фрукт?');
+    } finally { db.close(); }
+  });
 });
 
 it('привязывает владельца только после команды с одноразовым кодом', async () => {

@@ -98,6 +98,7 @@ export function createServer(
     app.use(createSaluteSkillRouter(asks, {
       secret: env.SALUTE_SKILL_SECRET,
       projectId: env.SALUTE_SKILL_PROJECT_ID,
+      access: env.SALUTE_SKILL_ACCESS === 'project' ? 'project' : 'owner',
       allowedUsers: (env.SALUTE_SKILL_ALLOWED_USERS ?? '').split(',').map((id) => id.trim()).filter(Boolean),
       enrollment,
     }, store.db));

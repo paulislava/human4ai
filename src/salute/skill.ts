@@ -9,6 +9,7 @@ import {
 export interface SaluteSkillOptions {
   secret: string;
   projectId: string;
+  access?: 'owner' | 'project';
   allowedUsers: readonly string[];
   enrollment?: { code: string; expiresAt: number };
 }
@@ -62,6 +63,8 @@ export function createSaluteSkillRouter(
   const saveOwner = db.prepare('INSERT OR IGNORE INTO salute_skill_owners VALUES (?, ?)');
   const claimRequest = db.prepare('INSERT OR IGNORE INTO salute_skill_receipts VALUES (?)');
   const states = new Map<string, { state: VoiceDialogueState; expiresAt: number }>();
+  const hasAllowlist = options.allowedUsers.length > 0;
+  const projectAccess = options.access === 'project' && !hasAllowlist;
 
   router.post(['/salute/skill', '/salute/skill/:secret'], (req, res) => {
     if (req.params.secret === undefined && req.path !== '/salute/skill') {
@@ -144,13 +147,13 @@ export function createSaluteSkillRouter(
       ? normalizeUtterance(payload.message.asr_normalized_message)
       : '';
     const code = enrollmentCode(utterance) ?? enrollmentCode(normalized);
-    const recordedOwner = options.allowedUsers.length ? undefined : getOwner.get(options.projectId);
-    const allowedOwner = options.allowedUsers.length
+    const recordedOwner = projectAccess || hasAllowlist ? undefined : getOwner.get(options.projectId);
+    const allowedOwner = hasAllowlist
       ? options.allowedUsers.includes(owner)
       : recordedOwner === owner;
-    if (!identifier(owner, 256) || !allowedOwner) {
+    if (!projectAccess && (!identifier(owner, 256) || !allowedOwner)) {
       const enrollment = options.enrollment;
-      if (identifier(owner, 256) && !recordedOwner && !options.allowedUsers.length &&
+      if (identifier(owner, 256) && !recordedOwner && !hasAllowlist &&
           enrollment && Number.isSafeInteger(enrollment.expiresAt) && enrollment.expiresAt > now &&
           /^\d{8}$/.test(enrollment.code)) {
         if (messageName === 'MESSAGE_TO_SKILL' && code && equalSecret(enrollment.code, code) &&
@@ -189,7 +192,7 @@ export function createSaluteSkillRouter(
     const { surface, deviceId, devicesId } = payload.device ?? {};
     const speaker = identifier(deviceId, 256) ? deviceId : devicesId;
     const dialogueKey = identifier(surface, 64) && identifier(speaker, 256)
-      ? JSON.stringify([owner, uuid.userChannel, uuid.userId, surface, speaker])
+      ? JSON.stringify([projectAccess ? null : owner, uuid.userChannel, uuid.userId, surface, speaker])
       : undefined;
     if (messageName === 'CLOSE_APP') {
       if (dialogueKey) states.delete(dialogueKey);
@@ -200,7 +203,7 @@ export function createSaluteSkillRouter(
     const previous = dialogueKey && !fresh ? states.get(dialogueKey)?.state ?? {} : {};
     if (code) {
       if (dialogueKey) states.delete(dialogueKey);
-      speak('Владелец уже привязан.', true);
+      speak(projectAccess ? 'Привязка владельца не требуется.' : 'Владелец уже привязан.', true);
       return;
     }
 
