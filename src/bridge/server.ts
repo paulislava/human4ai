@@ -25,7 +25,7 @@ interface PendingCall {
 export class BridgeCallError extends Error {
   constructor(
     message: string,
-    readonly code: 'unavailable' | 'ack_timeout' | 'result_timeout' | 'outcome_unknown' | 'remote_error',
+    readonly code: 'not_dispatched' | 'unavailable' | 'ack_timeout' | 'result_timeout' | 'outcome_unknown' | 'remote_error',
     readonly acknowledged = false,
   ) {
     super(message);
@@ -84,7 +84,7 @@ export class BridgeServer {
       : [...this.connected.values()].find((item) => item.capabilities.includes(method.split('.')[0]));
 
     if (!client || client.socket.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new BridgeCallError('локальный клиент human4ai не подключён', 'unavailable'));
+      return Promise.reject(new BridgeCallError('локальный клиент human4ai не подключён', 'not_dispatched'));
     }
 
     const id = randomUUID();

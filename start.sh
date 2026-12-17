@@ -55,6 +55,7 @@ CREDENTIALS_BROWSER=""
 BRIDGE_MODE="off"
 BRIDGE_CONFIG="$ROOT/.env.voice-bridge"
 BRIDGE_CLIENT_ID=""
+alice_enabled=1
 
 # ── аргументы ─────────────────────────────────────────────────────
 
@@ -251,7 +252,12 @@ if [ -n "$(env_get VOICE_AGENT_NAME)" ] || [ -n "$VOICE_AGENT_ADDRESS_FORM_ARG" 
 fi
 
 
-if [ -z "$(env_get VOICE_YANDEX_TOKEN)" ]; then
+if grep -q '^VOICE_PROVIDERS=' "$ENV_FILE"; then
+  alice_enabled=0
+  case ",$(env_get VOICE_PROVIDERS)," in *,alice,*) alice_enabled=1 ;; esac
+  case ",$(env_get VOICE_PROVIDERS)," in *,salute,*) info "Настройте Салют по docs/SALUTE.md; для Docker подключите docker-compose.salute.yml." ;; esac
+fi
+if [ "$alice_enabled" = 1 ] && [ -z "$(env_get VOICE_YANDEX_TOKEN)" ]; then
   case ",$CREDENTIALS_BROWSER," in
     *,yandex,*)
       say "Подключаю Яндекс"
@@ -260,7 +266,7 @@ if [ -z "$(env_get VOICE_YANDEX_TOKEN)" ]; then
   esac
 fi
 
-if [ -z "$(env_get VOICE_YANDEX_TOKEN)" ] && [ "$INTERACTIVE" = "1" ]; then
+if [ "$alice_enabled" = 1 ] && [ -z "$(env_get VOICE_YANDEX_TOKEN)" ] && [ "$INTERACTIVE" = "1" ]; then
   say "Токен Яндекс.Музыки для озвучки на колонке"
   python3 "$ROOT/scripts/setup-credentials.py" --open-yandex-oauth --env-file "$ENV_FILE" || true
   printf '    Вставь готовый access token или полный OAuth URL (Enter — пропустить): '
@@ -288,7 +294,7 @@ fi
 
 # ── 3. Колонки ────────────────────────────────────────────────────
 
-if [ "$ONLY_AGENTS" = "0" ] && [ "$SKIP_STATIONS" = "0" ] && [ -n "$(env_get VOICE_YANDEX_TOKEN)" ]; then
+if [ "$alice_enabled" = 1 ] && [ "$ONLY_AGENTS" = "0" ] && [ "$SKIP_STATIONS" = "0" ] && [ -n "$(env_get VOICE_YANDEX_TOKEN)" ]; then
   say "Ищу колонки в локальной сети"
   if command -v node >/dev/null 2>&1; then
     if found="$(node "$ROOT/scripts/find-stations.mjs" --env 2>/dev/null)"; then

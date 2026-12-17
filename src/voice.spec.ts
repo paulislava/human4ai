@@ -291,6 +291,8 @@ describe('вебхук навыка Алисы', () => {
     ['алиса скажи моему коду да', 'да'],
     ['запусти навык мой код обновляй', 'обновляй'],
     ['спроси у моего кода: готово', 'готово'],
+    ['Алиса, передай моему агенту: да, мержь', 'да, мержь'],
+    ['запусти навык Мой агент обновляй', 'обновляй'],
   ])('срезает обёртку в «%s»', async (utter, expected) => {
     const setup = makeSetup();
     const app = makeApp(setup);
@@ -300,6 +302,18 @@ describe('вебхук навыка Алисы', () => {
 
     await callJson(app, 'POST', `/alice/${SECRET}`, utterance(utter));
     expect(setup.store.get(ask.id)!.answer).toBe(expected);
+  });
+
+  it('повтор прямого обращения к Моему агенту не отвечает на следующий вопрос', async () => {
+    const setup = makeSetup();
+    const app = makeApp(setup);
+    const first = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Первый?' });
+    const second = setup.service.create({ client: 'beta', channel: 'voice', question: 'Второй?' });
+    const body = utterance('Передай моему агенту да', { new: true, message_id: 0 });
+    await callJson(app, 'POST', `/alice/${SECRET}`, body);
+    await callJson(app, 'POST', `/alice/${SECRET}`, body);
+    expect(setup.store.get(first.id)?.answer).toBe('да');
+    expect(setup.store.get(second.id)?.status).toBe('pending');
   });
 
   it('«повтори» читает вопрос, не списывая его', async () => {
@@ -312,6 +326,25 @@ describe('вебхук навыка Алисы', () => {
     const res = await callJson(app, 'POST', `/alice/${SECRET}`, utterance('ответь коду повтори'));
     expect(res.body.response.text).toContain('что дальше?');
     expect(setup.store.get(ask.id)!.status).toBe('pending');
+  });
+
+  it('ответ после чтения не переходит к новому вопросу после ответа в Telegram', async () => {
+    const setup = makeSetup();
+    const app = makeApp(setup);
+    const first = setup.service.create({ client: 'alpha', channel: 'voice', question: 'Первый?' });
+    const second = setup.service.create({ client: 'beta', channel: 'voice', question: 'Второй?' });
+    setup.store.update(first.id, { telegramMessageId: 321 });
+
+    const open = await callJson(app, 'POST', `/alice/${SECRET}`, utterance('', { message_id: 1, new: true }));
+    expect(open.body.response.text).toContain('Первый?');
+    setup.service.handleReply(321, 'ответ из Telegram');
+
+    const stale = await callJson(app, 'POST', `/alice/${SECRET}`, {
+      ...utterance('да', { message_id: 2 }), state: { session: open.body.session_state },
+    });
+    expect(stale.body.response.text).toContain('уже закрыт');
+    expect(setup.store.get(first.id)?.answer).toBe('ответ из Telegram');
+    expect(setup.store.get(second.id)?.status).toBe('pending');
   });
 
   it('«повтори» читает вопрос и варианты с настроенным именем', async () => {
@@ -533,6 +566,8 @@ describe('MCP', () => {
       'wait_answer',
       'cancel_ask',
       'alice_say',
+      'salute_say',
+      'voice_say',
       'wait_ci',
       'queue_status',
     ]);
@@ -741,7 +776,7 @@ describe('MCP', () => {
 
       expect(response.body.result.structuredContent.status).toBe('pending');
       await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(speak).toHaveBeenCalledWith('вопрос: Вопрос в режиме AFK?', null);
+      expect(speak).toHaveBeenCalledWith('вопрос: Вопрос в режиме AFK?', null, false, undefined, expect.any(Function), true);
       expect(setup.sent.some((text) => text.includes('Вопрос в режиме AFK?'))).toBe(true);
       setup.service.cancel(response.body.result.structuredContent.id);
     } finally {
@@ -923,8 +958,8 @@ describe('MCP', () => {
         pending: [],
         stations: ['Мини', 'Миди'],
         station_details: [
-          { deviceId: 'office-speaker', label: 'Мини', room: 'Кабинет', preferred: true },
-          { deviceId: 'hall-speaker', label: 'Миди' },
+          { deviceId: 'office-speaker', label: 'Мини', room: 'Кабинет', provider: 'alice', preferred: true },
+          { deviceId: 'hall-speaker', label: 'Миди', provider: 'alice', preferred: false },
         ],
       });
     } finally {

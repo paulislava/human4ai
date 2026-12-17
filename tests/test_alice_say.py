@@ -152,12 +152,13 @@ class AliceSayTests(unittest.TestCase):
             with patch.object(app, '_discover_all', return_value={}), \
                  patch.object(app, 'notify_station', return_value=True) as local:
                 self.assertTrue(app.say_with_target('Привет'))
-                self.assertTrue(app.say_with_target('Привет', 'КУХНЯ'))
+                with self.assertRaisesRegex(SystemExit, 'неоднозначно'):
+                    app.say_with_target('Привет', 'КУХНЯ')
                 self.assertTrue(app.say_with_target('Привет', 'Моя колонка'))
                 self.assertTrue(app.say_with_target('Привет', 'Старый алиас'))
                 self.assertEqual(
                     [call.kwargs['device_id'] for call in local.call_args_list],
-                    ['office-speaker', 'office-speaker', 'kitchen-speaker', 'third-speaker'],
+                    ['office-speaker', 'kitchen-speaker', 'third-speaker'],
                 )
 
     def write_station_profile(self, directory, contents):
@@ -243,9 +244,9 @@ class AliceSayTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as result:
                     runpy.run_path(str(SCRIPT), run_name='__main__')
                 self.assertEqual(result.exception.code, 0)
-                self.assertIn('Моя колонка device_id=office · комната Кабинет', stdout.getvalue())
-                self.assertIn('Гостиная device_id=hall', stdout.getvalue())
-                self.assertIn('yandexmini device_id=lan', stdout.getvalue())
+                self.assertIn('Кабинет\n  3) Моя колонка · Алиса office', stdout.getvalue())
+                self.assertIn('Гостиная · Алиса hall', stdout.getvalue())
+                self.assertIn('yandexmini · Алиса lan', stdout.getvalue())
                 self.assertNotIn('fixture-token', stdout.getvalue())
                 session.return_value.post.assert_not_called()
 
@@ -299,10 +300,10 @@ class AliceSayTests(unittest.TestCase):
                     [call.kwargs['station'] for call in remote.call_args_list], ['kitchen-speaker', 'hall-speaker'],
                 )
 
-    def test_ambiguous_room_without_preferred_station_never_sends(self):
+    def test_ambiguous_room_even_with_preferred_station_never_sends(self):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, 'config').write_text(
-                'VOICE_STATION_ROOMS={"a":"Кухня","b":"Кухня"}\n', encoding='utf-8',
+                'VOICE_STATION=a\nVOICE_STATION_ROOMS={"a":"Кухня","b":"Кухня"}\n', encoding='utf-8',
             )
             app = load_script(directory)
             with patch.object(app, '_discover_all', return_value={}), \

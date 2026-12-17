@@ -55,7 +55,7 @@ describe('голосовые уведомления о ходе работы', (
     expect(await service('minimal').submit(question)).toMatchObject({ status: 'spoken' });
     expect(await service('minimal').submit(question)).toMatchObject({ status: 'duplicate' });
     expect(speak).toHaveBeenCalledTimes(1);
-    expect(speak).toHaveBeenCalledWith('Новый вопрос: Куда выкатить? Ответьте в Codex.', 'main', true);
+    expect(speak).toHaveBeenCalledWith('Новый вопрос: Куда выкатить? Ответьте в Codex.', 'main', true, undefined, expect.any(Function));
   });
 
   it('ограничивает промежуточные события в чате и сразу сообщает итог', async () => {
@@ -72,7 +72,7 @@ describe('голосовые уведомления о ходе работы', (
   it('направляет АФК только в выбранную комнату, даже при выключенном устройстве', async () => {
     const notifications = service();
     expect(await notifications.submit({ ...event, afk: true, station: 'Кабинет' })).toMatchObject({ status: 'spoken' });
-    expect(speak).toHaveBeenCalledWith(event.text, 'other', true);
+    expect(speak).toHaveBeenCalledWith(event.text, 'other', true, undefined, expect.any(Function));
     jest.spyOn(TelegramClient.prototype, 'isConfigured').mockReturnValue(true);
     const telegram = jest.spyOn(TelegramClient.prototype, 'sendMessage').mockResolvedValue();
     expect(await notifications.submit({ ...event, event_id: 'missing', kind: 'result', afk: true, station: 'Кухня' }))

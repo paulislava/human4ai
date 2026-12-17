@@ -8,7 +8,8 @@ import { GITLAB_WAIT_MAX_MS, GitLabWaiter } from './gitlab';
 import { hasOwnerMcpBearer } from './owner-mcp-auth';
 import { localNotificationsMuted, ProgressNotifications, progressInstructions } from './voice/progress';
 import { sendVoiceNotice } from './voice/notice';
-import { VoiceService } from './voice/voice.service';
+import { describeStations, VoiceService } from './voice/voice.service';
+import { VoiceProvider } from './voice/stations';
 
 /**
  * MCP поверх HTTP — то, чем пользуются сессии Claude Code:
@@ -158,11 +159,11 @@ const TOOLS = [
       'вопрос снимается с очереди (и с колонки), дальше работаем по тексту из чата.',
     inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
   },
-  {
-    name: 'alice_say',
-    title: 'Сказать вслух на колонке',
+  ...(['alice', 'salute', 'voice'] as const).map((provider) => ({
+    name: `${provider}_say`,
+    title: provider === 'alice' ? 'Озвучить на Алисе' : provider === 'salute' ? 'Озвучить на Салюте' : 'Озвучить на колонке',
     description:
-      'Произнести текст на Яндекс-Станции — это уведомление, а не вопрос: ответа ' +
+      'Произнести текст на колонке. Передача ответа через очередь доступна в ask_user. Ответа ' +
       'не ждём и в очередь ничего не кладём. Годится, чтобы сообщить о готовности ' +
       'долгой работы, о падении сборки или просто позвать. Нужен ответ — это ' +
       'ask_user. При настройке Telegram уведомление дублируется. Текст произносится вслух: короткая разговорная фраза без markdown, ' +
@@ -184,7 +185,7 @@ const TOOLS = [
       },
       required: ['text'],
     },
-  },
+  })),
   {
     name: 'wait_ci',
     title: 'Дождаться GitLab CI или GitHub Actions',
@@ -405,13 +406,16 @@ export function createMcpRouter(
         return { status: cancelled ? 'cancelled' : 'not_pending', id };
       }
 
-      case 'alice_say': {
+      case 'alice_say':
+      case 'salute_say':
+      case 'voice_say': {
         const text = String(args.text ?? '').trim();
         if (!text) throw new Error('text обязателен');
 
         const station = typeof args.station === 'string' ? args.station : null;
         const alsoTelegram = typeof args.also_telegram === 'boolean' ? args.also_telegram : undefined;
-        const { ok, detail, telegram } = await sendVoiceNotice(voice, text, station, alsoTelegram);
+        const provider: VoiceProvider | undefined = name === 'alice_say' ? 'alice' : name === 'salute_say' ? 'salute' : undefined;
+        const { ok, detail, telegram } = await sendVoiceNotice(voice, text, station, alsoTelegram, false, provider);
         if (!ok && telegram !== 'sent') throw new Error(`колонка не произнесла: ${detail}. Telegram: ${telegram}`);
 
         return ok ? { ok, station: detail, telegram } : { ok, station: null, detail, telegram };
@@ -447,13 +451,10 @@ export function createMcpRouter(
 
       case 'queue_status': {
         const now = Date.now();
-        const stations = await voice.stations();
-        const stationDetails = stations.some((station) => station.room)
-          ? stations.map(({ deviceId, label, room }) => ({
-            deviceId, label, room,
-            preferred: deviceId === config.voice.station.trim() ? true : undefined,
-          }))
-          : undefined;
+        const stations = await describeStations(voice);
+        const stationDetails = stations.map(({ deviceId, label, room, provider, preferred, transports }) => ({
+          deviceId, label, room, provider, preferred, transports,
+        }));
         return {
           pending: asks.store.voicePending().map((ask, index) => ({
             id: ask.id,

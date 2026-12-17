@@ -96,15 +96,8 @@ describe('выбор колонки по комнате', () => {
     ]);
   });
 
-  it('при нескольких колонках выбирает закреплённый ID или сообщает о неоднозначности', async () => {
+  it('при нескольких колонках в комнате требует явный выбор даже при наличии основной', async () => {
     config.voice.stationRooms = '{"kitchen-speaker":"Кабинет","office-speaker":"Кабинет"}';
-    await expect(voice.speak('проверка', 'кабинет')).resolves.toMatchObject({ ok: true });
-    expect(call).toHaveBeenCalledWith(
-      'voice.say', { text: 'проверка', station: 'office-speaker' }, { clientId: 'office-bridge' },
-    );
-
-    config.voice.station = 'another-speaker';
-    call.mockClear();
     await expect(voice.speak('проверка', 'кабинет')).resolves.toMatchObject({
       ok: false,
       detail: expect.stringMatching(/неоднозначно/),

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { parseAskThreadId } from '../ask-thread';
 import { clean, VoiceService } from './voice.service';
 import { sendVoiceNotice } from './notice';
+import { resolveVoiceTarget } from './stations';
 
 const detail = ['minimal', 'normal', 'detailed', 'maximum'];
 const events = new Map([
@@ -43,20 +44,8 @@ export class ProgressNotifications {
   }
 
   async stationId(selector: string | undefined = this.settings.station): Promise<string | undefined> {
-    const wanted = selector?.trim().toLowerCase();
-    if (!wanted) return;
-    const stations = await this.voice.stations();
-    const id = stations.find((station) => station.deviceId.toLowerCase() === wanted)?.deviceId;
-    if (id) return id;
-    const matches = stations.filter((station) =>
-      station.label.toLowerCase() === wanted || station.room?.toLowerCase() === wanted);
-    if (matches.length === 1) return matches[0].deviceId;
-    if (!matches.length && /^\d+$/.test(wanted)) return stations[Number(wanted) - 1]?.deviceId;
-    const main = this.settings.station?.toLowerCase();
-    if (matches.some((station) => station.room?.toLowerCase() === wanted) && main !== wanted) {
-      const preferred = matches.filter((station) => station.deviceId.toLowerCase() === main || station.label.toLowerCase() === main);
-      if (preferred.length === 1) return preferred[0].deviceId;
-    }
+    if (!selector?.trim()) return;
+    return resolveVoiceTarget(await this.voice.stations(), selector)?.deviceId;
   }
 
   async submit(event: Record<string, unknown>) {
@@ -101,7 +90,8 @@ export class ProgressNotifications {
     const phrase = kind === 'question'
       ? `Новый вопрос: ${text}${/[.!?…]$/.test(text) ? '' : '?'} Ответьте в ${agent}.`
       : text;
-    const { ok, detail: delivery, telegram } = await sendVoiceNotice(this.voice, phrase, target ?? null, afk, true);
+    const isCurrent = () => !this.muted() && (afk || this.enabled());
+    const { ok, detail: delivery, telegram } = await sendVoiceNotice(this.voice, phrase, target ?? null, afk, true, undefined, isCurrent);
     return { status: ok ? 'spoken' : 'unavailable', detail: delivery, telegram };
   }
 }

@@ -32,14 +32,16 @@ bash "$sandbox/checkout/start.sh" --only-agents --non-interactive --agents=codex
 rm -rf "$sandbox/checkout"
 zsh -ic '
     set -eu
-    for cmd in alice-say human4ai-ci-track human4ai-ci-status; do
+    for cmd in alice-say salute-say voice-say human4ai-ci-track human4ai-ci-status; do
         test "$(command -v "$cmd")" = "$HOME/.local/bin/$cmd" || {
             echo "Команда $cmd отсутствует в PATH чистой установки" >&2
             exit 1
         }
     done
     test "$HUMAN4AI_MCP_URL" = https://human4ai.example/mcp
-    alice-say --help
+    for cmd in alice-say salute-say voice-say; do
+        "$cmd" --help | grep -F "$cmd"
+    done
     for url in https://gitlab.example/group/repo/-/pipelines/10 https://github.com/acme/project/actions/runs/42; do
         id="$(human4ai-ci-track start --url "$url" --poll-ms 50 | python3 -c "import json,sys; print(json.load(sys.stdin)[\"id\"])")"
         human4ai-ci-status "$id" --wait-ms 300000 | python3 -c "import json,sys; result=json.load(sys.stdin); assert result[\"status\"] == \"success\", result"

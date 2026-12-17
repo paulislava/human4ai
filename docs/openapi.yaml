@@ -719,6 +719,18 @@ paths:
                           type: string
                         label:
                           type: string
+                        provider:
+                          type: string
+                          enum: [alice, salute]
+                        room:
+                          type: string
+                        preferred:
+                          type: boolean
+                        transports:
+                          type: array
+                          items:
+                            type: string
+                            enum: [bridge, local, cloud]
         '401':
           description: Неверный X-Token.
           content:
@@ -746,6 +758,10 @@ paths:
                 also_telegram:
                   type: boolean
                   description: Переопределяет настройку дублирования уведомления в Telegram.
+                provider:
+                  type: string
+                  enum: [alice, salute]
+                  description: Ограничивает выбор колонками одной голосовой системы.
       description: 'Поле station принимает номер, имя или device_id. При ошибке озвучки ответ содержит ok: false.'
       responses:
         '200':

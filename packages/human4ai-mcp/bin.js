@@ -51,8 +51,46 @@ async function connect(token, start, signal) {
   }
   throw new Error('Daemon не готов');
 }
+async function forward(msg, daemon, token, signal) {
+  const body = JSON.stringify(msg);
+  const nonce = crypto.randomBytes(32).toString('hex');
+  const timestamp = String(Date.now());
+  const sign = value => crypto.createHmac('sha256', token).update(value).digest();
+  const signature = sign(`request:${daemon.instanceId}:${nonce}:${timestamp}:${body}`).toString('hex');
+  const response = await fetch(`${base}/mcp`, {
+    method: 'POST', headers: {
+      'content-type': 'application/json', 'x-human4ai-nonce': nonce,
+      'x-human4ai-time': timestamp, 'x-human4ai-signature': signature,
+    }, body, redirect: 'error', signal,
+  });
+  if (!response.ok) throw new Error('HTTP error');
+  if (!Object.prototype.hasOwnProperty.call(msg, 'id')) {
+    await response.body?.cancel();
+    return;
+  }
+  const result = await response.json();
+  const proof = response.headers.get('x-human4ai-signature') || '';
+  if (!/^[a-f0-9]{64}$/.test(proof) ||
+      !crypto.timingSafeEqual(sign(`response:${daemon.instanceId}:${nonce}:${response.status}:${JSON.stringify(result)}`), Buffer.from(proof, 'hex'))) {
+    throw new Error('Invalid response');
+  }
+  return result;
+}
+
 async function main() {
   const token = await tokenForHome();
+  if (process.argv[2] === '--call-tool') {
+    const name = process.argv[3];
+    if (!['queue_status', 'alice_say', 'salute_say', 'voice_say'].includes(name)) throw new Error('Недопустимая команда');
+    const args = JSON.parse(fs.readFileSync(0, 'utf8'));
+    const signal = AbortSignal.timeout(40_000);
+    const daemon = await connect(token, true, signal);
+    const response = await forward({
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args },
+    }, daemon, token, signal);
+    process.stdout.write(JSON.stringify(response) + '\n');
+    return;
+  }
   if (process.argv[2] === '--status' || process.argv[2] === '--stop') {
     const info = await connect(token, false);
     if (process.argv[2] === '--stop') {
@@ -86,19 +124,8 @@ async function main() {
     void (async () => {
       try {
         const daemon = await ready; if (closed || controller.signal.aborted) return;
-        const body = JSON.stringify(msg);
-        const nonce = crypto.randomBytes(32).toString('hex');
-        const timestamp = String(Date.now());
-        const sign = value => crypto.createHmac('sha256', token).update(value).digest();
-        const signature = sign(`request:${daemon.instanceId}:${nonce}:${timestamp}:${body}`).toString('hex');
-        const response = await fetch(`${base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-human4ai-nonce': nonce, 'x-human4ai-time': timestamp, 'x-human4ai-signature': signature }, body, redirect: 'error', signal: controller.signal });
-        if (!response.ok) throw new Error('HTTP error');
-        if (hasId) {
-          const result = await response.json();
-          const proof = response.headers.get('x-human4ai-signature') || '';
-          if (!/^[a-f0-9]{64}$/.test(proof) || !crypto.timingSafeEqual(sign(`response:${daemon.instanceId}:${nonce}:${response.status}:${JSON.stringify(result)}`), Buffer.from(proof, 'hex'))) throw new Error('Invalid response');
-          output(result);
-        } else await response.body?.cancel();
+        const result = await forward(msg, daemon, token, controller.signal);
+        if (hasId) output(result);
       } catch (_) { if (hasId && !controller.signal.aborted) fail(msg.id, -32000, 'Локальный daemon недоступен'); }
       finally { controllers.delete(controller); if (hasId && pending.get(msg.id) === controller) pending.delete(msg.id); }
     })();

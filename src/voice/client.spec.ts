@@ -10,6 +10,23 @@ const request: BridgeRequest = {
 };
 
 describe('VoiceCommandHandler', () => {
+  it('выполняет команду Салюта единожды даже при двух одновременных запросах', async () => {
+    const speakSalute = jest.fn(async () => {});
+    const handler = new VoiceCommandHandler({
+      resolveStation: jest.fn(), speak: jest.fn(), speakSalute,
+    } as ConstructorParameters<typeof VoiceCommandHandler>[0]);
+    const message = {
+      ...request, method: 'salute.say_local', params: {
+        text: 'Готово', deadline: Date.now() + 10000,
+        command: { serial: 's', product: 'mini', token: 'fixture', certificate: 'fixture', sourceId: 'client', expiresAt: Date.now() + 20000 },
+      },
+    };
+    const replies = jest.fn();
+    await Promise.all([handler.handle(message, replies), handler.handle(message, replies)]);
+    expect(speakSalute).toHaveBeenCalledTimes(1);
+    expect(replies.mock.calls.filter(([reply]) => reply.type === 'response').map(([reply]) => reply.result))
+      .toEqual([{ delivery: 'accepted' }, { delivery: 'accepted' }]);
+  });
   it('подтверждает команду до озвучки и возвращает станцию', async () => {
     const events: string[] = [];
     const handler = new VoiceCommandHandler({

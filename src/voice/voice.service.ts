@@ -1,6 +1,6 @@
 import { config } from '../config';
 import { say } from './glagol';
-import { exactStation, resolveStation, Station, stations, withStationMetadata } from './stations';
+import { exactStation, providerEnabled, resolveStation, resolveVoiceTarget, Station, stationProvider, stations, VoiceProvider, withStationMetadata } from './stations';
 import { BridgeCallError } from '../bridge/server';
 import { BridgeStation } from '../bridge/protocol';
 
@@ -8,6 +8,31 @@ interface VoiceBridge {
   hasCapability(capability: string): boolean;
   stations(capability?: string): BridgeStation[];
   call(method: string, params: unknown, options?: { clientId: string }): Promise<unknown>;
+}
+
+export interface VoiceDelivery {
+  ok: boolean;
+  detail: string;
+  provider?: VoiceProvider;
+  deviceId?: string;
+  outcomeUnknown?: boolean;
+}
+
+export interface SaluteVoice {
+  stations(): Promise<Station[]>;
+  speak(station: Station, text: string, isCurrent?: () => boolean): Promise<VoiceDelivery>;
+  canAnswer?: boolean;
+}
+
+export async function describeStations(voice: Pick<VoiceService, 'stations'>) {
+  const list = await voice.stations();
+  const main = config.voice.station.trim().toLowerCase();
+  const preferred = list.find((station) => station.deviceId.toLowerCase() === main)
+    ?? list.find((station) => station.label.toLowerCase() === main)
+    ?? (/^\d+$/.test(main) ? list[Number(main) - 1] : undefined);
+  return list.map((station) => ({
+    ...station, provider: stationProvider(station), preferred: station.deviceId === preferred?.deviceId,
+  }));
 }
 
 /**
@@ -18,13 +43,22 @@ interface VoiceBridge {
  * этот — нет: сессия спрашивает, колонка проговаривает, ответ уходит голосом.
  */
 export class VoiceService {
-  constructor(private readonly bridge?: VoiceBridge) {}
+  constructor(private readonly bridge?: VoiceBridge, private readonly salute?: SaluteVoice) {}
 
   isAvailable(): boolean {
-    return Boolean(config.voice.aliceSecret && (config.voice.yandexToken || this.bridge?.hasCapability('voice')));
+    return Boolean(this.salute?.canAnswer
+      || (providerEnabled('alice') && config.voice.aliceSecret && (config.voice.yandexToken || this.bridge?.hasCapability('voice'))));
   }
 
   async stations(): Promise<Station[]> {
+    const [alice, salute] = await Promise.all([
+      providerEnabled('alice') ? this.aliceStations() : [],
+      providerEnabled('salute') && this.salute ? this.salute.stations().catch(() => []) : [],
+    ]);
+    return [...alice, ...withStationMetadata(salute)];
+  }
+
+  private async aliceStations(): Promise<Station[]> {
     const remote = this.bridgeStations();
     if (!remote.length) return stations();
     const byId = new Map<string, Station>();
@@ -84,8 +118,45 @@ export class VoiceService {
    * Проговорить текст на колонке. Ошибку не пробрасываем: вопрос остаётся в
    * очереди, его всегда можно перечитать голосом («что там»).
    */
-  async speak(text: string, target?: string | null, strict = false): Promise<{ ok: boolean; detail: string }> {
+  async speak(text: string, target?: string | null, strict = false, provider?: VoiceProvider,
+    isCurrent?: () => boolean, question = false): Promise<VoiceDelivery> {
     const cleaned = clean(text);
+    if (isCurrent && !isCurrent()) return { ok: false, detail: 'Вопрос закрыт' };
+    const configured = config.voice.station.trim();
+    const wanted = target?.trim() || configured;
+    if (this.salute || provider === 'salute' || wanted.startsWith('salute:') || target?.trim().toLowerCase() === 'салют') {
+      try {
+        const list = await this.stations();
+        const station = strict
+          ? list.find((item) => item.deviceId === target && (!provider || stationProvider(item) === provider))
+          : resolveVoiceTarget(list, target, configured, provider);
+        if (!station) return { ok: false, detail: 'Выбранная колонка недоступна' };
+        if (isCurrent && !isCurrent()) return { ok: false, detail: 'Вопрос закрыт' };
+        if (stationProvider(station) === 'salute' && this.salute) {
+          const hint = ' Чтобы ответить, скажите: «Салют, открой Ответь агенту».';
+          const phrase = question ? truncateForSpeech(cleaned, 900 - hint.length) + hint : cleaned;
+          const delivery = await (isCurrent
+            ? this.salute.speak(station, phrase, isCurrent)
+            : this.salute.speak(station, cleaned));
+          return { ...delivery, provider: 'salute', deviceId: station.deviceId };
+        }
+        return this.speakAlice(cleaned, station.deviceId, strict, isCurrent);
+      } catch (error) {
+        return { ok: false, detail: (error as Error).message };
+      }
+    }
+    if (!providerEnabled('alice')) return { ok: false, detail: 'Алиса не подключена' };
+    if (!strict && /^\d+$/.test(wanted)) {
+      const list = await this.stations();
+      const station = list[Number(wanted) - 1];
+      if (!station) return { ok: false, detail: 'Колонка с таким номером недоступна' };
+      return this.speakAlice(cleaned, station.deviceId, strict, isCurrent);
+    }
+    return this.speakAlice(cleaned, target, strict, isCurrent);
+  }
+
+  private async speakAlice(cleaned: string, target?: string | null, strict = false,
+    isCurrent: () => boolean = () => true): Promise<VoiceDelivery> {
     let selector = target?.trim() || config.voice.station.trim() || null;
     if (strict && !selector) return { ok: false, detail: 'Колонка не выбрана' };
     if (this.bridge?.hasCapability('voice')) {
@@ -99,6 +170,7 @@ export class VoiceService {
       }
       selector = match?.deviceId ?? selector;
       try {
+        if (!isCurrent()) return { ok: false, detail: 'Озвучка отменена' };
         if (strict && !match) throw new Error('Выбранная колонка не найдена в голосовом мосте');
         const result = await this.bridge.call(strict ? 'voice.say_exact' : 'voice.say', {
           text: cleaned,
@@ -121,6 +193,7 @@ export class VoiceService {
     try {
       const station = strict ? (await stations()).find((item) => item.deviceId === selector) : await resolveStation(selector);
       if (!station) return { ok: false, detail: 'Выбранная колонка недоступна' };
+      if (!isCurrent()) return { ok: false, detail: 'Озвучка отменена' };
       await say(station, cleaned);
       return { ok: true, detail: station.label };
     } catch (error) {

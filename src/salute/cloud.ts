@@ -1,0 +1,267 @@
+import { createHash } from 'node:crypto';
+import { checkCurrent, HttpRequest, object, SaluteHttpError, SaluteJson, SaluteSendError, string } from './http';
+
+const SCENARIOS = '/scenario/v2/scenario';
+const IMAGE = 'https://img.iot.sberdevices.ru/p/q100/e7/a4/e715a4ce20e06797be5743f2f489e5441630170f214118d86297a6ac818d018a';
+const TTS_NAME = 'Human4AI';
+const PAGE_SIZE = 100;
+
+export interface SaluteSpeaker {
+  id: string;
+  name: string;
+  homeId: string;
+  homeName?: string;
+  roomId?: string;
+  roomName?: string;
+}
+
+interface InventorySpeaker {
+  speaker: SaluteSpeaker;
+  serial?: string;
+}
+
+export interface SaluteVoiceEvent {
+  eventId: string;
+  occurredAt: number;
+  homeId: string;
+  accountId: string;
+  scenarioId: string;
+  triggerType: 'PHRASES';
+}
+
+export interface SaluteVoiceScenario {
+  scenarioId: string;
+  accountId?: string;
+}
+
+export type Gateway = (path: string, request?: HttpRequest) => Promise<unknown>;
+
+function unwrap(value: unknown): unknown {
+  return object(value).result ?? value;
+}
+
+function list(value: unknown, key: string): SaluteJson[] {
+  const payload = unwrap(value);
+  const result = Array.isArray(payload) ? payload : object(payload)[key];
+  if (!Array.isArray(result)) throw new Error('Салют вернул некорректный список');
+  return result.map(object);
+}
+
+function isSpeaker(device: SaluteJson): boolean {
+  return Array.isArray(device.full_categories) && device.full_categories[0]?.slug === 'sber_speaker';
+}
+
+function scenarioBody(homeId: string, name: string, description: string, phrase: string, tasks: SaluteJson[]): SaluteJson {
+  return {
+    name,
+    home_id: homeId,
+    description,
+    timezone: 'Europe/Moscow',
+    is_active: true,
+    image: IMAGE,
+    steps: [{
+      tasks,
+      condition: {
+        type: 'CONDITIONS',
+        nested_conditions_data: { relation: 'OR', conditions: [{ type: 'PHRASES', phrases_data: { phrases: [phrase] } }] },
+      },
+    }],
+  };
+}
+
+function jsonRequest(method: 'POST' | 'PUT', value: SaluteJson): HttpRequest {
+  return { method, body: JSON.stringify(value), headers: { 'Content-Type': 'application/json' } };
+}
+
+function scenarioKey(...values: string[]): string {
+  return createHash('sha256').update(JSON.stringify(values)).digest('hex').slice(0, 24);
+}
+
+function identifyVoiceScenario(value: SaluteJson): SaluteVoiceScenario {
+  const scenarioId = string(value.id);
+  if (!scenarioId) throw new Error('Салют не вернул идентификатор сценария');
+  return { scenarioId, accountId: string(value.account_id) };
+}
+
+function voiceEvent(event: SaluteJson, homeId: string): SaluteVoiceEvent[] {
+  const reason = object(object(event.data).start_scenario_reason);
+  if (event.object_type !== 'SCENARIO' || event.type !== 'SUCCESS' || reason.type !== 'PHRASES' ||
+      (event.home_id && event.home_id !== homeId)) return [];
+  const eventId = string(event.id);
+  const accountId = string(event.account_id);
+  const scenarioId = string(event.object_id);
+  const timestamp = string(event.event_time);
+  const occurredAt = timestamp && /(?:Z|[+-]\d{2}:\d{2})$/.test(timestamp) ? Date.parse(timestamp) : NaN;
+  if (!eventId || !accountId || !scenarioId || !Number.isFinite(occurredAt)) return [];
+  return [{ eventId, accountId, scenarioId, homeId, occurredAt, triggerType: 'PHRASES' }];
+}
+
+export class SaluteCloud {
+  private readonly queue = new Map<string, Promise<unknown>>();
+  private readonly ttsScenarios = new Map<string, string>();
+  private inventory?: Promise<InventorySpeaker[]>;
+
+  constructor(private readonly gateway: Gateway, private readonly namespace = 'human4ai') {}
+
+  private async pages(path: string, key: string): Promise<SaluteJson[]> {
+    const rows: SaluteJson[] = [];
+    for (let offset = 0; offset < 1000; offset += PAGE_SIZE) {
+      const page = list(await this.gateway(`${path}?pagination.offset=${offset}&pagination.limit=${PAGE_SIZE}`), key);
+      rows.push(...page);
+      if (page.length < PAGE_SIZE) return rows;
+    }
+    throw new Error('Салют вернул слишком большой список устройств или групп');
+  }
+
+  private listInventory(): Promise<InventorySpeaker[]> {
+    if (!this.inventory) {
+      this.inventory = this.loadInventory().finally(() => { this.inventory = undefined; });
+    }
+    return this.inventory;
+  }
+
+  private async loadInventory(): Promise<InventorySpeaker[]> {
+    const [devices, groups] = await Promise.all([this.pages('/devices', 'devices'), this.pages('/device_groups', 'groups')]);
+    const byId = new Map(groups.map(group => [group.id, group]));
+    return devices.flatMap(device => {
+      const id = string(device.id);
+      const name = string(device.name) ?? string(object(device.name).name);
+      if (!id || !name || !isSpeaker(device) || !Array.isArray(device.group_ids)) return [];
+      const group = byId.get(device.group_ids[0]);
+      const room = group?.group_type === 'ROOM' ? group : undefined;
+      const home = room ? byId.get(room.parent_id) : group;
+      const homeId = string(home?.id);
+      if (!homeId || home?.group_type !== 'HOME') return [];
+      const speaker: SaluteSpeaker = { id, name, homeId, homeName: string(home.name) };
+      if (room) {
+        speaker.roomId = string(room.id);
+        speaker.roomName = string(room.name);
+      }
+      return [{ speaker, serial: string(device.serial_number) ?? string(device.external_id) }];
+    });
+  }
+
+  async speakers(): Promise<SaluteSpeaker[]> {
+    return (await this.listInventory()).map(item => item.speaker);
+  }
+
+  async speakerIdentity(id: string): Promise<InventorySpeaker | undefined> {
+    const matches = (await this.listInventory()).filter(item => item.speaker.id === id);
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  async listVoiceEvents(homeId: string): Promise<SaluteVoiceEvent[]> {
+    const query = new URLSearchParams({ home_id: homeId, 'pagination.offset': '0', 'pagination.limit': '100' });
+    return list(await this.gateway(`/scenario/v2/event?${query}`), 'events').flatMap(event => voiceEvent(event, homeId));
+  }
+
+  async provisionVoiceScenario(homeId: string, name: string, phrase: string): Promise<SaluteVoiceScenario> {
+    if (!homeId || !name.trim() || !/^[а-яё]+(?: +[а-яё]+)*$/iu.test(phrase) || phrase.length > 100) {
+      throw new Error('Некорректная фраза сценария Салюта');
+    }
+    const marker = `human4ai:answer:${scenarioKey(homeId, phrase)}`;
+    return this.serialized(marker, async () => {
+      const existing = await this.findScenario(homeId, marker);
+      if (existing) {
+        if (!this.isExactVoiceScenario(existing, phrase)) throw new Error('Настроенный сценарий ответа Салюта изменён');
+        return identifyVoiceScenario(existing);
+      }
+      const body = scenarioBody(homeId, name, marker, phrase, []);
+      return identifyVoiceScenario(object(unwrap(await this.gateway(SCENARIOS, jsonRequest('POST', body)))));
+    });
+  }
+
+  private isExactVoiceScenario(scenario: SaluteJson, phrase: string): boolean {
+    if (scenario.is_active !== true || !Array.isArray(scenario.steps) || scenario.steps.length !== 1) return false;
+    const step = object(scenario.steps[0]);
+    if (step.tasks != null && (!Array.isArray(step.tasks) || step.tasks.length !== 0)) return false;
+    const condition = object(step.condition);
+    const nested = object(condition.nested_conditions_data).conditions;
+    const leaf = Array.isArray(nested) && nested.length === 1 ? object(nested[0]) : condition;
+    const phrases = object(leaf.phrases_data).phrases;
+    return leaf.type === 'PHRASES' && Array.isArray(phrases) && phrases.length === 1 && phrases[0] === phrase;
+  }
+
+  private async findScenario(homeId: string, marker: string): Promise<SaluteJson | undefined> {
+    const scenarios = list(await this.gateway(SCENARIOS), 'scenarios');
+    const matches = scenarios.filter(item => item.home_id === homeId && item.description === marker);
+    if (matches.length > 1) throw new Error('В Салюте найдено несколько совпадающих сценариев Human4AI');
+    return matches[0];
+  }
+
+  private async serialized<T>(key: string, action: () => Promise<T>): Promise<T> {
+    const previous = this.queue.get(key);
+    const current = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(action);
+    this.queue.set(key, current);
+    try {
+      return await current;
+    } finally {
+      if (this.queue.get(key) === current) this.queue.delete(key);
+    }
+  }
+
+  async speak(id: string, text: string, isCurrent?: () => boolean): Promise<void> {
+    let dispatched = false;
+    try {
+      checkCurrent(isCurrent);
+      validateSpeech(text);
+      const receiver = await this.speakerIdentity(id);
+      if (!receiver) throw new SaluteSendError('not_sent', 'Колонка Салюта недоступна');
+      const { homeId } = receiver.speaker;
+      await this.serialized(homeId, async () => {
+        checkCurrent(isCurrent);
+        const key = scenarioKey(this.namespace, homeId);
+        const marker = `human4ai:tts:${key}`;
+        // The provider requires a Cyrillic phrase condition for a saved scenario.
+        const guard = `служебный вызов ${Array.from(key, digit => 'бвгджзклмнпрстфх'[parseInt(digit, 16)]).join('')}`;
+        const task = { type: 'PRONOUNCE_COMMAND', pronounce_data: { device_ids: [id], phrase: text } };
+        const getScenarioId = async () => {
+          const cached = this.ttsScenarios.get(homeId);
+          if (cached) return cached;
+          const existing = await this.findScenario(homeId, marker);
+          const initial = scenarioBody(homeId, TTS_NAME, marker, guard, []);
+          const saved = existing ?? object(unwrap(await this.gateway(SCENARIOS, jsonRequest('POST', initial))));
+          const { scenarioId } = identifyVoiceScenario(saved);
+          this.ttsScenarios.set(homeId, scenarioId);
+          return scenarioId;
+        };
+        const update = async (scenarioId: string) => {
+          checkCurrent(isCurrent);
+          await this.gateway(`${SCENARIOS}/${encodeURIComponent(scenarioId)}`,
+            jsonRequest('PUT', scenarioBody(homeId, TTS_NAME, marker, guard, [task])));
+        };
+        let scenarioId = await getScenarioId();
+        try {
+          await update(scenarioId);
+        } catch (error) {
+          if (!(error instanceof SaluteHttpError) || error.status !== 404) throw error;
+          this.ttsScenarios.delete(homeId);
+          scenarioId = await getScenarioId();
+          await update(scenarioId);
+        }
+        checkCurrent(isCurrent);
+        const request = jsonRequest('POST', { is_active: true });
+        request.beforeSend = () => {
+          checkCurrent(isCurrent);
+          dispatched = true;
+        };
+        // A gateway error without a known preflight failure may mean the run arrived.
+        await this.gateway(`${SCENARIOS}/${encodeURIComponent(scenarioId)}/run`, request)
+          .catch(error => {
+            if (!(error instanceof SaluteSendError)) dispatched = true;
+            throw error;
+          });
+      });
+    } catch (error) {
+      if (error instanceof SaluteSendError) throw error;
+      throw new SaluteSendError(dispatched ? 'unknown' : 'not_sent',
+        dispatched ? 'Салют не подтвердил запуск озвучивания' : 'Не удалось подготовить облачное озвучивание Салюта');
+    }
+  }
+}
+
+export function validateSpeech(text: string): void {
+  if (typeof text !== 'string' || !text.trim() || Array.from(text).length > 1000 || /[\uD800-\uDFFF]/u.test(text)) {
+    throw new SaluteSendError('not_sent', 'Фраза для озвучивания Салютом должна содержать от 1 до 1000 символов');
+  }
+}

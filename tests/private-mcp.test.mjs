@@ -14,7 +14,7 @@ const server = fileURLToPath(new URL('../plugins/human4ai-control/scripts/privat
 const services = {
   '/mcp': {
     key: 'human4ai',
-    names: ['ask_user', 'wait_answer', 'cancel_ask', 'alice_say', 'wait_ci', 'queue_status'],
+    names: ['ask_user', 'wait_answer', 'cancel_ask', 'alice_say', 'salute_say', 'voice_say', 'wait_ci', 'queue_status'],
   },
   '/mcp/smart-home': {
     key: 'smart-home',
@@ -249,12 +249,12 @@ async function openMcp(t, { mode = 'all', catalogs = {}, intercept, mockClock = 
 const byName = (a, b) => a.name.localeCompare(b.name);
 const longWait = { url: 'https://gitlab.example/group/repo/-/jobs/123', timeout_seconds: 600 };
 
-test('all exposes the 18 upstream tools with their schemas and routes every call to its service', { timeout: 5000 }, async (t) => {
+test('all exposes upstream tools with their schemas and routes every call to its service', { timeout: 5000 }, async (t) => {
   const mcp = await openMcp(t);
   await mcp.initialize();
   const listing = await mcp.request('tools/list');
   const expected = Object.values(services).flatMap(({ names }) => names.map(tool));
-  assert.equal(listing.result?.tools.length, 18);
+  assert.equal(listing.result?.tools.length, expected.length);
   assert.deepEqual(listing.result.tools.sort(byName), expected.sort(byName));
   assert.deepEqual(new Set(mcp.requests.filter(({ request }) => request.method === 'tools/list').map(({ url }) => new URL(url).pathname)), new Set(Object.keys(services)));
   for (const [pathname, { names }] of Object.entries(services)) {
@@ -267,12 +267,12 @@ test('all exposes the 18 upstream tools with their schemas and routes every call
   }
 });
 
-test('all discovers all 18 tools and calls each endpoint using only the dedicated owner key', { timeout: 5000 }, async (t) => {
+test('all discovers all tools and calls each endpoint using only the dedicated owner key', { timeout: 5000 }, async (t) => {
   const ownerToken = 'a1'.repeat(32);
   const mcp = await openMcp(t, { ownerToken });
   await mcp.initialize();
   const { result: catalog } = await mcp.request('tools/list');
-  assert.equal(catalog.tools.length, 18);
+  assert.equal(catalog.tools.length, Object.values(services).flatMap(({ names }) => names).length);
   for (const [path, { names }] of Object.entries(services)) {
     const { result } = await mcp.request('tools/call', { name: names[0], arguments: {} });
     assert.equal(result.structuredContent.source, path);

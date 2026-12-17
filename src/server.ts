@@ -14,7 +14,9 @@ import { createGitLabWebhookRouter, GitLabWaitService, GitLabWaiter } from './gi
 import { GitHubWaitService } from './github';
 import { ProgressNotifications } from './voice/progress';
 import { sendVoiceNotice } from './voice/notice';
-import { VoiceService } from './voice/voice.service';
+import { describeStations, VoiceService } from './voice/voice.service';
+import { providerEnabled, voiceProvider } from './voice/stations';
+import { createSaluteSkillRouter } from './salute/skill';
 
 declare module 'express-serve-static-core' {
   interface Request {
@@ -37,6 +39,7 @@ export function createServer(
     ...config.bridge.tokens.keys(),
     config.voice.aliceSecret,
     config.voice.yandexToken,
+    env.SALUTE_SKILL_SECRET,
     config.gitlab.webhookToken,
     env.SMART_HOME_MCP_TOKEN,
     env.SMART_HOME_YANDEX_CLIENT_SECRET,
@@ -75,10 +78,24 @@ export function createServer(
     // У старых установок могут отсутствовать комнаты.
   }
   if (smartHomeOptions?.clientId) smartHome?.ensureProgressSwitch(primaryRoom);
-  const progress = new ProgressNotifications(store.db, voice, () => smartHome?.progressEnabled() ?? false, {
+  const progress = new ProgressNotifications(store.db, voice, () => smartHome?.progressEnabled() ?? env.VOICE_PROGRESS_ENABLED === '1', {
     station: config.voice.station, level: env.VOICE_PROGRESS_LEVEL, interval: env.VOICE_PROGRESS_INTERVAL_MINUTES,
   });
   if (smartHomeOptions) app.use(createSmartHomeRouter(smartHomeOptions, { db: store.db, ownerMcpToken }));
+
+  if (providerEnabled('salute') && env.SALUTE_SKILL_SECRET && env.SALUTE_SKILL_PROJECT_ID) {
+    const enrollment = env.SALUTE_SKILL_ENROLLMENT_CODE ? {
+      code: env.SALUTE_SKILL_ENROLLMENT_CODE,
+      expiresAt: Number(env.SALUTE_SKILL_ENROLLMENT_EXPIRES_AT),
+    } : undefined;
+    app.use('/salute/skill', express.json({ limit: '64kb' }));
+    app.use(createSaluteSkillRouter(asks, {
+      secret: env.SALUTE_SKILL_SECRET,
+      projectId: env.SALUTE_SKILL_PROJECT_ID,
+      allowedUsers: (env.SALUTE_SKILL_ALLOWED_USERS ?? '').split(',').map((id) => id.trim()).filter(Boolean),
+      enrollment,
+    }, store.db));
+  }
 
   // Картинки капчи в base64 — стандартного лимита в 100kb не хватает.
   app.use(express.json({ limit: '10mb' }));
@@ -133,7 +150,7 @@ export function createServer(
   // Голосовая половина: вебхук навыка Алисы (свой секрет в пути) и MCP для
   // сессий Claude Code (свой Bearer-токен). Оба входа сознательно живут вне
   // /api/*: у них другая авторизация, x-token тут не при чём.
-  app.use(createAliceRouter(asks));
+  if (providerEnabled('alice')) app.use(createAliceRouter(asks));
   if (gitlab instanceof GitLabWaitService) {
     app.use(createGitLabWebhookRouter(gitlab));
   }
@@ -142,21 +159,24 @@ export function createServer(
 
   /** Колонки, которые видно из домашней локалки — для диагностики. */
   app.get('/api/voice/stations', authenticate, async (_req, res) => {
-    const stations = (await voice.stations()).map((station) => ({
-      ...station,
-      ...(station.room && station.deviceId === config.voice.station.trim() ? { preferred: true } : {}),
-    }));
+    const stations = await describeStations(voice);
     res.json({ stations });
   });
 
   /** Проверка озвучки: произнести фразу на колонке. */
   app.post('/api/voice/say', authenticate, async (req: Request, res: Response) => {
-    const { text, station, also_telegram: alsoTelegram } = req.body ?? {};
+    const { text, station, also_telegram: alsoTelegram, provider } = req.body ?? {};
+    if (provider !== undefined && !voiceProvider(provider)) {
+      res.status(400).json({ error: 'provider: alice | salute' });
+      return;
+    }
     const result = await sendVoiceNotice(
       voice,
       typeof text === 'string' && text.trim() ? text : 'Проверка связи',
       typeof station === 'string' ? station : null,
       typeof alsoTelegram === 'boolean' ? alsoTelegram : undefined,
+      false,
+      voiceProvider(provider),
     );
     res.json(result);
   });

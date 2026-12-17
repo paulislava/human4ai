@@ -1,0 +1,12 @@
+# Включать только для Салюта вместе с docker-compose.yml.
+# Каталог содержит обновляемые токены; сам файл не монтировать отдельно.
+services:
+  human4ai:
+    environment:
+      SALUTE_TOKEN_FILE: /run/human4ai-salute/tokens.json
+    volumes:
+      - type: bind
+        source: ${SALUTE_TOKEN_DIR:?Укажите абсолютный путь к каталогу токенов Салюта}
+        target: /run/human4ai-salute
+        bind:
+          create_host_path: false

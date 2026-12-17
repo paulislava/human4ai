@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 TOKEN_NAME = "VOICE_CLIENT_TOKENS"
 CONFIG_KEYS = (
     "HUMAN4AI_URL", "HUMAN4AI_VOICE_CLIENT_TOKEN", "HUMAN4AI_CLIENT_ID",
-    "VOICE_YANDEX_TOKEN", "VOICE_STATION", "VOICE_STATION_NAMES", "VOICE_STATION_ROOMS", "VOICE_STATIONS",
+    "VOICE_YANDEX_TOKEN", "VOICE_PROVIDERS", "VOICE_STATION", "VOICE_STATION_NAMES", "VOICE_STATION_ROOMS", "VOICE_STATIONS",
 )
 
 
@@ -118,7 +118,9 @@ def prepare(server, output, endpoint, name, same_host=False):
         original = server.read_text(encoding="utf-8")
         values = parse_env(original)
         yandex = values.get("VOICE_YANDEX_TOKEN")
-        if not yandex:
+        selected = values.get("VOICE_PROVIDERS", "alice").split(",")
+        salute_enabled = "salute" in selected
+        if "alice" in selected and not yandex:
             raise ValueError("Для голосового моста нужен сохранённый токен Яндекса")
 
         entries = [entry.strip() for entry in values.get(TOKEN_NAME, "").split(",") if entry.strip()]
@@ -134,12 +136,16 @@ def prepare(server, output, endpoint, name, same_host=False):
             "HUMAN4AI_URL": endpoint,
             "HUMAN4AI_VOICE_CLIENT_TOKEN": token,
             "HUMAN4AI_CLIENT_ID": name,
-            "VOICE_YANDEX_TOKEN": yandex,
         }
+        if yandex and "alice" in selected:
+            config["VOICE_YANDEX_TOKEN"] = yandex
+        if "VOICE_PROVIDERS" in values:
+            config["VOICE_PROVIDERS"] = values["VOICE_PROVIDERS"]
         for key in ("VOICE_STATION", "VOICE_STATION_NAMES", "VOICE_STATION_ROOMS", "VOICE_STATIONS"):
             if values.get(key) and (key != "VOICE_STATIONS" or same_host):
                 config[key] = values[key]
         encoded = serialize_env(config)
+        updated = original
         if not matches:
             entries.append(f"{token}:{name}")
             registration = f"{TOKEN_NAME}={','.join(entries)}"
@@ -148,6 +154,10 @@ def prepare(server, output, endpoint, name, same_host=False):
                 updated = matcher.sub(lambda _: registration, original)
             else:
                 updated = f"{original.rstrip(chr(10))}\n{registration}\n"
+        if salute_enabled and not values.get("SALUTE_BRIDGE_CLIENT_ID"):
+            updated = re.sub(r"(?m)^\s*SALUTE_BRIDGE_CLIENT_ID\s*=.*\n?", "", updated)
+            updated = updated.rstrip("\n") + f"\nSALUTE_BRIDGE_CLIENT_ID={name}\n"
+        if updated != original:
             atomic_write(server, updated)
         atomic_write(output, encoded)
 

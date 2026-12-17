@@ -30,6 +30,23 @@ test('два клиента используют один daemon; EOF и пер�
     try { expect((await c.request(4, 'initialize')).result).toBeDefined(); expect(JSON.parse(run(env, '--status').stdout).pid).not.toBe(first.pid); } finally { c.child.stdin.end(); }
   } finally { a.child.kill(); b.child.kill(); run(env, '--stop'); fs.rmSync(home, { recursive: true, force: true }); }
 });
+test('CLI использует подписанный однократный вызов той же локальной службы', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'human4ai-voice-cli-'));
+  const env = environment(home, await freePort());
+  try {
+    const invoked = spawnSync(process.execPath, [bin, '--call-tool', 'queue_status'], {
+      env, input: '{}', encoding: 'utf8', timeout: 12_000,
+    });
+    expect(invoked.status).toBe(0);
+    expect(JSON.parse(invoked.stdout).result.structuredContent).toEqual({
+      pending: [], stations: [], station_details: [],
+    });
+    expect(JSON.parse(run(env, '--status').stdout).pid).toBeGreaterThan(0);
+  } finally {
+    run(env, '--stop');
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
 test('чужой процесс на порту не запускает SQLite', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'human4ai-test-')); const headers = []; const server = http.createServer((req, res) => { headers.push(req.headers.authorization); res.end('foreign'); });
   await new Promise(r => server.listen(0, '127.0.0.1', r)); const env = environment(home, server.address().port); const c = client(env);

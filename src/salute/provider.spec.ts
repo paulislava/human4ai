@@ -1,0 +1,207 @@
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { EventEmitter } from 'node:events';
+import { SaluteAuth } from './oauth';
+import { Gateway, SaluteCloud } from './cloud';
+import { LocalSocket, SaluteLocalCommand, speakSaluteLocal } from './local';
+
+const devices = [
+  { id: 'speaker-a', name: { name: 'СберБум' }, group_ids: ['room-a'], full_categories: [{ slug: 'sber_speaker' }] },
+  { id: 'speaker-b', name: 'СберБум Мини', group_ids: ['home-a'], full_categories: [{ slug: 'sber_speaker' }] },
+  { id: 'speaker-c', name: 'СберБум Сателлит', group_ids: ['home-b'], full_categories: [{ slug: 'sber_speaker' }] },
+  { id: 'lamp-a', name: 'Лампа', group_ids: ['room-a'], full_categories: [{ slug: 'light' }] },
+];
+const groups = [
+  { id: 'room-a', name: 'Гостиная', group_type: 'ROOM', parent_id: 'home-a' },
+  { id: 'home-a', name: 'Квартира', group_type: 'HOME' },
+  { id: 'home-b', name: 'Дом', group_type: 'HOME' },
+];
+
+function fakeGateway() {
+  const changes: Array<[string, string]> = [];
+  let lastText = '';
+  const gateway = jest.fn<ReturnType<Gateway>, Parameters<Gateway>>(async (path, options) => {
+    if (path.startsWith('/devices?')) return { result: devices };
+    if (path.startsWith('/device_groups?')) return { result: groups };
+    if (path === '/scenario/v2/scenario' && !options?.method) return { result: [] };
+    if (options?.method === 'POST' && path === '/scenario/v2/scenario') return { result: { id: 'scenario-a' } };
+    if (options?.method === 'PUT') {
+      lastText = JSON.parse(options.body!).steps[0].tasks[0].pronounce_data.phrase;
+      changes.push(['update', lastText]);
+      await new Promise(resolve => setImmediate(resolve));
+    } else if (path.endsWith('/run')) {
+      changes.push(['run', lastText]);
+    }
+  });
+  return { gateway, changes };
+}
+
+describe('Salute transports', () => {
+  it('serializes a single OAuth refresh across local/cloud callers and persists the rotated credential privately', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'salute-test-'));
+    const file = join(dir, 'token.json');
+    try {
+      await writeFile(file, JSON.stringify({ accessToken: 'old', refreshToken: 'refresh-old', expiresAt: 0 }), { mode: 0o600 });
+      const calls: string[] = [];
+      const auth = new SaluteAuth(file, async (_url, request) => {
+        const bearer = request?.headers?.Authorization;
+        if (bearer) {
+          calls.push(bearer);
+          return { access_token: 'gateway-new', expires_in: 3600 };
+        }
+        expect(new URLSearchParams(request?.body).get('refresh_token')).toBe('refresh-old');
+        expect(request?.headers?.RqUID).toMatch(/^[0-9a-f-]{36}$/);
+        calls.push('refresh');
+        await new Promise(resolve => setImmediate(resolve));
+        return { access_token: 'access-new', refresh_token: 'refresh-new', expires_in: 3600 };
+      });
+      await expect(Promise.all([auth.access(), auth.gateway(), auth.access()])).resolves.toEqual([
+        'access-new', 'gateway-new', 'access-new',
+      ]);
+      expect(calls).toEqual(['refresh', 'Bearer access-new']);
+      expect(JSON.parse(await readFile(file, 'utf8')).refreshToken).toBe('refresh-new');
+      expect((await stat(file)).mode & 0o777).toBe(0o600);
+    } finally {
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it('stops using a cached cloud token after reauthorization replaces the credential file', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'salute-reauth-'));
+    const file = join(dir, 'token.json');
+    const save = (name: string) => writeFile(file, JSON.stringify({
+      accessToken: name, refreshToken: `refresh-${name}`, expiresAt: Date.now() + 600_000,
+    }), { mode: 0o600 });
+    try {
+      await save('first');
+      const auth = new SaluteAuth(file, async (_url, request) => ({
+        access_token: request?.headers?.Authorization, expires_in: 3600,
+      }));
+      await expect(auth.gateway()).resolves.toBe('Bearer first');
+      await save('second');
+      await expect(auth.gateway()).resolves.toBe('Bearer second');
+    } finally {
+      await rm(dir, { force: true, recursive: true });
+    }
+  });
+
+  it('lists only speakers, with exact home and room across multiple homes', async () => {
+    const { gateway } = fakeGateway();
+    await expect(new SaluteCloud(gateway).speakers()).resolves.toEqual([
+      { id: 'speaker-a', name: 'СберБум', homeId: 'home-a', homeName: 'Квартира', roomId: 'room-a', roomName: 'Гостиная' },
+      { id: 'speaker-b', name: 'СберБум Мини', homeId: 'home-a', homeName: 'Квартира' },
+      { id: 'speaker-c', name: 'СберБум Сателлит', homeId: 'home-b', homeName: 'Дом' },
+    ]);
+  });
+
+  it('runs each TTS with its own text and suppresses obsolete runs', async () => {
+    const { gateway, changes } = fakeGateway();
+    const cloud = new SaluteCloud(gateway);
+    await Promise.all([cloud.speak('speaker-a', 'Один'), cloud.speak('speaker-b', 'Два')]);
+    await expect(cloud.speak('speaker-a', 'Три', () => false)).rejects.toMatchObject({ delivery: 'not_sent' });
+    expect(changes).toEqual([['update', 'Один'], ['run', 'Один'], ['update', 'Два'], ['run', 'Два']]);
+    const update = gateway.mock.calls.find(([, req]) => req?.method === 'PUT')?.[1];
+    expect(JSON.parse(update!.body!).steps[0].tasks[0].pronounce_data.device_ids).toEqual(['speaker-a']);
+  });
+
+  it('provisions an exact phrase-only scenario and accepts only verified voice events from its home', async () => {
+    const voice = {
+      id: 'event-a', account_id: 'account-a', object_type: 'SCENARIO', object_id: 'scenario-a', type: 'SUCCESS',
+      event_time: '2026-12-17T07:51:56.123456Z', data: { start_scenario_reason: { type: 'PHRASES' } },
+    };
+    const gateway = jest.fn<ReturnType<Gateway>, Parameters<Gateway>>(async (path, request) => {
+      if (path.startsWith('/scenario/v2/event?')) {
+        expect(new URLSearchParams(path.split('?')[1]).get('home_id')).toBe('home-a');
+        return { events: [
+          voice,
+          { ...voice, id: 'event-b', data: { start_scenario_reason: { type: 'TIME' } } },
+          { ...voice, id: 'event-c', home_id: 'home-b' },
+          { ...voice, id: 'event-d', type: 'FAILURE' },
+          { ...voice, id: 'event-e', account_id: null },
+        ] };
+      }
+      if (path === '/scenario/v2/scenario' && request?.method === 'POST') {
+        expect(JSON.parse(request.body!)).toMatchObject({
+          home_id: 'home-a', steps: [{ tasks: [], condition: {
+            nested_conditions_data: { conditions: [{ type: 'PHRASES', phrases_data: { phrases: ['Ответь да'] } }] },
+          } }],
+        });
+        return { result: { id: 'scenario-a', account_id: 'account-a' } };
+      }
+      return { result: [] };
+    });
+    const cloud = new SaluteCloud(gateway);
+    await expect(cloud.provisionVoiceScenario('home-a', 'Human4AI Да', 'Ответь да')).resolves.toEqual({
+      scenarioId: 'scenario-a', accountId: 'account-a',
+    });
+    await expect(cloud.listVoiceEvents('home-a')).resolves.toEqual([{
+      eventId: 'event-a', accountId: 'account-a', homeId: 'home-a',
+      scenarioId: 'scenario-a', occurredAt: Date.parse(voice.event_time), triggerType: 'PHRASES',
+    }]);
+  });
+
+  it('never retries after an ambiguous cloud run', async () => {
+    const { gateway } = fakeGateway();
+    const cloud = new SaluteCloud((path, options) => {
+      if (path.endsWith('/run')) {
+        gateway.mock.calls.push([path, options]);
+        return Promise.reject(new Error('Connection lost'));
+      }
+      return gateway(path, options);
+    });
+    await expect(cloud.speak('speaker-a', 'Привет')).rejects.toMatchObject({ delivery: 'unknown' });
+    expect(gateway.mock.calls.filter(([path]) => path.endsWith('/run'))).toHaveLength(1);
+  });
+
+  it('classifies failed device trust before any native write', async () => {
+    const deps = {
+      resolve: jest.fn(async () => '192.168.1.42'),
+      connect: jest.fn(async () => { throw new Error('private fixture'); }),
+    };
+    await expect(speakSaluteLocal(command, 'Привет', undefined, deps)).rejects.toMatchObject({ delivery: 'not_sent' });
+    expect(deps.connect).toHaveBeenCalledWith('192.168.1.42', 'fixture-certificate');
+  });
+
+  it('sends native text and succeeds only on a correlated binary ACK', async () => {
+    const socket = new EventEmitter() as LocalSocket;
+    socket.terminate = jest.fn();
+    socket.send = jest.fn((data, done) => {
+      // Envelope starts with the version and a UUID-sized correlation field.
+      expect(data.subarray(0, 4)).toEqual(Buffer.from([8, 3, 18, 36]));
+      expect(data.includes(Buffer.from('Привет'))).toBe(true);
+      expect(data.includes(Buffer.from('fixture.jwt.signature'))).toBe(true);
+      expect(data.includes(Buffer.from([0xf2, 0x09]))).toBe(true); // AssistantTextToSpeech158
+      const ack = Buffer.concat([data.subarray(0, 40), Buffer.from([50, 0])]);
+      socket.emit('message', Buffer.concat([ack.subarray(0, 4), Buffer.alloc(36), ack.subarray(40)]), true);
+      socket.emit('message', ack, true);
+      done();
+    });
+    await expect(speakSaluteLocal(command, 'Привет', undefined, {
+      resolve: async () => '192.168.1.42',
+      connect: async () => socket,
+    })).resolves.toBeUndefined();
+    expect(socket.send).toHaveBeenCalledTimes(1);
+    expect(socket.terminate).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not classify a disconnect after a native write as safe to retry', async () => {
+    const socket = new EventEmitter() as LocalSocket;
+    socket.terminate = jest.fn();
+    socket.send = jest.fn(() => socket.emit('close'));
+    await expect(speakSaluteLocal(command, 'Привет', undefined, {
+      resolve: async () => '192.168.1.42',
+      connect: async () => socket,
+    })).rejects.toMatchObject({ delivery: 'unknown' });
+    expect(socket.send).toHaveBeenCalledTimes(1);
+  });
+});
+
+const command: SaluteLocalCommand = {
+  serial: 'serial',
+  product: 'STAND',
+  token: 'fixture.jwt.signature',
+  certificate: 'fixture-certificate',
+  sourceId: 'sberhome-audio_test',
+  expiresAt: Number.MAX_SAFE_INTEGER,
+};

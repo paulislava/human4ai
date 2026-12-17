@@ -40,7 +40,7 @@ async function smoke(bin) {
 
     const { tools } = await request(2, 'tools/list');
     const names = tools.map(tool => tool.name).sort();
-    assert.deepEqual(names, ['alice_say', 'ask_user', 'cancel_ask', 'notify_progress', 'queue_status', 'wait_answer', 'wait_ci']);
+    assert.deepEqual(names, ['alice_say', 'ask_user', 'cancel_ask', 'notify_progress', 'queue_status', 'salute_say', 'voice_say', 'wait_answer', 'wait_ci']);
     const status = await request(3, 'tools/call', { name: 'queue_status', arguments: {} });
     assert.notEqual(status.isError, true);
     console.log('npm MCP tools:', names.join(', '));
