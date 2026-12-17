@@ -162,6 +162,34 @@ it('привязывает владельца только после коман
   }
 });
 
+it('при первом запуске на колонке предлагает произнести код и принимает цифры словами', async () => {
+  const { db, app } = fixture({ ...baseOptions, allowedUsers: [], enrollment: {
+    code: '82001547', expiresAt: Date.now() + 60_000,
+  } });
+  try {
+    const start = await call(app, utterance(1, 'Ответь агенту', { newSession: true }));
+    expect(start.json.payload).toMatchObject({ finished: false, auto_listening: true });
+    expect(start.json.payload.pronounceText).toContain('восемь цифр');
+    const enrolled = await call(app, utterance(2, 'Привязать владельца восемь два ноль ноль один пять четыре семь'));
+    expect(enrolled.json.payload.pronounceText).toBe('Владелец привязан.');
+  } finally {
+    db.close();
+  }
+});
+
+it('передаёт свободный текст в первой адресной реплике без списка вариантов', async () => {
+  const { db, app, store, service } = fixture();
+  try {
+    const question = service.create({ client: 'agent', channel: 'voice', question: 'Что сделать?' });
+    const direct = utterance(1, 'Джой, ответь агенту оставь черновик и проверь сборку', { newSession: true });
+    const result = await call(app, direct);
+    expect(result.json.payload).toMatchObject({ finished: true, auto_listening: false });
+    expect(store.get(question.id)?.answer).toBe('оставь черновик и проверь сборку');
+  } finally {
+    db.close();
+  }
+});
+
 it('принимает вариант в прямом обращении к Джой и защищает следующий вопрос от повтора', async () => {
   const { db, app, store, service } = fixture();
   try {

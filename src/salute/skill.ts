@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { Router } from 'express';
 import type { AskStore, AskService } from '../asks';
-import { normalizeUtterance, voiceDialogue, VoiceDialogueState, voiceOption } from '../voice/dialogue';
+import { normalizeUtterance, voiceDialogue, VoiceDialogueState } from '../voice/dialogue';
 
 export interface SaluteSkillOptions {
   secret: string;
@@ -13,7 +13,19 @@ export interface SaluteSkillOptions {
 
 const DIALOGUE_TTL_MS = 10 * 60 * 1000;
 const INVOCATION = /^\s*(?:(?:салют|джой|сбер|афина)[\s,]+)?(?:(?:запусти|открой|включи)\s+(?:навык\s+)?)?ответь\s+агенту(?=[\s,.:!?…—–-]|$)[\s,.:!?…—–-]*/iu;
-const ENROLLMENT_PHRASE = /^привязать\s+владельца\s+([\d\s-]+)$/iu;
+const ENROLLMENT_PHRASE = /^привяз(?:ать|и)\s+владельца\s+(.+)$/iu;
+const DIGIT_WORDS = ['ноль', 'один', 'два', 'три', 'четыре', 'пять', 'шесть', 'семь', 'восемь', 'девять'];
+
+function enrollmentCode(utterance: string): string | undefined {
+  const code = ENROLLMENT_PHRASE.exec(utterance)?.[1];
+  if (!code) return;
+  const digits = code.toLowerCase().split(/[\s,-]+/).map((part) => {
+    if (/^\d+$/.test(part)) return part;
+    const digit = DIGIT_WORDS.indexOf(part);
+    return digit >= 0 ? String(digit) : '?';
+  }).join('');
+  if (/^\d{8}$/.test(digits)) return digits;
+}
 
 function identifier(value: unknown, maxLength: number): value is string {
   return typeof value === 'string' && value.length <= maxLength && value.trim().length > 0;
@@ -87,18 +99,25 @@ export function createSaluteSkillRouter(
     const normalized = typeof payload.message?.asr_normalized_message === 'string'
       ? normalizeUtterance(payload.message.asr_normalized_message)
       : '';
-    const code = (ENROLLMENT_PHRASE.exec(utterance) ?? ENROLLMENT_PHRASE.exec(normalized))?.[1]?.replace(/[\s-]/g, '');
+    const code = enrollmentCode(utterance) ?? enrollmentCode(normalized);
+    const recordedOwner = options.allowedUsers.length ? undefined : getOwner.get(options.projectId);
     const allowedOwner = options.allowedUsers.length
       ? options.allowedUsers.includes(owner)
-      : getOwner.get(options.projectId) === owner;
+      : recordedOwner === owner;
     if (!identifier(owner, 256) || !allowedOwner) {
       const enrollment = options.enrollment;
-      if (identifier(owner, 256) && messageName === 'MESSAGE_TO_SKILL' && !options.allowedUsers.length &&
+      if (identifier(owner, 256) && !recordedOwner && !options.allowedUsers.length &&
           enrollment && Number.isSafeInteger(enrollment.expiresAt) && enrollment.expiresAt > now &&
-          code && /^\d{8}$/.test(enrollment.code) && equalSecret(enrollment.code, code) &&
-          saveOwner.run(options.projectId, owner).changes === 1) {
-        speak('Владелец привязан.', true);
-        return;
+          /^\d{8}$/.test(enrollment.code)) {
+        if (messageName === 'MESSAGE_TO_SKILL' && code && equalSecret(enrollment.code, code) &&
+            saveOwner.run(options.projectId, owner).changes === 1) {
+          speak('Владелец привязан.', true);
+          return;
+        }
+        if (messageName === 'RUN_APP' || (messageName === 'MESSAGE_TO_SKILL' && payload.new_session === true && !utterance)) {
+          speak('Этот навык доступен только владельцу. Скажите «Привязать владельца» и восемь цифр кода.', false, true);
+          return;
+        }
       }
       speak('Этот навык доступен только владельцу.', true);
       return;
@@ -141,16 +160,21 @@ export function createSaluteSkillRouter(
       return;
     }
 
-    const head = asks.service.currentVoiceQuestion();
-    const directChoice = messageName === 'MESSAGE_TO_SKILL' && !previous.question && !previous.offer
-      && (fresh || INVOCATION.test(raw)) && voiceOption(utterance, head?.options.length ?? 0) !== undefined;
-    const result = voiceDialogue(asks, utterance, previous, {
+    const text = /^\/?start$/i.test(utterance) ? '' : utterance;
+    const direct = messageName === 'MESSAGE_TO_SKILL' && Boolean(text) && !previous.question && !previous.offer
+      && (INVOCATION.test(raw) || (fresh && payload.intent === 'run_app'));
+    const result = voiceDialogue(asks, text, previous, {
       fresh,
-      requireRead: !directChoice,
+      requireRead: !direct,
+      inlineNext: !direct,
       canContinue: Boolean(dialogueKey),
     });
-    if (dialogueKey) states.set(dialogueKey, { state: result.state, expiresAt: now + DIALOGUE_TTL_MS });
-    speak(result.text, !dialogueKey, Boolean(dialogueKey && (result.state.question || result.state.offer)));
+    const finished = direct || !dialogueKey;
+    if (dialogueKey) {
+      if (finished) states.delete(dialogueKey);
+      else states.set(dialogueKey, { state: result.state, expiresAt: now + DIALOGUE_TTL_MS });
+    }
+    speak(result.text, finished, Boolean(!finished && (result.state.question || result.state.offer)));
   });
 
   return router;
