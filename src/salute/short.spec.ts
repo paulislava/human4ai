@@ -189,3 +189,62 @@ it('запрос очереди не закрывает активный воп�
     expect(onQueueAsked).toHaveBeenCalledTimes(1);
   } finally { await new Promise(resolve => setImmediate(resolve)); clock.mockRestore(); db.close(); }
 });
+
+it('повторяет только доставленный вопрос один раз, не принимая ответ', async () => {
+  const { db, store, service } = fixture();
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(NOW);
+  const onRepeatAsked = jest.fn();
+  try {
+    const handle = createSaluteShortAnswerHandler({ store, service }, { ...options, scenarios: { repeat: 'repeat' } } as any, { onRepeatAsked } as any);
+    const question = service.create({ client: 'a', channel: 'voice', question: 'Вопрос?', station: DEVICE });
+    expect(handle(event({ scenarioId: 'repeat' }))).toBe(false);
+    service.speakHead(); await Promise.resolve();
+    clock.mockReturnValue(NOW + 2000);
+    expect(handle(event({ scenarioId: 'repeat', accountId: 'foreign' }))).toBe(false);
+    expect(handle(event({ scenarioId: 'repeat' }))).toBe(true);
+    expect(handle(event({ scenarioId: 'repeat' }))).toBe(false);
+    expect(onRepeatAsked).toHaveBeenCalledTimes(1);
+    expect(onRepeatAsked).toHaveBeenCalledWith(DEVICE, expect.objectContaining({ id: question.id }));
+    expect(store.get(question.id)?.status).toBe('pending');
+  } finally { await new Promise(resolve => setImmediate(resolve)); clock.mockRestore(); db.close(); }
+});
+
+it('при повторе произносит вопрос и варианты, сохраняя вопрос открытым', async () => {
+  const { db, store, service } = fixture();
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(NOW);
+  const { VoiceService } = await import('../voice/voice.service');
+  const voice = new VoiceService();
+  const speak = jest.spyOn(voice, 'speak').mockResolvedValue({ ok: true, detail: 'ok' });
+  try {
+    const { createSaluteRepeatCallback } = await import('./short');
+    const onRepeatAsked = createSaluteRepeatCallback(voice, store, service);
+    const handle = createSaluteShortAnswerHandler({ store, service }, { ...options, scenarios: { repeat: 'repeat' } }, { onRepeatAsked });
+    const question = service.create({ client: 'a', channel: 'voice', question: 'Какой фрукт?', options: ['Яблоко', 'Груша'], station: DEVICE });
+    service.speakHead(); await Promise.resolve(); clock.mockReturnValue(NOW + 2000);
+    expect(handle(event({ scenarioId: 'repeat' }))).toBe(true);
+    expect(speak.mock.calls[0][0]).toContain('Какой фрукт?');
+    expect(speak.mock.calls[0][0]).toContain('Яблоко');
+    expect(speak.mock.calls[0][0]).toContain('Груша');
+    expect(store.get(question.id)?.status).toBe('pending');
+  } finally { await new Promise(resolve => setImmediate(resolve)); clock.mockRestore(); db.close(); }
+});
+
+it('после перезапуска повторяет доставленный вопрос и отклоняет старые и чужие события', async () => {
+  const { db, store, service, speak } = fixture();
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(NOW);
+  try {
+    const question = service.create({ client: 'a', channel: 'voice', question: 'Вопрос?', station: DEVICE });
+    service.speakHead(); await Promise.resolve();
+    const restored = new AskService(new AskStore(db), {} as TelegramClient, 60_000);
+    const onRepeatAsked = jest.fn();
+    const handle = createSaluteShortAnswerHandler({ store, service: restored }, { ...options, scenarios: { repeat: 'repeat' } }, { onRepeatAsked });
+    clock.mockReturnValue(NOW + 2000);
+    expect(restored.saluteQuestionForEvent('salute:other', NOW + 1000)).toBeNull();
+    expect(handle(event({ scenarioId: 'repeat', occurredAt: NOW }))).toBe(false);
+    expect(handle(event({ scenarioId: 'repeat', accountId: 'foreign' }))).toBe(false);
+    expect(handle(event({ scenarioId: 'repeat' }))).toBe(true);
+    expect(onRepeatAsked).toHaveBeenCalledWith(DEVICE, expect.objectContaining({ id: question.id }));
+    expect(speak).toHaveBeenCalledTimes(1);
+    expect(store.get(question.id)?.status).toBe('pending');
+  } finally { await new Promise(resolve => setImmediate(resolve)); clock.mockRestore(); db.close(); }
+});

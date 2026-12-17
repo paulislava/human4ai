@@ -2,7 +2,10 @@ import Database from 'better-sqlite3';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import express, { NextFunction, Request, Response } from 'express';
 import { hasOwnerMcpBearer } from './owner-mcp-auth';
-import { capabilityType, digest, onOff, progressSwitchId, SmartHomeStore } from './smart-home-store';
+import type { SaluteSmartHome } from './salute/runtime';
+import { callSaluteSmartHomeTool, saluteSmartHomeTools } from './salute/smart-home-tools';
+import { capabilityType, digest, isAliceControl, onOff, progressSwitchId, SmartHomeStore } from './smart-home-store';
+import { type AliceQuestionControlsOptions, createAliceQuestionControls } from './smart-home-alice';
 import { InputError, object, parseWebhooks, sendWebhook, Webhook, WebhookSender } from './smart-home-webhook';
 
 const base = '/smart-home';
@@ -205,17 +208,22 @@ export function createManagedSmartHomeRegistry(config: Pick<SmartHomeConfig, 'en
 }
 
 export function createSmartHomeRouter(config: SmartHomeConfig, options: {
+  salute?: SaluteSmartHome;
   db?: Database.Database;
   ownerMcpToken?: Buffer;
   outbound?: WebhookSender;
   notify?: WebhookSender;
+  voiceQuestions?: AliceQuestionControlsOptions;
 } = {}) {
   const router = express.Router();
   const db = options.db ?? new Database(config.databasePath ?? ':memory:');
   const store = new SmartHomeStore(db, config.encryptionKey, Boolean(config.callback));
   const outbound = options.outbound ?? sendWebhook;
   const { clientId, clientSecret } = config;
-  const availableTools = clientId && clientSecret ? tools : tools.filter(entry => entry.name !== 'create_pairing_code');
+  const alice = clientId && clientSecret && options.voiceQuestions ? createAliceQuestionControls(options.voiceQuestions) : undefined;
+  if (alice) store.registerAliceControls(alice.devices);
+  const yandexTools = clientId && clientSecret ? tools : tools.filter(entry => entry.name !== 'create_pairing_code');
+  const availableTools = options.salute ? [...yandexTools, ...saluteSmartHomeTools] : yandexTools;
 
   if (config.callback) {
     const { skillId, token } = config.callback;
@@ -258,11 +266,13 @@ export function createSmartHomeRouter(config: SmartHomeConfig, options: {
 
   const inFlight = new Map<string, { id: string; on: boolean; result: ReturnType<SmartHomeStore['action']> }>();
 
-  async function act(id: string, on: boolean, source: 'mcp' | 'yandex', key: string) {
+  async function act(id: string, on: boolean, source: 'mcp' | 'yandex', key: string, hasAccess?: () => boolean) {
     const existing = inFlight.get(key);
     if (existing) return existing.on === on && existing.id === id ? existing.result : { status: 'ERROR', error_code: 'INVALID_ACTION' };
     if (inFlight.size >= 24) return { status: 'ERROR', error_code: 'DEVICE_BUSY' };
-    const result = store.action(id, on, source, key, outbound);
+    const result = alice && hasAccess && isAliceControl(id)
+      ? store.pulse(id, on, key, () => alice.act(id, hasAccess))
+      : store.action(id, on, source, key, outbound);
     inFlight.set(key, { id, on, result });
     try {
       return await result;
@@ -279,6 +289,7 @@ export function createSmartHomeRouter(config: SmartHomeConfig, options: {
     if (Object.keys(args).some(key => !Object.hasOwn(name.inputSchema.properties, key))) {
       throw new InputError('Неизвестный параметр инструмента');
     }
+    if (options.salute && name.name.startsWith('salute_')) return callSaluteSmartHomeTool(name.name, args, options.salute);
     const id = args.id;
     if ((id !== undefined && !technicalId(id)) || (name.inputSchema.required.includes('id') && id === undefined)) {
       throw new InputError('Недопустимый идентификатор выключателя');
@@ -489,11 +500,11 @@ export function createSmartHomeRouter(config: SmartHomeConfig, options: {
   });
 
   yandex.get('/devices', authorizeProvider, (_req, res) => {
-    const devices = store.list().map(entry => ({
+    const devices = store.list().filter(entry => alice || !isAliceControl(entry.id)).map(entry => ({
       id: entry.id, name: entry.name, ...(entry.room ? { room: entry.room } : {}),
       type: 'devices.types.switch',
       status_info: { reportable: false },
-      capabilities: [{ type: capabilityType, retrievable: true, reportable: Boolean(config.callback) }],
+      capabilities: [{ type: capabilityType, retrievable: true, reportable: !isAliceControl(entry.id) && Boolean(config.callback) }],
     }));
     store.discovered(res.locals.family);
     res.json({ request_id: res.locals.requestId, payload: { user_id: ownerId, devices } });
@@ -501,21 +512,28 @@ export function createSmartHomeRouter(config: SmartHomeConfig, options: {
 
   yandex.post('/devices/query', json, authorizeProvider, (req, res) => {
     const devices = yandexDeviceList(req.body?.devices).map(({ id }) => {
-      const entry = store.get(id as string);
+      const entry = alice || !isAliceControl(id as string) ? store.get(id as string) : undefined;
       return entry ? { id, capabilities: [onOff(entry.on)] } : { id, error_code: 'DEVICE_NOT_FOUND' };
     });
     res.json({ request_id: res.locals.requestId, payload: { devices } });
   });
 
   yandex.post('/devices/action', json, authorizeProvider, async (req, res) => {
-    const requested = yandexDeviceList(req.body?.payload?.devices);
-    const devices = await Promise.all(requested.map(async ({ id, capabilities }) => {
+    const requested = yandexDeviceList(req.body?.payload?.devices).map(({ id, capabilities }) => {
       const cap = Array.isArray(capabilities) && capabilities.length === 1 ? capabilities[0] : undefined;
-      if (cap?.type !== capabilityType || cap?.state?.instance !== 'on' || typeof cap.state.value !== 'boolean') {
+      const on = cap?.type === capabilityType && cap?.state?.instance === 'on' && typeof cap.state.value === 'boolean'
+        ? cap.state.value as boolean : undefined;
+      return { id, on, closes: Boolean(on && alice?.isCloseControl(id as string)) };
+    });
+    const hasConflict = requested.filter(device => device.closes).length > 1;
+    const devices = await Promise.all(requested.map(async ({ id, on, closes }) => {
+      if (on === undefined) {
         return { id, action_result: { status: 'ERROR', error_code: 'INVALID_ACTION' } };
       }
       const key = digest(JSON.stringify(['yandex', res.locals.family, res.locals.requestId, id]));
-      const { status, error_code } = await act(id as string, cap.state.value, 'yandex', key);
+      const hasAccess = () => store.accessFamily(bearer(req)!) === res.locals.family;
+      const { status, error_code } = hasConflict && closes ? store.rejectPulse(id as string, key)
+        : await act(id as string, on, 'yandex', key, hasAccess);
       return {
         id,
         capabilities: [{

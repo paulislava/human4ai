@@ -13,7 +13,8 @@ export function shortcutDefinitions(): Record<string, { phrase: string; aliases:
   const definitions: Record<string, { phrase: string; aliases: string[] }> = {
     yes: { phrase: 'ответ да', aliases: [] },
     no: { phrase: 'ответ нет', aliases: [] },
-    skip: { phrase: 'ответ позже', aliases: [] },
+    skip: { phrase: 'ответ позже', aliases: ['пропуск вопроса', 'пропусти вопрос'] },
+    repeat: { phrase: 'повтори вопрос', aliases: ['повтори мой вопрос'] },
     queue: { phrase: 'какие вопросы в очереди', aliases: ['очередь вопросов'] },
   };
   for (let i = 0; i < cardinal.length; i++) {

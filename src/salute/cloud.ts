@@ -153,6 +153,106 @@ export class SaluteCloud {
     return matches.length === 1 ? matches[0] : undefined;
   }
 
+  async listSmartHomeDevices(homeId?: string) {
+    const [devices, groups] = await Promise.all([this.pages('/devices', 'devices'), this.pages('/device_groups', 'groups')]);
+    const homes = groups.flatMap(group => {
+      const id = string(group.id);
+      const name = string(group.name);
+      return id && name && group.group_type === 'HOME' && (!homeId || id === homeId) ? [{ id, name }] : [];
+    });
+    const homeIds = new Set(homes.map(home => home.id));
+    const rooms = groups.flatMap(group => {
+      const id = string(group.id);
+      const name = string(group.name);
+      const parent = string(group.parent_id);
+      return id && name && parent && homeIds.has(parent) && group.group_type === 'ROOM'
+        ? [{ id, name, homeId: parent }] : [];
+    });
+    const roomById = new Map(rooms.map(room => [room.id, room]));
+    return {
+      homes,
+      rooms,
+      devices: devices.flatMap(device => {
+        const id = string(device.id);
+        const name = string(device.name) ?? string(object(device.name).name);
+        if (!id || !name) return [];
+        const groups = Array.isArray(device.group_ids) ? device.group_ids : [];
+        const room = groups.map(id => roomById.get(id)).find(Boolean);
+        const assignedHome = room?.homeId ?? groups.find(id => homeIds.has(id));
+        if (homeId && assignedHome !== homeId) return [];
+        const categories = Array.isArray(device.full_categories) ? device.full_categories : [];
+        return [{
+          id, name,
+          ...(assignedHome && { homeId: assignedHome }),
+          ...(room && { roomId: room.id }),
+          category: isSpeaker(device) ? 'sber_speaker' : string(object(categories[0]).slug),
+        }];
+      }),
+    };
+  }
+
+  async listSmartHomeScenarios(homeId?: string) {
+    const scenarios = list(await this.gateway(SCENARIOS), 'scenarios');
+    return scenarios.flatMap(row => {
+      const id = string(row.id);
+      const name = string(row.name);
+      const home = string(row.home_id);
+      // Internal announcements and shortcuts are managed exclusively by the voice integration.
+      if (!id || !name || !home || (homeId && home !== homeId) ||
+          name === TTS_NAME || name.startsWith('Human4AI · ') || string(row.description)?.startsWith('human4ai:')) return [];
+      return [{ id, name, homeId: home, active: row.is_active === true }];
+    });
+  }
+
+  async getSmartHomeDevice(id: string) {
+    const raw = object(unwrap(await this.gateway(`/devices/${encodeURIComponent(id)}`)));
+    const name = string(raw.name) ?? string(object(raw.name).name);
+    if (raw.id !== id || !name) throw new SaluteSendError('not_sent', 'Устройство Сбер Дома не найдено');
+    const state = Array.isArray(raw.reported_state) ? raw.reported_state.map(object) : [];
+    const onOff = state.find(value => value.key === 'on_off' && typeof value.bool_value === 'boolean');
+    const online = state.find(value => value.key === 'online' && typeof value.bool_value === 'boolean');
+    return {
+      id, name, canSetPower: Boolean(onOff),
+      ...(onOff && { on: onOff.bool_value as boolean }),
+      ...(online && { online: online.bool_value as boolean }),
+    };
+  }
+
+  async setSmartHomeDevicePower(id: string, on: boolean) {
+    const device = await this.getSmartHomeDevice(id);
+    if (!device.canSetPower) throw new SaluteSendError('not_sent', 'Устройство не сообщает состояние питания');
+    const request = jsonRequest('PUT', {
+      device_id: id,
+      desired_state: [{ key: 'on_off', type: 'BOOL', bool_value: on }],
+      timestamp: new Date().toISOString(),
+    });
+    request.beforeSend = () => undefined;
+    try {
+      await this.gateway(`/devices/${encodeURIComponent(id)}/state`, request);
+    } catch (error) {
+      if (error instanceof SaluteSendError) throw error;
+      throw new SaluteSendError('unknown', 'Сбер Дом не подтвердил команду питания');
+    }
+    return { accepted: true, deviceId: id, requestedOn: on };
+  }
+
+  async runSmartHomeScenario(id: string) {
+    const matches = (await this.listSmartHomeScenarios()).filter(scenario => scenario.id === id);
+    if (matches.length !== 1 || !matches[0].active) {
+      throw new SaluteSendError('not_sent', 'Активный сценарий Сбер Дома не найден');
+    }
+    const request = jsonRequest('POST', { is_active: true });
+    // The gateway distinguishes authentication failure before the POST from unknown delivery.
+    request.beforeSend = () => undefined;
+    try {
+      await this.gateway(`${SCENARIOS}/${encodeURIComponent(id)}/run`, request);
+    } catch (error) {
+      if (error instanceof SaluteSendError) throw error;
+      throw new SaluteSendError('unknown', 'Сбер Дом не подтвердил запуск сценария');
+    }
+    return { accepted: true, scenarioId: id };
+  }
+
   async listVoiceEvents(homeId: string): Promise<SaluteVoiceEvent[]> {
     const query = new URLSearchParams({ home_id: homeId, 'pagination.offset': '0', 'pagination.limit': '100' });
     return list(await this.gateway(`/scenario/v2/event?${query}`), 'events').flatMap(event => voiceEvent(event, homeId));

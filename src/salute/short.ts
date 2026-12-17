@@ -1,4 +1,5 @@
 import type { AskStore, AskService } from '../asks';
+import type { VoiceService } from '../voice/voice.service';
 
 export interface SaluteShortEvent {
   eventId: string;
@@ -13,7 +14,7 @@ export interface SaluteShortAnswerOptions {
   accountId: string;
   homeId: string;
   deviceId: string;
-  scenarios: Partial<Record<'yes' | 'no' | 'skip' | 'queue' | `option${1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10}`, string>>;
+  scenarios: Partial<Record<'yes' | 'no' | 'skip' | 'queue' | 'repeat' | `option${1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10}`, string>>;
 }
 
 const MAX_EVENT_AGE_MS = 120_000;
@@ -26,11 +27,12 @@ export function createSaluteShortAnswerHandler(
   callbacks: {
     onAnswerAccepted?: (deviceId: string) => void | Promise<void>;
     onQueueAsked?: (deviceId: string) => void;
+    onRepeatAsked?: (deviceId: string, question: NonNullable<ReturnType<AskService['saluteQuestionForEvent']>>) => void;
   } = {},
 ): (event: SaluteShortEvent) => boolean {
-  const scenarios = new Map<string, keyof typeof ANSWERS | 'queue'>();
+  const scenarios = new Map<string, keyof typeof ANSWERS | 'queue' | 'repeat'>();
   const duplicates = new Set<string>();
-  for (const intent of [...Object.keys(ANSWERS) as Array<keyof typeof ANSWERS>, 'queue' as const]) {
+  for (const intent of [...Object.keys(ANSWERS) as Array<keyof typeof ANSWERS>, 'queue' as const, 'repeat' as const]) {
     const id = options.scenarios[intent];
     if (!id) continue;
     if (scenarios.has(id)) duplicates.add(id);
@@ -57,6 +59,11 @@ export function createSaluteShortAnswerHandler(
     const question = service.saluteQuestionForEvent(options.deviceId, event.occurredAt);
     if (!question) return false;
 
+    if (intent === 'repeat') {
+      if (!store.claimVoiceEvent(eventKey, now, now + MAX_EVENT_AGE_MS)) return false;
+      callbacks.onRepeatAsked?.(options.deviceId, question);
+      return true;
+    }
     const answer = ANSWERS[intent];
     if (intent.startsWith('option') && Number(answer) > question.options.length) return false;
     if (!store.claimVoiceEvent(eventKey, now, now + MAX_EVENT_AGE_MS)) return false;
@@ -72,5 +79,13 @@ export function createSaluteShortAnswerHandler(
       }
     }
     return accepted !== null;
+  };
+}
+
+export function createSaluteRepeatCallback(voice: VoiceService, store: AskStore, service: AskService) {
+  return (deviceId: string, question: NonNullable<ReturnType<AskService['saluteQuestionForEvent']>>) => {
+    const expected = { id: question.id, attempt: question.attempt ?? 0 };
+    const text = voice.phrase({ question: question.question, client: question.client, context: question.context, options: question.options, includeQuestionWithOptions: true, queueLength: store.voicePending().length });
+    void voice.speak(text, deviceId, true, 'salute', () => service.currentVoiceQuestion(expected) !== null);
   };
 }

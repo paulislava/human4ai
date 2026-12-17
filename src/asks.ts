@@ -156,6 +156,10 @@ export class AskStore {
       ['station', 'TEXT'],
       ['spoken_at', 'INTEGER'],
       ['attempt', 'INTEGER NOT NULL DEFAULT 0'],
+      ['voice_delivery_attempt', 'INTEGER'],
+      ['salute_delivery_attempt', 'INTEGER'],
+      ['salute_delivery_device_id', 'TEXT'],
+      ['salute_delivered_at', 'INTEGER'],
       ['finalized_at', 'INTEGER'],
       ['telegram_anchor_message_id', 'INTEGER'],
       ['telegram_thread_id', 'INTEGER'],
@@ -327,6 +331,31 @@ export class AskStore {
     this.db.prepare('DELETE FROM voice_event_receipts WHERE expires_at < ?').run(now);
     return this.db.prepare('INSERT OR IGNORE INTO voice_event_receipts VALUES (?, ?)')
       .run(id, expiresAt).changes === 1;
+  }
+
+  recordVoiceDelivery(question: VoiceQuestionRef) {
+    this.db.prepare(`
+      UPDATE asks SET voice_delivery_attempt = ?, spoken_at = COALESCE(spoken_at, ?)
+      WHERE id = ? AND attempt = ? AND channel = 'voice' AND status = 'pending' AND expires_at > ?
+    `).run(question.attempt, Date.now(), question.id, question.attempt, Date.now());
+  }
+
+  recordSaluteDelivery(question: VoiceQuestionRef, deviceId: string, deliveredAt: number): void {
+    this.db.prepare(`UPDATE asks SET salute_delivery_attempt = ?, salute_delivery_device_id = ?, salute_delivered_at = ?
+      WHERE id = ? AND attempt = ? AND channel = 'voice' AND status = 'pending' AND expires_at > ?`)
+      .run(question.attempt, deviceId, deliveredAt, question.id, question.attempt, deliveredAt);
+  }
+
+  hasSaluteDelivery(question: VoiceQuestionRef, deviceId: string, occurredAt: number): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM asks WHERE id = ? AND attempt = ? AND salute_delivery_attempt = ?
+      AND salute_delivery_device_id = ? AND salute_delivered_at < ?`)
+      .get(question.id, question.attempt, question.attempt, deviceId, occurredAt));
+  }
+
+  hasVoiceDelivery(question: VoiceQuestionRef): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM asks WHERE id = ? AND attempt = ? AND voice_delivery_attempt = ?
+    `).get(question.id, question.attempt, question.attempt));
   }
 
   skipPending(ask: Ask): boolean {
@@ -510,7 +539,6 @@ export class AskService {
   private readonly creatingTopics = new Map<string, Promise<number | null>>();
   private readonly deletingReplies = new Map<number, Promise<boolean>>();
   private readonly running = new Map<string, Promise<Ask>>();
-  private saluteDelivery?: { question: VoiceQuestionRef; deviceId: string; deliveredAt: number };
 
   constructor(
     private readonly store: AskStore,
@@ -767,18 +795,20 @@ export class AskService {
       console.log(`[ask] ${head.id}: озвучен=${ok} (${detail})`);
       if (!isCurrent()) return;
       if (ok && provider === 'salute' && deviceId) {
-        this.saluteDelivery = { question, deviceId, deliveredAt: Date.now() };
+        this.store.recordSaluteDelivery(question, deviceId, Date.now());
       }
-      if (!ok && !outcomeUnknown && this.store.get(head.id)?.spokenAt === spokenAt) {
+      if (ok) this.store.recordVoiceDelivery(question);
+      if (!ok && !outcomeUnknown && !this.store.hasVoiceDelivery(question) && this.store.get(head.id)?.spokenAt === spokenAt) {
         this.store.update(head.id, { spokenAt: null });
       }
     });
   }
 
   saluteQuestionForEvent(deviceId: string, occurredAt: number): Ask | null {
-    const delivery = this.saluteDelivery;
-    if (!delivery || delivery.deviceId !== deviceId || occurredAt <= delivery.deliveredAt) return null;
-    return this.currentVoiceQuestion(delivery.question);
+    const question = this.currentVoiceQuestion();
+    if (!question || question.silent) return null;
+    const ref = { id: question.id, attempt: question.attempt ?? 0 };
+    return this.store.hasSaluteDelivery(ref, deviceId, occurredAt) ? question : null;
   }
 
   currentVoiceQuestion(expected?: VoiceQuestionRef): Ask | null {

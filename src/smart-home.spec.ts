@@ -7,7 +7,10 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { createManagedSmartHomeRegistry, createSmartHomeRouter, smartHomeConfigFromEnv } from './smart-home';
-import { onOff, progressSwitchId, SmartHomeStore } from './smart-home-store';
+import { aliceControlId, onOff, progressSwitchId, SmartHomeStore } from './smart-home-store';
+import { AskService, AskStore } from './asks';
+import { TelegramClient } from './telegram';
+import { VoiceService } from './voice/voice.service';
 
 const token = 'mcp-only-token-for-tests';
 const redirectUri = 'https://social.yandex.net/broker/redirect';
@@ -19,17 +22,32 @@ let directory: string;
 let db: Database.Database;
 let server: ReturnType<typeof createServer>;
 let origin: string;
+let asks: { store: AskStore; service: AskService };
+let speak: jest.SpiedFunction<VoiceService['speak']>;
 
 async function start() {
   db = new Database(join(directory, 'test.sqlite'));
   const app = express();
+  const voice = new VoiceService();
+  jest.spyOn(voice, 'stations').mockResolvedValue([
+    { deviceId: 'office', room: 'Кабинет', label: 'Станция', host: '', port: 1961, platform: 'speaker' },
+    { deviceId: 'office-two', room: 'Кабинет', label: 'Мини', host: '', port: 1961, platform: 'speaker' },
+    { deviceId: 'kitchen', room: 'Кухня', label: 'Миди', host: '', port: 1961, platform: 'speaker' },
+    { deviceId: 'salute:mini', room: 'Спальня', label: 'Бум', host: '', port: 1961, platform: 'speaker', provider: 'salute' },
+  ]);
+  speak = jest.spyOn(voice, 'speak').mockImplementation(async (_text, deviceId) =>
+    ({ ok: true, detail: 'spoken', deviceId: deviceId ?? undefined, provider: deviceId?.startsWith('salute:') ? 'salute' : 'alice' }));
+  const askStore = new AskStore(db);
+  const telegram = { isConfigured: () => false } as TelegramClient;
+  asks = { store: askStore, service: new AskService(askStore, telegram, 5000, voice) };
+  const options = { db, outbound, voiceQuestions: { asks, voice } };
   app.use(createSmartHomeRouter({
     mcpToken: token,
     clientId: 'test-client',
     clientSecret: 'oauth-secret-for-tests',
     redirectUri,
     encryptionKey: Buffer.alloc(32, 57),
-  }, { db, outbound }));
+  }, options));
   server = createServer(app).listen(0, '127.0.0.1');
   await once(server, 'listening');
   origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -44,6 +62,110 @@ beforeEach(async () => {
   directory = mkdtempSync(join(tmpdir(), 'human4ai-smart-home-'));
   outbound.mockReset().mockResolvedValue(204);
   await start();
+});
+
+test('one Alice control set uses the global question delivered to Salute and replay never advances the queue', async () => {
+  const registry = new SmartHomeStore(db, Buffer.alloc(32, 57), false);
+  const { code: pairing } = registry.issuePairingCode();
+  const flow = registry.beginLink('state', '');
+  const { code } = registry.authorize(flow, pairing)!;
+  const { access_token } = registry.issueTokens('authorization_code', code)!;
+  const headers = { Authorization: `Bearer ${access_token}` };
+  const discover = async () => (await (await fetch(`${origin}/smart-home/v1.0/user/devices`, {
+    headers: { ...headers, 'X-Request-Id': 'voice-discovery' },
+  })).json()).payload.devices as { id: string; name: string; room?: string }[];
+  const devices = await discover();
+  const names = [...Array.from({ length: 10 }, (_, index) => `Вариант ${index + 1}`),
+    'Очередь вопросов', 'Повтор вопроса', 'Пропуск вопроса'];
+  expect(devices.map(device => device.name).sort()).toEqual([...names].sort());
+  expect(devices.every(device => device.room === undefined)).toBe(true);
+
+  const action = async (requestId: string, name: string, on = true) => {
+    const id = devices.find(device => device.name === name)!.id;
+    const response = await jsonRequest('/smart-home/v1.0/user/devices/action', {
+      ...headers, 'X-Request-Id': requestId,
+    }, { payload: { devices: [{ id, capabilities: [onOff(on)] }] } });
+    expect(response.status).toBe(200);
+    return (await response.json()).payload.devices[0].capabilities[0].state.action_result;
+  };
+  const first = asks.service.create({
+    client: 'test', channel: 'voice', kind: 'text', question: 'Первый вопрос?', options: ['Да', 'Нет'], station: 'salute:mini',
+  });
+  const second = asks.service.create({
+    client: 'test', channel: 'voice', kind: 'text', question: 'Второй вопрос?', options: ['Раз', 'Два'], station: 'salute:mini',
+  });
+  const silent = asks.service.create({
+    client: 'test', channel: 'voice', kind: 'text', question: 'Тихий вопрос?', options: ['Да'], silent: true,
+  });
+  expect(await action('before-delivery', 'Вариант 1')).toMatchObject({ status: 'ERROR' });
+  asks.service.speakHead();
+  await Promise.resolve();
+  await stop();
+  await start();
+  expect(await discover()).toEqual(devices);
+  asks.service.speakHead();
+  expect(speak).not.toHaveBeenCalled();
+  expect(await action('select', 'Вариант 2')).toEqual({ status: 'DONE' });
+  expect(asks.store.get(first.id)).toMatchObject({ status: 'answered', answer: 'Нет' });
+  expect(speak).toHaveBeenLastCalledWith(expect.any(String), 'salute:mini', false, undefined, expect.any(Function));
+  expect(await action('select', 'Вариант 2')).toEqual({ status: 'DONE' });
+
+  expect(await action('out-of-range', 'Вариант 10')).toMatchObject({ status: 'ERROR' });
+  expect(await action('off', 'Вариант 1', false)).toEqual({ status: 'DONE' });
+  expect(await action('read-queue', 'Очередь вопросов')).toEqual({ status: 'DONE' });
+  expect(speak).toHaveBeenLastCalledWith(expect.stringContaining('Второй вопрос?'), undefined, false, undefined, expect.any(Function));
+  expect(speak.mock.lastCall?.[0]).not.toContain('Тихий вопрос?');
+  expect(await action('repeat', 'Повтор вопроса')).toEqual({ status: 'DONE' });
+  expect(speak).toHaveBeenLastCalledWith(expect.stringContaining('Второй вопрос?'), undefined, false, undefined, expect.any(Function));
+  expect(speak.mock.lastCall?.[0]).toContain('Вариант 1: Раз');
+  expect(asks.store.get(second.id)?.status).toBe('pending');
+  expect(await action('skip', 'Пропуск вопроса')).toEqual({ status: 'DONE' });
+  expect(asks.store.get(second.id)?.status).toBe('skipped');
+  expect(await action('silent-repeat', 'Повтор вопроса')).toMatchObject({ status: 'ERROR' });
+  expect(await action('silent-skip', 'Пропуск вопроса')).toMatchObject({ status: 'ERROR' });
+  expect(asks.store.get(silent.id)?.status).toBe('pending');
+  asks.service.cancel(silent.id);
+
+  const legacy = asks.service.create({
+    client: 'test', channel: 'voice', kind: 'text', question: 'Ранее озвученный вопрос?', options: ['Да'],
+  });
+  asks.store.update(legacy.id, { spokenAt: Date.now() });
+  expect(await action('unconfirmed', 'Вариант 1')).toMatchObject({ status: 'ERROR' });
+  expect(await action('repeat-unconfirmed', 'Повтор вопроса')).toEqual({ status: 'DONE' });
+  expect(await action('confirmed', 'Вариант 1')).toEqual({ status: 'DONE' });
+  expect(asks.store.get(legacy.id)).toMatchObject({ status: 'answered', answer: 'Да' });
+  expect(outbound).not.toHaveBeenCalled();
+});
+
+test('a Yandex batch with multiple close commands rejects them and still reads the queue', async () => {
+  const registry = new SmartHomeStore(db, Buffer.alloc(32, 57), false);
+  const { code: pairing } = registry.issuePairingCode();
+  const flow = registry.beginLink('state', '');
+  const { code } = registry.authorize(flow, pairing)!;
+  const { access_token } = registry.issueTokens('authorization_code', code)!;
+  const headers = { Authorization: `Bearer ${access_token}`, 'X-Request-Id': 'group-on' };
+  await fetch(`${origin}/smart-home/v1.0/user/devices`, { headers });
+  const ask = asks.service.create({
+    client: 'test', channel: 'voice', kind: 'text', question: 'Первый вопрос?', options: ['Да', 'Нет'], station: 'office',
+  });
+  asks.service.speakHead();
+  await Promise.resolve();
+
+  const ids = [aliceControlId(1), aliceControlId('skip'), aliceControlId('queue')];
+  const action = async (devices: string[]) => {
+    const response = await jsonRequest('/smart-home/v1.0/user/devices/action', headers, {
+      payload: { devices: devices.map(id => ({ id, capabilities: [onOff(true)] })) },
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    return body.payload.devices.map((device: { capabilities: { state: { action_result: unknown } }[] }) =>
+      device.capabilities[0].state.action_result);
+  };
+  const invalid = { status: 'ERROR', error_code: 'INVALID_ACTION' };
+  expect(await action(ids)).toEqual([invalid, invalid, { status: 'DONE' }]);
+  expect(speak).toHaveBeenLastCalledWith(expect.stringContaining('Первый вопрос?'), undefined, false, undefined, expect.any(Function));
+  expect(await action([ids[0]])).toEqual([invalid]);
+  expect(asks.store.get(ask.id)?.status).toBe('pending');
 });
 
 afterEach(async () => {

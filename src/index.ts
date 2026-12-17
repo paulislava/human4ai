@@ -10,7 +10,7 @@ import { truncateForSpeech, VoiceService } from './voice/voice.service';
 import { voiceDialogue } from './voice/dialogue';
 import { BridgeServer } from './bridge/server';
 import { createSaluteRuntime } from './salute/runtime';
-import { createSaluteShortAnswerHandler, SaluteShortAnswerOptions } from './salute/short';
+import { createSaluteShortAnswerHandler, createSaluteRepeatCallback, SaluteShortAnswerOptions } from './salute/short';
 import { createSaluteVoice } from './voice/salute';
 import { providerEnabled } from './voice/stations';
 
@@ -59,6 +59,7 @@ export async function startRuntime(options: RuntimeOptions = {}) {
         onAnswerAccepted: async (deviceId) => {
           await voice.speak('Ответ принят.', deviceId, true, 'salute');
         },
+        onRepeatAsked: createSaluteRepeatCallback(voice, askStore, askService),
         onQueueAsked: (deviceId) => {
           const { text } = voiceDialogue(queue, 'какие вопросы', {}, { canContinue: false });
           void voice.speak(truncateForSpeech(text, 1000), deviceId, true, 'salute');
@@ -66,7 +67,8 @@ export async function startRuntime(options: RuntimeOptions = {}) {
       });
       stopSalute = salute.subscribeVoiceEvents(settings.homeId, (event) => { handleShortAnswer(event); });
     }
-    const app = createServer(store, orchestrator, { store: askStore, service: askService }, voice, undefined, options.localMcpAuth);
+    const app = createServer(store, orchestrator, { store: askStore, service: askService }, voice,
+      undefined, options.localMcpAuth, salute?.smartHome);
     bridge.attach(server);
     app.locals.attachCodexStatus?.(server);
     server.on('upgrade', (req, socket) => {

@@ -2,7 +2,7 @@ import type { Ask, AskService, AskStore, VoiceQuestionRef } from '../asks';
 import { clean, truncateForSpeech, VoiceService } from './voice.service';
 
 const REPEAT = /^(повтори|что там|какой вопрос|вопрос|что спраш[а-яё]*|ещ[ёе] раз)$/iu;
-const SKIP = /^(пропусти|пропустить|отмени|отменить|неважно|не важно|потом|позже|дальше|следующий)$/iu;
+const SKIP = /^(пропусти|пропусти вопрос|пропуск вопроса|пропустить|отмени|отменить|неважно|не важно|потом|позже|дальше|следующий)$/iu;
 const COUNT = /^(сколько( вопросов| их)?|очередь)$/iu;
 const LIST = /^(какие (есть )?вопросы( в очереди)?|очередь вопросов|что в очереди|прочитай вопросы)$/iu;
 const YES = /^(да|прочитай|продолжай)$/iu;
@@ -66,7 +66,7 @@ function reply(text: string, state: VoiceDialogueState = {}): VoiceDialogueReply
   return { text: truncateForSpeech(text, VOICE_REPLY_LIMIT), state };
 }
 
-function queuePage(queue: Ask[], canContinue: boolean, startNumber = 0): VoiceDialogueReply {
+export function queuePage(queue: Ask[], canContinue: boolean, startNumber = 0): VoiceDialogueReply {
   if (queue.length === 0) return reply(startNumber ? 'Больше вопросов нет.' : 'Очередь пуста.');
 
   const entries: string[] = [];

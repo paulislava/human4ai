@@ -13,6 +13,7 @@ const CAST = 'https://staros-api-md.devices.sberbank.ru/device_list';
 const WS = 'wss://ws.iot.sberdevices.ru/v1';
 
 export interface SaluteRuntime {
+  smartHome: SaluteSmartHome;
   listSpeakers(): Promise<SaluteSpeaker[]>;
   localCommand(speakerId: string): Promise<SaluteLocalCommand | undefined>;
   speakLocal(speakerId: string, text: string, isCurrent?: () => boolean): Promise<void>;
@@ -21,6 +22,9 @@ export interface SaluteRuntime {
   provisionVoiceScenario(homeId: string, name: string, phrase: string, aliases?: readonly string[], deviceId?: string): Promise<SaluteVoiceScenario>;
   subscribeVoiceEvents(homeId: string, callback: (event: SaluteVoiceEvent) => void | Promise<void>): () => void;
 }
+
+export type SaluteSmartHome = Pick<SaluteCloud,
+  'listSmartHomeDevices' | 'getSmartHomeDevice' | 'setSmartHomeDevicePower' | 'listSmartHomeScenarios' | 'runSmartHomeScenario'>;
 
 function cloudId(speakerId: string): string {
   return speakerId.startsWith('salute:') ? speakerId.slice('salute:'.length) : speakerId;
@@ -127,6 +131,7 @@ export function createSaluteRuntime(env: NodeJS.ProcessEnv = process.env, inject
   };
 
   return {
+    smartHome: cloud,
     listSpeakers: () => cloud.speakers(),
     localCommand,
     speakLocal: async (speakerId, text, isCurrent) => {

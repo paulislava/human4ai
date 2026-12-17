@@ -17,6 +17,7 @@ import { sendVoiceNotice } from './voice/notice';
 import { describeStations, VoiceService } from './voice/voice.service';
 import { providerEnabled, voiceProvider } from './voice/stations';
 import { createSaluteSkillRouter } from './salute/skill';
+import type { SaluteSmartHome } from './salute/runtime';
 
 declare module 'express-serve-static-core' {
   interface Request {
@@ -31,6 +32,7 @@ export function createServer(
   voice: VoiceService = new VoiceService(),
   gitlabWaiter?: GitLabWaiter,
   localMcpAuth?: RequestHandler,
+  saluteSmartHome?: SaluteSmartHome,
 ) {
   const env = process.env;
   const ownerMcpToken = readOwnerMcpToken(env.HUMAN4AI_OWNER_MCP_TOKEN, [
@@ -81,7 +83,11 @@ export function createServer(
   const progress = new ProgressNotifications(store.db, voice, () => smartHome?.progressEnabled() ?? env.VOICE_PROGRESS_ENABLED === '1', {
     station: config.voice.station, level: env.VOICE_PROGRESS_LEVEL, interval: env.VOICE_PROGRESS_INTERVAL_MINUTES,
   });
-  if (smartHomeOptions) app.use(createSmartHomeRouter(smartHomeOptions, { db: store.db, ownerMcpToken }));
+  if (smartHomeOptions) app.use(createSmartHomeRouter(smartHomeOptions, {
+    db: store.db, ownerMcpToken,
+    salute: saluteSmartHome,
+    voiceQuestions: { asks, voice },
+  }));
 
   if (providerEnabled('salute') && env.SALUTE_SKILL_SECRET && env.SALUTE_SKILL_PROJECT_ID) {
     const enrollment = env.SALUTE_SKILL_ENROLLMENT_CODE ? {

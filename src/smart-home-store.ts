@@ -17,6 +17,14 @@ export function digest(value: string): string {
 }
 
 export const progressSwitchId = `managed-${digest('voice-progress')}`;
+const aliceControlPrefix = 'managed-alice-';
+export function isAliceControl(id: string): boolean {
+  return id.startsWith(aliceControlPrefix);
+}
+
+export function aliceControlId(command: string | number): string {
+  return aliceControlPrefix + (typeof command === 'number' ? `option-${command}` : command);
+}
 
 function secret(bytes = 32): string {
   return randomBytes(bytes).toString('base64url');
@@ -140,8 +148,12 @@ export class SmartHomeStore {
   }
 
   private insert(id: string, details: SwitchDetails, webhooks: SwitchWebhooks | null): SwitchSummary {
-    const { count } = this.db.prepare('SELECT count(*) AS count FROM smart_home_switches WHERE id <> ?').get(progressSwitchId) as { count: number };
-    if (id !== progressSwitchId && count >= maxSwitches) throw new InputError('Достигнут лимит выключателей');
+    if (id !== progressSwitchId && !isAliceControl(id)) {
+      const { count } = this.db.prepare(
+        "SELECT count(*) AS count FROM smart_home_switches WHERE id <> ? AND id NOT LIKE 'managed-alice-%'",
+      ).get(progressSwitchId) as { count: number };
+      if (count >= maxSwitches) throw new InputError('Достигнут лимит выключателей');
+    }
     this.db.prepare('INSERT INTO smart_home_switches (id, name, room, version, config) VALUES (?, ?, ?, ?, ?)')
       .run(id, details.name, details.room, randomUUID(), (webhooks ? this.seal(id, webhooks) : Buffer.alloc(0)));
     this.enqueueCallback('discovery');
@@ -158,6 +170,19 @@ export class SmartHomeStore {
       const row = this.get(progressSwitchId);
       if (!row) return this.insert(progressSwitchId, details, null);
       return row.room === room ? row : this.update(progressSwitchId, details, undefined)!;
+    }).immediate();
+  }
+
+  registerAliceControls(devices: (SwitchDetails & { id: string })[]) {
+    this.db.transaction(() => {
+      const existing = new Map(this.list().filter(row => isAliceControl(row.id)).map(row => [row.id, row]));
+      for (const { id, name, room } of devices) {
+        const row = existing.get(id);
+        if (!row) this.insert(id, { name, room }, null);
+        else if (row.name !== name || row.room !== room) this.update(id, { name, room }, undefined);
+        existing.delete(id);
+      }
+      for (const id of existing.keys()) this.remove(id, true);
     }).immediate();
   }
 
@@ -268,6 +293,30 @@ export class SmartHomeStore {
     }
     const delivered = httpStatus !== null && httpStatus >= 200 && httpStatus < 300;
     return this.db.transaction(() => this.finishAction(row, on, operation, httpStatus, delivered)).immediate();
+  }
+
+  async pulse(id: string, on: boolean, operation: string, run: () => Promise<ActionResult>): Promise<ActionResult> {
+    const started = this.beginAction(id, on, 'yandex', operation);
+    if (!started.row) return started.result;
+    let result: ActionResult;
+    try {
+      result = on ? await run() : { status: 'DONE' };
+    } catch {
+      result = { status: 'ERROR', error_code: 'DEVICE_UNREACHABLE' };
+    }
+    this.db.prepare('UPDATE smart_home_operations SET finished = ?, status = ?, error_code = ? WHERE id = ?')
+      .run(Date.now(), result.status, result.error_code ?? null, operation);
+    return result;
+  }
+
+  rejectPulse(id: string, operation: string): ActionResult {
+    const now = Date.now();
+    this.db.prepare(`
+      INSERT OR IGNORE INTO smart_home_operations
+        (id, device_id, requested, source, started, finished, previous, status, error_code)
+      VALUES (?, ?, 1, 'yandex', ?, ?, 0, 'ERROR', 'INVALID_ACTION')
+    `).run(operation, id, now, now);
+    return { status: 'ERROR', error_code: 'INVALID_ACTION' };
   }
 
   private finishAction(row: SwitchRow, on: boolean, operation: string, httpStatus: number | null, delivered: boolean): ActionResult {

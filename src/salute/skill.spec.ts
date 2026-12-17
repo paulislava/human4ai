@@ -344,3 +344,16 @@ it('сохраняет Джой в произвольном ответе', async
     expect(result.json.payload.pronounceText).toMatch(/^Передал agent\./);
   } finally { db.close(); }
 });
+
+it.each(['пропуск вопроса', 'пропусти вопрос'])('пропускает прочитанный вопрос по команде «%s»', async (text) => {
+  const { db, app, store, service } = fixture();
+  try {
+    const first = service.create({ client: 'a', channel: 'voice', question: 'Первый?' });
+    const next = service.create({ client: 'b', channel: 'voice', question: 'Второй?' });
+    await call(app, utterance(1, 'Ответь агенту', { newSession: true }));
+    const result = await call(app, utterance(2, text));
+    expect(result.json.payload.pronounceText).toContain('Пропустил');
+    expect(store.get(first.id)?.status).toBe('skipped');
+    expect(store.get(next.id)?.status).toBe('pending');
+  } finally { db.close(); }
+});
