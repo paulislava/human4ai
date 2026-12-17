@@ -16,7 +16,7 @@ export interface SaluteSkillOptions {
 const DIALOGUE_TTL_MS = 10 * 60 * 1000;
 const INVOCATION = /^\s*(?:(?:салют|джой|сбер|афина)[\s,]+)?(?:(?:запусти|открой|включи)\s+(?:навык\s+)?)?(?:(?:ответь|скажи|передай)\s+(?:моему\s+)?агенту|(?:запусти|открой|включи)\s+моего\s+агента)(?=[\s,.:!?…—–-]|$)[\s,.:!?…—–-]*/iu;
 const WAKE_WORD = /^\s*(?:салют|джой|сбер|афина)[\s,.:!?…—–-]+/iu;
-const STUDIO_ALIAS = /^(?:моего\s+агента|мой\s+агент)$/iu;
+const STUDIO_ALIAS = /^(?:(?:запусти|открой|включи)\s+(?:навык\s+)?)?(?:агента?|моего\s+агента|мой\s+агент)$/iu;
 const ENROLLMENT_PHRASE = /^привяз(?:ать|и)\s+владельца\s+(.+)$/iu;
 const DIGIT_WORDS = ['ноль', 'один', 'два', 'три', 'четыре', 'пять', 'шесть', 'семь', 'восемь', 'девять'];
 
@@ -104,7 +104,7 @@ export function createSaluteSkillRouter(
     const isReadCommand = isVoiceQueueList(queueText) || isVoiceQuestionRepeat(queueText) ||
       voiceQuestionNumber(queueText) !== undefined;
     const commandText = isReadCommand ? queueText : invocationText;
-    const launchAlias = payload.new_session === true && STUDIO_ALIAS.test(normalizeUtterance(raw));
+    const launchAlias = payload.new_session === true && STUDIO_ALIAS.test(normalizeUtterance(raw.replace(WAKE_WORD, '')));
     const utterance = launchAlias ? '' : commandText;
     const normalized = typeof payload.message?.asr_normalized_message === 'string'
       ? normalizeUtterance(payload.message.asr_normalized_message)

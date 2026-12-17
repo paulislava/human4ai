@@ -242,16 +242,24 @@ it('открывает навык по новой фразе запуска', as
   } finally { db.close(); }
 });
 
-it('передаёт свободный ответ, текст которого совпадает с именем навыка', async () => {
+it.each(['Агент', 'Мой агент'])('передаёт имя «%s», когда его явно продиктовали как ответ', async (answer) => {
   const { db, app, store, service } = fixture();
   try {
     const question = service.create({ client: 'agent', channel: 'voice', question: 'Как назвать проект?' });
-    await call(app, utterance(1, 'Джой, передай моему агенту Мой агент', { newSession: true }));
-    expect(store.get(question.id)?.answer).toBe('Мой агент');
+    await call(app, utterance(1, `Джой, передай моему агенту ${answer}`, { newSession: true }));
+    expect(store.get(question.id)?.answer).toBe(answer);
   } finally { db.close(); }
 });
 
-it.each(['Моего агента', 'Мой агент'])('открывает очередь и предлагает привязку по алиасу «%s»', async (alias) => {
+it.each([
+  'Агент',
+  'Агента',
+  'Мой агент',
+  'Моего агента',
+  'Ответь агенту',
+  'Джой, запусти Агента',
+  'Салют, открой навык Мой агент',
+])('открывает очередь и предлагает привязку по алиасу «%s»', async (alias) => {
   const options = { ...baseOptions, allowedUsers: [], enrollment: { code: '82001547', expiresAt: Date.now() + 60_000 } };
   const unknown = fixture(options);
   try {
