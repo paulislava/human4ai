@@ -377,11 +377,11 @@ export class TelegramClient {
    * Переписывает текст своего сообщения — так вопрос в переписке превращается в
    * отметку «ответ принят», а не остаётся висеть с полем для ответа.
    */
-  async editMessageText(messageId: number, text: string): Promise<void> {
-    if (!this.isConfigured()) return;
+  async editMessageText(messageId: number, text: string): Promise<boolean> {
+    if (!this.isConfigured()) return false;
 
     try {
-      await axios.post(
+      const response = await axios.post(
         `${this.apiUrl()}/editMessageText`,
         {
           chat_id: config.telegram.chatId,
@@ -391,8 +391,11 @@ export class TelegramClient {
         },
         requestOptions({ timeout: 15_000 }),
       );
+      return response.data?.ok === true;
     } catch (error) {
+      if (telegramBadRequest(error, /message is not modified/i)) return true;
       console.error('Telegram editMessageText:', (error as Error).message);
+      return false;
     }
   }
 

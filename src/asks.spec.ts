@@ -32,6 +32,7 @@ function fakeTelegram() {
     },
     editMessageText: async (messageId: number, text: string) => {
       edited.push({ messageId, text });
+      return true;
     },
   } as unknown as TelegramClient;
 
@@ -878,6 +879,71 @@ describe('приборка в переписке после выдачи отв�
     return { ...setup, ask, anchorId, promptId };
   }
 
+  it.each(['voice', 'poll'] as const)('закрывает опрос и показывает принятый ответ: %s', async (source) => {
+    const setup = makeService();
+    const ask = setup.service.create({ client: 'test', channel: 'voice', question: 'Яблоко или персик?', context: 'Проверка', options: ['Яблоко', 'Персик'] });
+    const running = setup.service.run(ask.id);
+    await flush();
+    const stored = setup.store.get(ask.id)!;
+    if (source === 'voice') setup.service.answerVoiceHead('Персик');
+    else setup.service.handlePollAnswer(stored.telegramPollId!, [1]);
+    await running;
+    setup.service.takeAnswer(ask.id);
+    await flush();
+    setup.service.takeAnswer(ask.id);
+    await flush();
+    expect(setup.deleted).toEqual([stored.telegramMessageId]);
+    expect(setup.edited).toHaveLength(1);
+    expect(setup.edited[0]).toMatchObject({ messageId: stored.telegramAnchorMessageId });
+    expect(setup.edited[0].text).toContain('Яблоко или персик?');
+    expect(setup.edited[0].text).toContain('Проверка');
+    expect(setup.edited[0].text).toContain('Ответ: Персик');
+  });
+
+  it('ограничивает длинный ответ и не разрезает эмодзи', async () => {
+    const setup = makeService();
+    const ask = setup.service.create({ client: 'test', question: 'Вопрос?', channel: 'voice', options: ['Да', 'Нет'] });
+    const running = setup.service.run(ask.id);
+    await flush();
+    setup.service.answerVoiceHead('🍑'.repeat(4096));
+    await running;
+    setup.service.takeAnswer(ask.id);
+    await flush();
+    const text = setup.edited[0].text;
+    expect(text.length).toBeLessThanOrEqual(4096);
+    expect(text).toContain('✅ Ответ принят');
+    expect(text).toContain('Ответ: 🍑');
+    expect(text).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
+  });
+
+  it('сохраняет опрос при неуспешном редактировании исходного поста', async () => {
+    const setup = makeService();
+    jest.spyOn(setup.telegram, 'editMessageText').mockResolvedValue(false);
+    const ask = setup.service.create({ client: 'test', question: 'Выбор?', options: ['Да', 'Нет'] });
+    const running = setup.service.run(ask.id);
+    await flush();
+    const stored = setup.store.get(ask.id)!;
+    setup.service.handlePollAnswer(stored.telegramPollId!, [0]);
+    await running;
+    setup.service.takeAnswer(ask.id);
+    await flush();
+    expect(setup.deleted).not.toContain(stored.telegramMessageId);
+  });
+
+  it('сохраняет принятый ответ при отказе Telegram удалить опрос', async () => {
+    const setup = makeService();
+    jest.spyOn(setup.telegram, 'deleteMessage').mockResolvedValue(false);
+    const ask = setup.service.create({ client: 'test', question: 'Выбор?', options: ['Да', 'Нет'] });
+    const running = setup.service.run(ask.id);
+    await flush();
+    const stored = setup.store.get(ask.id)!;
+    setup.service.handlePollAnswer(stored.telegramPollId!, [0]);
+    await running;
+    expect(setup.service.takeAnswer(ask.id)?.answer).toBe('Да');
+    await flush();
+    expect(setup.edited[0].text).toContain('Ответ: Да');
+  });
+
   it('ответ на секрет удаляется из чата, заголовок треда помечается принятым', async () => {
     const setup = await answered('secret');
 
@@ -892,6 +958,7 @@ describe('приборка в переписке после выдачи отв�
     expect(setup.edited[0].messageId).toBe(setup.anchorId);
     expect(setup.edited[0].text).toContain('✅ Ответ принят');
     expect(setup.edited[0].text).toContain('удалён из чата');
+    expect(setup.edited[0].text).not.toContain('значение-ответа');
     // Ответ Павла удалён, поэтому отметка живёт на сообщении бота.
     expect(setup.reactions).toContainEqual({
       messageId: setup.anchorId,

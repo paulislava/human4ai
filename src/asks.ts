@@ -1307,17 +1307,18 @@ export class AskService {
     }
 
     // Правим заголовок треда: он обычный, поэтому редактируется. Приглашение
-    // «ответьте реплаем» после ответа только мешает — убираем его, а опрос
-    // оставляем: в нём виден сделанный выбор.
+    // «ответьте реплаем» и опрос после ответа больше не нужны.
+    let edited = false;
     if (ask.telegramAnchorMessageId) {
-      await this.telegram.editMessageText(
+      edited = await this.telegram.editMessageText(
         ask.telegramAnchorMessageId,
         this.buildTakenText(ask, secretReplyDeleted),
       );
       // Отметка на сообщении бота видна в списке тем после закрытия вопроса.
       await this.telegram.setReaction(ask.telegramAnchorMessageId, REACTIONS.done);
     }
-    if (ask.telegramMessageId && !ask.telegramPollId) {
+    if (ask.telegramMessageId && ask.telegramMessageId !== ask.telegramAnchorMessageId
+      && (!ask.telegramPollId || edited)) {
       await this.telegram.deleteMessage(ask.telegramMessageId);
     }
     // Общая тема остаётся открытой для следующих вопросов сессии.
@@ -1337,12 +1338,21 @@ export class AskService {
   private buildTakenText(ask: Ask, secretReplyDeleted?: boolean): string {
     const lines = ['✅ Ответ принят', '', ask.question];
 
+    if (ask.kind === 'text' && ask.answer !== null) lines.push('', `Ответ: ${ask.answer}`);
     if (ask.context) lines.push('', `Кто просил: ${ask.context}`);
     if (secretReplyDeleted === true) lines.push('', 'Ваш ответ удалён из чата — это был секрет.');
     if (secretReplyDeleted === false) lines.push('', 'Telegram не подтвердил удаление ответа.');
     if (ask.channel === 'voice') lines.push('', 'Вопрос закрыт.');
 
-    return lines.join('\n');
+    const full = lines.join('\n');
+    if (full.length <= 4096) return full;
+    // При ограничении Telegram сначала сохраняем заголовок и ответ.
+    const prioritized = ask.kind === 'text' && ask.answer !== null
+      ? [lines[0], '', `Ответ: ${ask.answer}`, '', ask.question, ...(ask.context ? ['', `Кто просил: ${ask.context}`] : [])].join('\n')
+      : full;
+    let truncated = prioritized.slice(0, 4095);
+    if (/[\uD800-\uDBFF]$/.test(truncated)) truncated = truncated.slice(0, -1);
+    return `${truncated}…`;
   }
 
   /** Клиент сообщил, что значение не подошло: спрашиваем заново. */
