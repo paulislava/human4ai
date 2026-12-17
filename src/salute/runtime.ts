@@ -18,7 +18,7 @@ export interface SaluteRuntime {
   speakLocal(speakerId: string, text: string, isCurrent?: () => boolean): Promise<void>;
   speakCloud(speakerId: string, text: string, isCurrent?: () => boolean): Promise<void>;
   listVoiceEvents(homeId: string): Promise<SaluteVoiceEvent[]>;
-  provisionVoiceScenario(homeId: string, name: string, phrase: string): Promise<SaluteVoiceScenario>;
+  provisionVoiceScenario(homeId: string, name: string, phrase: string, aliases?: readonly string[]): Promise<SaluteVoiceScenario>;
   subscribeVoiceEvents(homeId: string, callback: (event: SaluteVoiceEvent) => void | Promise<void>): () => void;
 }
 
@@ -142,7 +142,7 @@ export function createSaluteRuntime(env: NodeJS.ProcessEnv = process.env, inject
     },
     speakCloud: (speakerId, text, isCurrent) => cloud.speak(cloudId(speakerId), text, isCurrent),
     listVoiceEvents: homeId => cloud.listVoiceEvents(homeId),
-    provisionVoiceScenario: (homeId, name, phrase) => cloud.provisionVoiceScenario(homeId, name, phrase),
+    provisionVoiceScenario: (homeId, name, phrase, aliases) => cloud.provisionVoiceScenario(homeId, name, phrase, aliases),
     subscribeVoiceEvents: (homeId, onEvent) => {
       let rejectedToken: string | undefined;
       return subscribeToSaluteEvents({

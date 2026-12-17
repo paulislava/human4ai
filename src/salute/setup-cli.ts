@@ -16,6 +16,12 @@ const SHORTCUTS = {
   skip: 'ответ позже',
 };
 
+const OPTION_ALIASES: Record<string, string[]> = {
+  option1: ['ответь агенту вариант один'],
+  option2: ['ответь агенту вариант два'],
+  option3: ['ответь агенту вариант три'],
+};
+
 async function readRedirect(): Promise<string> {
   let data = '';
   process.stdin.setEncoding('utf8');
@@ -52,7 +58,7 @@ async function main(args: string[]): Promise<void> {
       const scenarioIds: Record<string, string> = {};
       const accounts = new Set<string>();
       for (const [key, phrase] of Object.entries(SHORTCUTS)) {
-        const scenario = await runtime.provisionVoiceScenario(homeId, `Human4AI · ${phrase}`, phrase);
+        const scenario = await runtime.provisionVoiceScenario(homeId, `Human4AI · ${phrase}`, phrase, OPTION_ALIASES[key]);
         scenarioIds[key] = scenario.scenarioId;
         if (scenario.accountId) accounts.add(scenario.accountId);
       }

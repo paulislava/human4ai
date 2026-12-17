@@ -141,6 +141,27 @@ describe('Salute transports', () => {
     }]);
   });
 
+  it('adds another answer phrase to the existing scenario without creating it twice', async () => {
+    let saved: Record<string, unknown> | undefined;
+    const updates: string[] = [];
+    const gateway = jest.fn<ReturnType<Gateway>, Parameters<Gateway>>(async (path, options) => {
+      if (!options?.method) return { scenarios: saved ? [saved] : [] };
+      updates.push(options.method);
+      if (path.endsWith('/run')) throw new Error('Провизия не запускает сценарий');
+      saved = { ...JSON.parse(options.body!), id: 'choice-one', account_id: 'owner' };
+      return saved;
+    });
+    const cloud = new SaluteCloud(gateway, 'test');
+    await cloud.provisionVoiceScenario('home-a', 'Ответ первый', 'ответ первый');
+    const aliases = ['ответь агенту вариант один'];
+    await cloud.provisionVoiceScenario('home-a', 'Ответ первый', 'ответ первый', aliases);
+    await cloud.provisionVoiceScenario('home-a', 'Ответ первый', 'ответ первый', aliases);
+    expect(updates).toEqual(['POST', 'PUT']);
+    expect(saved).toMatchObject({ steps: [{ condition: { nested_conditions_data: {
+      conditions: [{ phrases_data: { phrases: ['ответ первый', ...aliases] } }],
+    } } }] });
+  });
+
   it('never retries after an ambiguous cloud run', async () => {
     const { gateway } = fakeGateway();
     const cloud = new SaluteCloud((path, options) => {

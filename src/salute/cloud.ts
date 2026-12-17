@@ -51,7 +51,7 @@ function isSpeaker(device: SaluteJson): boolean {
   return Array.isArray(device.full_categories) && device.full_categories[0]?.slug === 'sber_speaker';
 }
 
-function scenarioBody(homeId: string, name: string, description: string, phrase: string, tasks: SaluteJson[]): SaluteJson {
+function scenarioBody(homeId: string, name: string, description: string, phrases: string[], tasks: SaluteJson[]): SaluteJson {
   return {
     name,
     home_id: homeId,
@@ -63,7 +63,7 @@ function scenarioBody(homeId: string, name: string, description: string, phrase:
       tasks,
       condition: {
         type: 'CONDITIONS',
-        nested_conditions_data: { relation: 'OR', conditions: [{ type: 'PHRASES', phrases_data: { phrases: [phrase] } }] },
+        nested_conditions_data: { relation: 'OR', conditions: [{ type: 'PHRASES', phrases_data: { phrases } }] },
       },
     }],
   };
@@ -155,23 +155,27 @@ export class SaluteCloud {
     return list(await this.gateway(`/scenario/v2/event?${query}`), 'events').flatMap(event => voiceEvent(event, homeId));
   }
 
-  async provisionVoiceScenario(homeId: string, name: string, phrase: string): Promise<SaluteVoiceScenario> {
-    if (!homeId || !name.trim() || !/^[а-яё]+(?: +[а-яё]+)*$/iu.test(phrase) || phrase.length > 100) {
+  async provisionVoiceScenario(homeId: string, name: string, phrase: string, aliases: readonly string[] = []): Promise<SaluteVoiceScenario> {
+    const phrases = [...new Set([phrase, ...aliases])];
+    if (!homeId || !name.trim() || phrases.some(text => !/^[а-яё]+(?: +[а-яё]+)*$/iu.test(text) || text.length > 100)) {
       throw new Error('Некорректная фраза сценария Салюта');
     }
     const marker = `human4ai:answer:${scenarioKey(homeId, phrase)}`;
     return this.serialized(marker, async () => {
       const existing = await this.findScenario(homeId, marker);
+      const body = scenarioBody(homeId, name, marker, phrases, []);
       if (existing) {
-        if (!this.isExactVoiceScenario(existing, phrase)) throw new Error('Настроенный сценарий ответа Салюта изменён');
-        return identifyVoiceScenario(existing);
+        const scenario = identifyVoiceScenario(existing);
+        if (this.isExactVoiceScenario(existing, phrases)) return scenario;
+        if (!this.isExactVoiceScenario(existing, [phrase])) throw new Error('Настроенный сценарий ответа Салюта изменён');
+        const response = await this.gateway(`${SCENARIOS}/${encodeURIComponent(scenario.scenarioId)}`, jsonRequest('PUT', body));
+        return { ...scenario, accountId: string(object(unwrap(response)).account_id) ?? scenario.accountId };
       }
-      const body = scenarioBody(homeId, name, marker, phrase, []);
       return identifyVoiceScenario(object(unwrap(await this.gateway(SCENARIOS, jsonRequest('POST', body)))));
     });
   }
 
-  private isExactVoiceScenario(scenario: SaluteJson, phrase: string): boolean {
+  private isExactVoiceScenario(scenario: SaluteJson, expected: readonly string[]): boolean {
     if (scenario.is_active !== true || !Array.isArray(scenario.steps) || scenario.steps.length !== 1) return false;
     const step = object(scenario.steps[0]);
     if (step.tasks != null && (!Array.isArray(step.tasks) || step.tasks.length !== 0)) return false;
@@ -179,7 +183,7 @@ export class SaluteCloud {
     const nested = object(condition.nested_conditions_data).conditions;
     const leaf = Array.isArray(nested) && nested.length === 1 ? object(nested[0]) : condition;
     const phrases = object(leaf.phrases_data).phrases;
-    return leaf.type === 'PHRASES' && Array.isArray(phrases) && phrases.length === 1 && phrases[0] === phrase;
+    return leaf.type === 'PHRASES' && Array.isArray(phrases) && phrases.length === expected.length && expected.every(text => phrases.includes(text));
   }
 
   private async findScenario(homeId: string, marker: string): Promise<SaluteJson | undefined> {
@@ -219,7 +223,7 @@ export class SaluteCloud {
           const cached = this.ttsScenarios.get(homeId);
           if (cached) return cached;
           const existing = await this.findScenario(homeId, marker);
-          const initial = scenarioBody(homeId, TTS_NAME, marker, guard, []);
+          const initial = scenarioBody(homeId, TTS_NAME, marker, [guard], []);
           const saved = existing ?? object(unwrap(await this.gateway(SCENARIOS, jsonRequest('POST', initial))));
           const { scenarioId } = identifyVoiceScenario(saved);
           this.ttsScenarios.set(homeId, scenarioId);
@@ -228,7 +232,7 @@ export class SaluteCloud {
         const update = async (scenarioId: string) => {
           checkCurrent(isCurrent);
           await this.gateway(`${SCENARIOS}/${encodeURIComponent(scenarioId)}`,
-            jsonRequest('PUT', scenarioBody(homeId, TTS_NAME, marker, guard, [task])));
+            jsonRequest('PUT', scenarioBody(homeId, TTS_NAME, marker, [guard], [task])));
         };
         let scenarioId = await getScenarioId();
         try {
