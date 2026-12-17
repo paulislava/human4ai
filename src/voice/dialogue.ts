@@ -47,14 +47,14 @@ export function normalizeUtterance(text: string): string {
   return text.trim().replace(/^[\s,.!?…—–-]+|[\s,.!?…—–-]+$/g, '');
 }
 
-function normalizeAnswer(utterance: string, options: string[]): string {
-  if (!options.length) return utterance;
+export function voiceOption(utterance: string, optionCount: number): number | undefined {
+  if (!optionCount) return;
   const choice = /^(?:вариант\s+)?([0-9]+|[а-яё]+)(?:\s+вариант)?$/iu.exec(utterance)?.[1];
-  if (!choice) return utterance;
+  if (!choice) return;
 
   const wordIndex = OPTION_WORDS.findIndex((words) => words.includes(choice.toLowerCase()));
   const index = wordIndex >= 0 ? wordIndex + 1 : Number(choice);
-  return Number.isInteger(index) && index >= 1 && index <= options.length ? String(index) : utterance;
+  if (Number.isInteger(index) && index >= 1 && index <= optionCount) return index;
 }
 
 function reply(text: string, state: VoiceDialogueState = {}): VoiceDialogueReply {
@@ -146,7 +146,8 @@ export function voiceDialogue(
     return service.skipVoiceHead(expected) ? afterClose('Пропустил.') : reply('Очередь пуста.');
   }
 
-  const answered = service.answerVoiceHead(normalizeAnswer(utterance, head?.options ?? []), expected);
+  const option = voiceOption(utterance, head?.options.length ?? 0);
+  const answered = service.answerVoiceHead(option === undefined ? utterance : String(option), expected);
   if (!answered) return reply('Сейчас никто не спрашивает, ответ некому передать.');
   const who = truncateForSpeech(clean(answered.context ?? '') || clean(answered.client) || 'агенту', 120);
   return afterClose(`Передал ${who}.`);

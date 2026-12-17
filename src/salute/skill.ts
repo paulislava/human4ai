@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { Router } from 'express';
 import type { AskStore, AskService } from '../asks';
-import { normalizeUtterance, voiceDialogue, VoiceDialogueState } from '../voice/dialogue';
+import { normalizeUtterance, voiceDialogue, VoiceDialogueState, voiceOption } from '../voice/dialogue';
 
 export interface SaluteSkillOptions {
   secret: string;
@@ -12,7 +12,7 @@ export interface SaluteSkillOptions {
 }
 
 const DIALOGUE_TTL_MS = 10 * 60 * 1000;
-const INVOCATION = /^\s*(?:салют[\s,]+)?(?:(?:запусти|открой|включи)\s+(?:навык\s+)?)?ответь\s+агенту(?=[\s,.:!?…—–-]|$)[\s,.:!?…—–-]*/iu;
+const INVOCATION = /^\s*(?:(?:салют|джой|сбер|афина)[\s,]+)?(?:(?:запусти|открой|включи)\s+(?:навык\s+)?)?ответь\s+агенту(?=[\s,.:!?…—–-]|$)[\s,.:!?…—–-]*/iu;
 const ENROLLMENT_PHRASE = /^привязать\s+владельца\s+([\d\s-]+)$/iu;
 
 function identifier(value: unknown, maxLength: number): value is string {
@@ -123,9 +123,10 @@ export function createSaluteSkillRouter(
     for (const [key, value] of states) {
       if (value.expiresAt <= now) states.delete(key);
     }
-    const { surface, devicesId } = payload.device ?? {};
-    const dialogueKey = identifier(surface, 64) && identifier(devicesId, 256)
-      ? JSON.stringify([owner, uuid.userChannel, uuid.userId, surface, devicesId])
+    const { surface, deviceId, devicesId } = payload.device ?? {};
+    const speaker = identifier(deviceId, 256) ? deviceId : devicesId;
+    const dialogueKey = identifier(surface, 64) && identifier(speaker, 256)
+      ? JSON.stringify([owner, uuid.userChannel, uuid.userId, surface, speaker])
       : undefined;
     if (messageName === 'CLOSE_APP') {
       if (dialogueKey) states.delete(dialogueKey);
@@ -140,9 +141,12 @@ export function createSaluteSkillRouter(
       return;
     }
 
+    const head = asks.service.currentVoiceQuestion();
+    const directChoice = messageName === 'MESSAGE_TO_SKILL' && !previous.question && !previous.offer
+      && (fresh || INVOCATION.test(raw)) && voiceOption(utterance, head?.options.length ?? 0) !== undefined;
     const result = voiceDialogue(asks, utterance, previous, {
       fresh,
-      requireRead: true,
+      requireRead: !directChoice,
       canContinue: Boolean(dialogueKey),
     });
     if (dialogueKey) states.set(dialogueKey, { state: result.state, expiresAt: now + DIALOGUE_TTL_MS });

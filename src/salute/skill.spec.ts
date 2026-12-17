@@ -161,3 +161,37 @@ it('привязывает владельца только после коман
     db.close();
   }
 });
+
+it('принимает вариант в прямом обращении к Джой и защищает следующий вопрос от повтора', async () => {
+  const { db, app, store, service } = fixture();
+  try {
+    const first = service.create({ client: 'agent', channel: 'voice', question: 'Выбери фрукт', options: ['Персик', 'Яблоко'] });
+    const next = service.create({ client: 'agent', channel: 'voice', question: 'Когда?' });
+    const direct = utterance(1, 'Джой, ответь агенту вариант 1', { newSession: true });
+    await call(app, direct);
+    expect(store.get(first.id)?.answer).toBe('Персик');
+    await call(app, direct);
+    expect(store.get(next.id)?.status).toBe('pending');
+  } finally {
+    db.close();
+  }
+});
+
+it('привязывает последовательность реплик по deviceId реальной SberBoom Mini', async () => {
+  const { db, app, store, service } = fixture();
+  try {
+    const first = service.create({ client: 'agent', channel: 'voice', question: 'Первый?' });
+    const onMini = (id: number, text: string, newSession = false) => {
+      const event = utterance(id, text, { newSession });
+      return { ...event, payload: {
+        ...event.payload, device: { surface: 'SBERBOOM_MINI', deviceId: 'joy-device' },
+      } };
+    };
+    await call(app, onMini(1, 'Ответь агенту', true));
+    const answer = await call(app, onMini(2, 'Проверка Джой'));
+    expect(answer.json.payload.pronounceText).toContain('Передал');
+    expect(store.get(first.id)?.answer).toBe('Проверка Джой');
+  } finally {
+    db.close();
+  }
+});
