@@ -6,7 +6,8 @@ import { TaskStore } from './db';
 import { CaptchaOrchestrator } from './orchestrator';
 import { createServer } from './server';
 import { TelegramClient } from './telegram';
-import { VoiceService } from './voice/voice.service';
+import { truncateForSpeech, VoiceService } from './voice/voice.service';
+import { voiceDialogue } from './voice/dialogue';
 import { BridgeServer } from './bridge/server';
 import { createSaluteRuntime } from './salute/runtime';
 import { createSaluteShortAnswerHandler, SaluteShortAnswerOptions } from './salute/short';
@@ -53,7 +54,16 @@ export async function startRuntime(options: RuntimeOptions = {}) {
     const askService = new AskService(askStore, telegram, config.defaultTimeoutMs, voice);
     if (salute && process.env.SALUTE_SHORT_ANSWERS) {
       const settings = JSON.parse(process.env.SALUTE_SHORT_ANSWERS) as SaluteShortAnswerOptions;
-      const handleShortAnswer = createSaluteShortAnswerHandler({ store: askStore, service: askService }, settings);
+      const queue = { store: askStore, service: askService };
+      const handleShortAnswer = createSaluteShortAnswerHandler(queue, settings, {
+        onAnswerAccepted: async (deviceId) => {
+          await voice.speak('Ответ принят.', deviceId, true, 'salute');
+        },
+        onQueueAsked: (deviceId) => {
+          const { text } = voiceDialogue(queue, 'какие вопросы', {}, { canContinue: false });
+          void voice.speak(truncateForSpeech(text, 1000), deviceId, true, 'salute');
+        },
+      });
       stopSalute = salute.subscribeVoiceEvents(settings.homeId, (event) => { handleShortAnswer(event); });
     }
     const app = createServer(store, orchestrator, { store: askStore, service: askService }, voice, undefined, options.localMcpAuth);

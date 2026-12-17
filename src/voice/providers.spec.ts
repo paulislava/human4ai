@@ -1,3 +1,6 @@
+import Database from 'better-sqlite3';
+import { AskService, AskStore } from '../asks';
+import type { TelegramClient } from '../telegram';
 import { resolveVoiceTarget, Station } from './stations';
 import { VoiceService } from './voice.service';
 
@@ -25,5 +28,55 @@ describe('выбор и доставка на колонки разных сис
     expect(await voice.speak('Готово', 'salute:s', true)).toMatchObject({ ok: true, provider: 'salute', deviceId: 'salute:s' });
     expect(send).toHaveBeenCalledWith(salute, 'Готово');
     expect(bridge.call).not.toHaveBeenCalled();
+  });
+
+  it('передаёт вопрос на Салют без подсказки с фразой активации', async () => {
+    const send = jest.fn(async () => ({ ok: true, detail: 'Мини' }));
+    const voice = new VoiceService(undefined, { stations: async () => [salute], speak: send });
+    const isCurrent = () => true;
+    const question = 'Павел, Какой вариант выбрать?';
+    expect(await voice.speak(question, 'salute:s', true, undefined, isCurrent)).toMatchObject({ ok: true });
+    expect(send).toHaveBeenCalledWith(salute, question, isCurrent);
+  });
+
+  it('сохраняет все десять вариантов при автоматической озвучке длинного вопроса на Салюте', async () => {
+    const send = jest.fn(async (_station: Station, text: string) => ({
+      ok: text.length <= 1000,
+      detail: 'Мини',
+    }));
+    const voice = new VoiceService(undefined, { stations: async () => [salute], speak: send });
+    const db = new Database(':memory:');
+    try {
+      const store = new AskStore(db);
+      const service = new AskService(store, {} as TelegramClient, 10_000, voice);
+      const ask = service.create({
+        client: 'agent',
+        channel: 'voice',
+        station: salute.deviceId,
+        question: 'Что выбрать для проверки? '.repeat(40),
+        options: Array.from({ length: 10 }, (_, index) => `Пункт ${index + 1} ` + 'длинное описание '.repeat(15)),
+      });
+      service.speakHead();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(send).toHaveBeenCalledTimes(1);
+      const text = send.mock.calls[0][1];
+      expect(text.length).toBeLessThanOrEqual(1000);
+      expect(Array.from(text.matchAll(/вариант (\d+): Пункт (\d+) /g), (match) => match.slice(1))).toEqual(
+        ask.options.map((_, index) => [String(index + 1), String(index + 1)]),
+      );
+      expect(text).not.toContain('Чтобы ответить');
+    } finally { db.close(); }
+  });
+
+  it('ограничивает длину произвольной фразы для Салюта', async () => {
+    const send = jest.fn(async (_station: Station, text: string) => ({
+      ok: text.length <= 1000,
+      detail: 'Мини',
+    }));
+    const voice = new VoiceService(undefined, { stations: async () => [salute], speak: send });
+    const result = await voice.speak('Длинное сообщение '.repeat(100), salute.deviceId);
+    expect(result.ok).toBe(true);
+    expect(send.mock.calls[0][1].length).toBeLessThanOrEqual(1000);
   });
 });

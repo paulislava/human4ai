@@ -12,13 +12,13 @@ const options = {
   scenarios: { yes: 'scenario-yes', no: 'scenario-no', skip: 'scenario-skip', option2: 'scenario-two' },
 };
 
-function fixture() {
+function fixture(callbacks?: Parameters<typeof createSaluteShortAnswerHandler>[2]) {
   const db = new Database(':memory:');
   const store = new AskStore(db);
   const speak = jest.fn(async () => ({ ok: true, detail: 'ok', provider: 'salute', deviceId: DEVICE }));
   const voice = { speak, phrase: () => 'Вопрос?' } as unknown as VoiceService;
   const service = new AskService(store, {} as TelegramClient, 60_000, voice);
-  const handle = createSaluteShortAnswerHandler({ store, service }, options);
+  const handle = createSaluteShortAnswerHandler({ store, service }, options, callbacks);
   return { db, store, service, handle, speak };
 }
 
@@ -26,6 +26,32 @@ const NOW = 1_800_000_000_000;
 function event(overrides: Partial<SaluteShortEvent> = {}): SaluteShortEvent {
   return { eventId: 'event', accountId: 'account', homeId: 'home', scenarioId: 'scenario-yes', triggerType: 'PHRASES', occurredAt: NOW + 1000, ...overrides };
 }
+
+it('передаёт следующую озвучку после подтверждения принятого ответа', async () => {
+  let confirm!: () => void;
+  const onAnswerAccepted = jest.fn(() => new Promise<void>(resolve => { confirm = resolve; }));
+  const { db, service, store, handle, speak } = fixture({ onAnswerAccepted });
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(NOW);
+  try {
+    const first = service.create({ client: 'alpha', channel: 'voice', question: 'Первый?', station: DEVICE });
+    service.create({ client: 'beta', channel: 'voice', question: 'Второй?', station: DEVICE });
+    service.speakHead();
+    await Promise.resolve();
+    clock.mockReturnValue(NOW + 2000);
+
+    expect(handle(event())).toBe(true);
+    expect(store.get(first.id)?.answer).toBe('да');
+    expect(onAnswerAccepted).toHaveBeenCalledWith(DEVICE);
+    expect(speak).toHaveBeenCalledTimes(1);
+    confirm();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(speak).toHaveBeenCalledTimes(2);
+  } finally {
+    await new Promise(resolve => setImmediate(resolve));
+    clock.mockRestore();
+    db.close();
+  }
+});
 
 it('закрывает точно доставленный вопрос и не применяет повторы и старые события к следующему', async () => {
   const { db, store, service, handle } = fixture();
@@ -89,10 +115,77 @@ it('игнорирует чужие и не голосовые события, �
       expect(handle(invalid)).toBe(false);
       expect(store.get(ask.id)?.status).toBe('pending');
     }
-    expect(handle(event({ scenarioId: 'scenario-skip' }))).toBe(true);
+    expect(handle(event({ triggerType: 'UNREPORTED', scenarioId: 'foreign' }))).toBe(false);
+    expect(handle(event({ triggerType: 'UNREPORTED', scenarioId: 'scenario-skip' }))).toBe(true);
     expect(store.get(ask.id)?.status).toBe('skipped');
   } finally {
     clock.mockRestore();
     db.close();
   }
+});
+
+it('принимает десятый вариант из нового сценария', async () => {
+  const { db, store, service } = fixture();
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(NOW);
+  try {
+    const handle = createSaluteShortAnswerHandler({ store, service }, { ...options, scenarios: { option10: 'ten' } });
+    const question = service.create({ client: 'alpha', channel: 'voice', question: 'Выбор?', station: DEVICE, options: Array.from({ length: 10 }, (_, i) => `Пункт ${i + 1}`) });
+    service.speakHead();
+    await Promise.resolve();
+    clock.mockReturnValue(NOW + 2000);
+    expect(handle(event({ scenarioId: 'ten' }))).toBe(true);
+    expect(store.get(question.id)?.answer).toBe('Пункт 10');
+  } finally { clock.mockRestore(); db.close(); }
+});
+
+it('сообщает запрос очереди без вопроса один раз и не принимает чужие события', () => {
+  const { db, store, service } = fixture();
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(NOW + 2000);
+  const onQueueAsked = jest.fn();
+  try {
+    const handle = createSaluteShortAnswerHandler({ store, service }, { ...options, scenarios: { queue: 'queue' } }, { onQueueAsked });
+    expect(handle(event({ scenarioId: 'queue', accountId: 'foreign' }))).toBe(false);
+    expect(handle(event({ scenarioId: 'queue' }))).toBe(true);
+    expect(handle(event({ scenarioId: 'queue' }))).toBe(false);
+    expect(onQueueAsked).toHaveBeenCalledTimes(1);
+    expect(onQueueAsked).toHaveBeenCalledWith(DEVICE);
+  } finally { clock.mockRestore(); db.close(); }
+});
+
+it('сообщает только принятый ответ, но не пропуск', async () => {
+  const { db, store, service } = fixture();
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(NOW);
+  const onAnswerAccepted = jest.fn();
+  try {
+    const handle = createSaluteShortAnswerHandler({ store, service }, options, { onAnswerAccepted });
+    service.create({ client: 'a', channel: 'voice', question: 'Первый?', station: DEVICE });
+    service.create({ client: 'b', channel: 'voice', question: 'Второй?', station: DEVICE });
+    service.speakHead(); await Promise.resolve();
+    clock.mockReturnValue(NOW + 2000);
+    expect(handle(event())).toBe(true);
+    expect(handle(event())).toBe(false);
+    expect(onAnswerAccepted).toHaveBeenCalledTimes(1);
+    expect(onAnswerAccepted).toHaveBeenCalledWith(DEVICE);
+    await Promise.resolve(); clock.mockReturnValue(NOW + 4000);
+    expect(handle(event({ eventId: 'skip', scenarioId: 'scenario-skip', occurredAt: NOW + 3000 }))).toBe(true);
+    expect(onAnswerAccepted).toHaveBeenCalledTimes(1);
+    await new Promise(resolve => setImmediate(resolve));
+  } finally { await new Promise(resolve => setImmediate(resolve)); clock.mockRestore(); db.close(); }
+});
+
+it('запрос очереди не закрывает активный вопрос и исключает конфликтующие ID', async () => {
+  const { db, store, service } = fixture();
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(NOW);
+  const onQueueAsked = jest.fn();
+  try {
+    const question = service.create({ client: 'a', channel: 'voice', question: 'Вопрос?', station: DEVICE });
+    service.speakHead(); await Promise.resolve();
+    clock.mockReturnValue(NOW + 2000);
+    const handle = createSaluteShortAnswerHandler({ store, service }, { ...options, scenarios: { queue: 'queue' } }, { onQueueAsked });
+    expect(handle(event({ scenarioId: 'queue' }))).toBe(true);
+    expect(store.get(question.id)?.status).toBe('pending');
+    const duplicate = createSaluteShortAnswerHandler({ store, service }, { ...options, scenarios: { queue: 'shared', yes: 'shared' } }, { onQueueAsked });
+    expect(duplicate(event({ eventId: 'other', scenarioId: 'shared' }))).toBe(false);
+    expect(onQueueAsked).toHaveBeenCalledTimes(1);
+  } finally { await new Promise(resolve => setImmediate(resolve)); clock.mockRestore(); db.close(); }
 });

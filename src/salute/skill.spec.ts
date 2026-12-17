@@ -60,7 +60,7 @@ it('читает первый вопрос, принимает вариант и
 
     const answer = utterance(2, 'второй вариант');
     const result = await call(app, answer);
-    expect(result.json.payload.pronounceText).toContain('Передал alpha');
+    expect(result.json.payload.pronounceText).toMatch(/^Ответ принят\./);
     expect(store.get(first.id)?.answer).toBe('Яблоко');
     expect(result.json.payload.pronounceText).toContain('Когда?');
     await call(app, answer);
@@ -222,4 +222,125 @@ it('привязывает последовательность реплик п�
   } finally {
     db.close();
   }
+});
+
+it.each(['ответь', 'скажи', 'передай'])('передаёт текст после «%s моему агенту»', async (verb) => {
+  const { db, app, store, service } = fixture();
+  try {
+    const question = service.create({ client: 'agent', channel: 'voice', question: 'Что сделать?' });
+    await call(app, utterance(1, `Джой, ${verb} моему агенту: Привет, проверь сборку!`, { newSession: true }));
+    expect(store.get(question.id)?.answer).toBe('Привет, проверь сборку');
+  } finally { db.close(); }
+});
+
+it('открывает навык по новой фразе запуска', async () => {
+  const { db, app, service } = fixture();
+  try {
+    service.create({ client: 'agent', channel: 'voice', question: 'Что сделать?' });
+    const result = await call(app, utterance(1, 'Джой, запусти моего агента', { newSession: true }));
+    expect(result.json.payload.pronounceText).toContain('Что сделать?');
+  } finally { db.close(); }
+});
+
+it('передаёт свободный ответ, текст которого совпадает с именем навыка', async () => {
+  const { db, app, store, service } = fixture();
+  try {
+    const question = service.create({ client: 'agent', channel: 'voice', question: 'Как назвать проект?' });
+    await call(app, utterance(1, 'Джой, передай моему агенту Мой агент', { newSession: true }));
+    expect(store.get(question.id)?.answer).toBe('Мой агент');
+  } finally { db.close(); }
+});
+
+it.each(['Моего агента', 'Мой агент'])('открывает очередь и предлагает привязку по алиасу «%s»', async (alias) => {
+  const options = { ...baseOptions, allowedUsers: [], enrollment: { code: '82001547', expiresAt: Date.now() + 60_000 } };
+  const unknown = fixture(options);
+  try {
+    const result = await call(unknown.app, utterance(1, alias, { newSession: true }));
+    expect(result.json.payload).toMatchObject({ finished: false, auto_listening: true });
+    expect(result.json.payload.pronounceText).toContain('восемь цифр');
+  } finally { unknown.db.close(); }
+  const known = fixture();
+  try {
+    const question = known.service.create({ client: 'agent', channel: 'voice', question: 'Что сделать?' });
+    const result = await call(known.app, utterance(1, alias, { newSession: true }));
+    expect(result.json.payload.pronounceText).toContain('Что сделать?');
+    expect(known.store.get(question.id)?.status).toBe('pending');
+  } finally { known.db.close(); }
+});
+
+it('принимает код привязки из asr_normalized_message', async () => {
+  const { db, app } = fixture({ ...baseOptions, allowedUsers: [], enrollment: { code: '82001547', expiresAt: Date.now() + 60_000 } });
+  try {
+    const request = utterance(1, 'неразборчиво');
+    Object.assign(request.payload.message, { asr_normalized_message: 'Привязать владельца восемь два ноль ноль один пять четыре семь' });
+    expect((await call(app, request)).json.payload.pronounceText).toBe('Владелец привязан.');
+  } finally { db.close(); }
+});
+
+it('открывает очередь по RUN_APP без message', async () => {
+  const { db, app, service } = fixture();
+  try {
+    service.create({ client: 'agent', channel: 'voice', question: 'Что сделать?' });
+    const request = utterance(1, '');
+    const { message, ...payload } = request.payload;
+    const result = await call(app, { ...request, messageName: 'RUN_APP', payload });
+    expect(result.json.payload.pronounceText).toContain('Что сделать?');
+  } finally { db.close(); }
+});
+
+it.each([
+  'Джой, Какие вопросы в очереди?',
+  'Джой очередь вопросов',
+  'Очередь вопросов',
+  'Джой, запусти моего агента, какие вопросы в очереди?',
+])('читает всю очередь по входной реплике «%s»', async (text) => {
+  const { db, app, store, service } = fixture();
+  try {
+    const first = service.create({ client: 'alpha', channel: 'voice', question: 'Проверить сборку?' });
+    const next = service.create({ client: 'beta', channel: 'voice', question: 'Обновить зависимости?' });
+    const result = await call(app, utterance(1, text, { newSession: true }));
+    expect(result.json.payload.pronounceText).toBe('1. Проверить сборку? 2. Обновить зависимости?');
+    expect(store.get(first.id)?.status).toBe('pending');
+    expect(store.get(next.id)?.status).toBe('pending');
+  } finally { db.close(); }
+});
+
+it.each([
+  ['ответ второй', 2], ['вариант два', 2], ['ответ два', 2], ['вариант второй', 2],
+  ['ответ первый', 1], ['вариант три', 3], ['ответ четвёртый', 4], ['вариант пять', 5],
+  ['ответ 6', 6], ['вариант седьмой', 7], ['ответ восемь', 8], ['вариант 9', 9],
+  ['ответ десятый', 10], ['вариант десять', 10], ['ответ 10', 10], ['10', 10],
+] as const)('принимает «%s» как вариант %d', async (text, index) => {
+  const { db, app, store, service } = fixture();
+  try {
+    const options = Array.from({ length: 10 }, (_, i) => `Пункт ${i + 1}`);
+    const question = service.create({ client: 'agent', channel: 'voice', question: 'Что выбрать?', options });
+    const start = await call(app, utterance(1, 'Джой, запусти моего агента', { newSession: true }));
+    expect(start.json.payload.pronounceText).toContain('вариант 10: Пункт 10');
+    const result = await call(app, utterance(2, text));
+    expect(store.get(question.id)?.answer).toBe(options[index - 1]);
+    expect(result.json.payload.pronounceText).toMatch(/^Ответ принят\./);
+  } finally { db.close(); }
+});
+
+it('в прямом обращении принимает десятый вариант и подтверждает ответ', async () => {
+  const { db, app, store, service } = fixture();
+  try {
+    const options = Array.from({ length: 10 }, (_, i) => `Пункт ${i + 1}`);
+    const question = service.create({ client: 'agent', channel: 'voice', question: 'Что выбрать?', options });
+    const result = await call(app, utterance(1, 'Джой, передай моему агенту ответ десять', { newSession: true }));
+    expect(store.get(question.id)?.answer).toBe(options[9]);
+    expect(result.json.payload).toMatchObject({ pronounceText: 'Ответ принят. Очередь пуста.', finished: true });
+  } finally { db.close(); }
+});
+
+it('сохраняет Джой в произвольном ответе', async () => {
+  const { db, app, store, service } = fixture();
+  try {
+    const question = service.create({ client: 'agent', channel: 'voice', question: 'Кто это?' });
+    await call(app, utterance(1, 'Запусти моего агента', { newSession: true }));
+    const result = await call(app, utterance(2, 'Джой умеет отвечать'));
+    expect(store.get(question.id)?.answer).toBe('Джой умеет отвечать');
+    expect(result.json.payload.pronounceText).toMatch(/^Передал agent\./);
+  } finally { db.close(); }
 });

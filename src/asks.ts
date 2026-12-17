@@ -762,7 +762,7 @@ export class AskService {
     });
     const question = { id: head.id, attempt: head.attempt ?? 0 };
     const isCurrent = () => this.currentVoiceQuestion(question) !== null;
-    const delivery = this.voice.speak(phrase, head.station, head.strictStation === true, undefined, isCurrent, true);
+    const delivery = this.voice.speak(phrase, head.station, head.strictStation === true, undefined, isCurrent);
     void delivery.then(({ ok, detail, provider, deviceId, outcomeUnknown }) => {
       console.log(`[ask] ${head.id}: озвучен=${ok} (${detail})`);
       if (!isCurrent()) return;

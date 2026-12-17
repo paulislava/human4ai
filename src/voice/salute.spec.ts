@@ -2,9 +2,21 @@ import { BridgeCallError, BridgeServer } from '../bridge/server';
 import { SaluteSendError } from '../salute/http';
 import type { SaluteRuntime } from '../salute/runtime';
 import { createSaluteVoice } from './salute';
-import type { Station } from './stations';
+import { config } from '../config';
+import { Station, resolveVoiceTarget, withStationMetadata } from './stations';
 
 const mini: Station = { deviceId: 'salute:mini', host: '', port: 20000, platform: 'salute', label: 'Мини', provider: 'salute' };
+
+it('выбирает колонку Салюта по заданному имени с префиксом устройства', () => {
+  const previous = config.voice.stationNames;
+  try {
+    config.voice.stationNames = 'alice-device:Миди,salute:mini:Джой';
+    const stations = withStationMetadata([{ ...mini, room: 'Гостиная' }]);
+    expect(resolveVoiceTarget(stations, 'Джой')).toMatchObject({ deviceId: 'salute:mini', room: 'Гостиная' });
+  } finally {
+    config.voice.stationNames = previous;
+  }
+});
 
 function setup(connected: boolean) {
   const speakLocal = jest.fn(async () => {});

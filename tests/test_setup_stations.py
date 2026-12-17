@@ -58,11 +58,11 @@ class StationSetupTests(unittest.TestCase):
 
     def test_shortcuts_bind_only_discovered_speaker_home_and_six_distinct_scenarios(self):
         speakers = [{'id': 'mini', 'homeId': 'home-1', 'name': 'Мини'}]
-        ids = {name: 'id-' + name for name in ('yes', 'no', 'skip', 'option1', 'option2', 'option3')}
+        ids = {name: 'id-' + name for name in ('yes', 'no', 'skip', 'queue', *('option' + str(i) for i in range(1, 11)))}
         with patch.object(module, 'salute_inventory', return_value=speakers), \
              patch.object(module, 'salute_cli', return_value={'homeId': 'home-1', 'accountId': 'owner', 'scenarioIds': ids}) as cli:
             module.setup_shortcuts(self.env, 'salute:mini')
-        cli.assert_called_once_with(unittest.mock.ANY, ['shortcuts', 'home-1'])
+        cli.assert_called_once_with(unittest.mock.ANY, ['shortcuts', 'home-1', 'mini'])
         _, values = module.settings(self.env)
         self.assertEqual(json.loads(values['SALUTE_SHORT_ANSWERS']), {
             'homeId': 'home-1', 'accountId': 'owner', 'deviceId': 'salute:mini', 'scenarios': ids,

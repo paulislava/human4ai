@@ -776,7 +776,7 @@ describe('MCP', () => {
 
       expect(response.body.result.structuredContent.status).toBe('pending');
       await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(speak).toHaveBeenCalledWith('вопрос: Вопрос в режиме AFK?', null, false, undefined, expect.any(Function), true);
+      expect(speak).toHaveBeenCalledWith('вопрос: Вопрос в режиме AFK?', null, false, undefined, expect.any(Function));
       expect(setup.sent.some((text) => text.includes('Вопрос в режиме AFK?'))).toBe(true);
       setup.service.cancel(response.body.result.structuredContent.id);
     } finally {

@@ -8,7 +8,10 @@ import { LocalSocket, SaluteLocalCommand, speakSaluteLocal } from './local';
 
 const devices = [
   { id: 'speaker-a', name: { name: 'СберБум' }, group_ids: ['room-a'], full_categories: [{ slug: 'sber_speaker' }] },
-  { id: 'speaker-b', name: 'СберБум Мини', group_ids: ['home-a'], full_categories: [{ slug: 'sber_speaker' }] },
+  {
+    id: 'speaker-b', name: { name: 'SberBoom Mini' }, group_ids: ['room-a'],
+    device_info: { product_id: 'sberboom-mini' }, full_categories: [{ slug: 'default' }],
+  },
   { id: 'speaker-c', name: 'СберБум Сателлит', group_ids: ['home-b'], full_categories: [{ slug: 'sber_speaker' }] },
   { id: 'lamp-a', name: 'Лампа', group_ids: ['room-a'], full_categories: [{ slug: 'light' }] },
 ];
@@ -90,7 +93,7 @@ describe('Salute transports', () => {
     const { gateway } = fakeGateway();
     await expect(new SaluteCloud(gateway).speakers()).resolves.toEqual([
       { id: 'speaker-a', name: 'СберБум', homeId: 'home-a', homeName: 'Квартира', roomId: 'room-a', roomName: 'Гостиная' },
-      { id: 'speaker-b', name: 'СберБум Мини', homeId: 'home-a', homeName: 'Квартира' },
+      { id: 'speaker-b', name: 'SberBoom Mini', homeId: 'home-a', homeName: 'Квартира', roomId: 'room-a', roomName: 'Гостиная' },
       { id: 'speaker-c', name: 'СберБум Сателлит', homeId: 'home-b', homeName: 'Дом' },
     ]);
   });
@@ -101,6 +104,8 @@ describe('Salute transports', () => {
     await Promise.all([cloud.speak('speaker-a', 'Один'), cloud.speak('speaker-b', 'Два')]);
     await expect(cloud.speak('speaker-a', 'Три', () => false)).rejects.toMatchObject({ delivery: 'not_sent' });
     expect(changes).toEqual([['update', 'Один'], ['run', 'Один'], ['update', 'Два'], ['run', 'Два']]);
+    const creation = gateway.mock.calls.find(([path, req]) => path === '/scenario/v2/scenario' && req?.method === 'POST')?.[1];
+    expect(JSON.parse(creation!.body!).steps[0].tasks).toEqual([{ type: 'PRONOUNCE_COMMAND', pronounce_data: { device_ids: ['speaker-a'], phrase: 'Проверка Human4AI' } }]);
     const update = gateway.mock.calls.find(([, req]) => req?.method === 'PUT')?.[1];
     expect(JSON.parse(update!.body!).steps[0].tasks[0].pronounce_data.device_ids).toEqual(['speaker-a']);
   });
@@ -115,6 +120,7 @@ describe('Salute transports', () => {
         expect(new URLSearchParams(path.split('?')[1]).get('home_id')).toBe('home-a');
         return { events: [
           voice,
+          { ...voice, id: 'event-unreported', data: { start_scenario_reason: null } },
           { ...voice, id: 'event-b', data: { start_scenario_reason: { type: 'TIME' } } },
           { ...voice, id: 'event-c', home_id: 'home-b' },
           { ...voice, id: 'event-d', type: 'FAILURE' },
@@ -123,7 +129,7 @@ describe('Salute transports', () => {
       }
       if (path === '/scenario/v2/scenario' && request?.method === 'POST') {
         expect(JSON.parse(request.body!)).toMatchObject({
-          home_id: 'home-a', steps: [{ tasks: [], condition: {
+          home_id: 'home-a', steps: [{ tasks: [{ type: 'PRONOUNCE_COMMAND', pronounce_data: { device_ids: ['speaker-a'], phrase: '' } }], condition: {
             nested_conditions_data: { conditions: [{ type: 'PHRASES', phrases_data: { phrases: ['Ответь да'] } }] },
           } }],
         });
@@ -132,13 +138,16 @@ describe('Salute transports', () => {
       return { result: [] };
     });
     const cloud = new SaluteCloud(gateway);
-    await expect(cloud.provisionVoiceScenario('home-a', 'Human4AI Да', 'Ответь да')).resolves.toEqual({
+    await expect(cloud.provisionVoiceScenario('home-a', 'Human4AI Да', 'Ответь да', [], 'speaker-a')).resolves.toEqual({
       scenarioId: 'scenario-a', accountId: 'account-a',
     });
-    await expect(cloud.listVoiceEvents('home-a')).resolves.toEqual([{
+    const event = {
       eventId: 'event-a', accountId: 'account-a', homeId: 'home-a',
       scenarioId: 'scenario-a', occurredAt: Date.parse(voice.event_time), triggerType: 'PHRASES',
-    }]);
+    };
+    await expect(cloud.listVoiceEvents('home-a')).resolves.toEqual([
+      event, { ...event, eventId: 'event-unreported', triggerType: 'UNREPORTED' },
+    ]);
   });
 
   it('adds another answer phrase to the existing scenario without creating it twice', async () => {
@@ -152,14 +161,53 @@ describe('Salute transports', () => {
       return saved;
     });
     const cloud = new SaluteCloud(gateway, 'test');
-    await cloud.provisionVoiceScenario('home-a', 'Ответ первый', 'ответ первый');
+    await cloud.provisionVoiceScenario('home-a', 'Ответ первый', 'ответ первый', [], 'speaker-a');
     const aliases = ['ответь агенту вариант один'];
-    await cloud.provisionVoiceScenario('home-a', 'Ответ первый', 'ответ первый', aliases);
-    await cloud.provisionVoiceScenario('home-a', 'Ответ первый', 'ответ первый', aliases);
+    await cloud.provisionVoiceScenario('home-a', 'Ответ первый', 'ответ первый', aliases, 'speaker-a');
+    await cloud.provisionVoiceScenario('home-a', 'Ответ первый', 'ответ первый', aliases, 'speaker-a');
     expect(updates).toEqual(['POST', 'PUT']);
     expect(saved).toMatchObject({ steps: [{ condition: { nested_conditions_data: {
       conditions: [{ phrases_data: { phrases: ['ответ первый', ...aliases] } }],
     } } }] });
+  });
+
+  it('обновляет только прежний пустой сценарий с совпадающими фразами и отвергает чужое действие', async () => {
+    let saved: any;
+    const methods: string[] = [];
+    const gateway: Gateway = async (_path, options) => {
+      if (!options?.method) return { scenarios: saved ? [saved] : [] };
+      methods.push(options.method);
+      saved = { ...JSON.parse(options.body!), id: 'owned' };
+      return saved;
+    };
+    const cloud = new SaluteCloud(gateway);
+    await cloud.provisionVoiceScenario('home-a', 'Ответ', 'ответ да', [], 'speaker-a');
+    saved.steps[0].tasks = [];
+    await cloud.provisionVoiceScenario('home-a', 'Ответ', 'ответ да', [], 'speaker-a');
+    expect(saved.steps[0].tasks[0].pronounce_data.device_ids).toEqual(['speaker-a']);
+    saved.steps[0].tasks = null;
+    await cloud.provisionVoiceScenario('home-a', 'Ответ', 'ответ да', [], 'speaker-a');
+    delete saved.steps[0].tasks;
+    await cloud.provisionVoiceScenario('home-a', 'Ответ', 'ответ да', [], 'speaker-a');
+    const id = saved.id;
+    await cloud.provisionVoiceScenario('home-a', 'Ответ', 'ответ да', [], 'speaker-b');
+    expect(saved.id).toBe(id);
+    expect(methods).toEqual(['POST', 'PUT', 'PUT', 'PUT', 'PUT']);
+    expect(saved.steps[0].tasks[0].pronounce_data.device_ids).toEqual(['speaker-b']);
+    saved.steps[0].tasks[0].pronounce_data.phrase = 'Другая команда';
+    await expect(cloud.provisionVoiceScenario('home-a', 'Ответ', 'ответ да', [], 'speaker-a')).rejects.toThrow('изменён');
+  });
+
+  it('не создаёт TTS сценарий после отмены во время поиска', async () => {
+    const { gateway } = fakeGateway();
+    let current = true;
+    const wrapped: Gateway = async (path, options) => {
+      const result = await gateway(path, options);
+      if (path === '/scenario/v2/scenario' && !options?.method) current = false;
+      return result;
+    };
+    await expect(new SaluteCloud(wrapped).speak('speaker-a', 'Секретный ответ', () => current)).rejects.toMatchObject({ delivery: 'not_sent' });
+    expect(gateway.mock.calls.some(([path, options]) => path === '/scenario/v2/scenario' && options?.method === 'POST')).toBe(false);
   });
 
   it('never retries after an ambiguous cloud run', async () => {
@@ -226,3 +274,38 @@ const command: SaluteLocalCommand = {
   sourceId: 'sberhome-audio_test',
   expiresAt: Number.MAX_SAFE_INTEGER,
 };
+
+it('расширяет старые алиасы без создания нового сценария', async () => {
+  let saved: any;
+  const methods: string[] = [];
+  const gateway: Gateway = async (_path, options) => {
+    if (!options?.method) return { scenarios: saved ? [saved] : [] };
+    methods.push(options.method);
+    saved = { ...JSON.parse(options.body!), id: 'same' };
+    return saved;
+  };
+  const cloud = new SaluteCloud(gateway);
+  const legacy = ['ответь агенту вариант два'];
+  await cloud.provisionVoiceScenario('home', 'Ответ', 'ответ второй', legacy, 'speaker');
+  await cloud.provisionVoiceScenario('home', 'Ответ', 'ответ второй', [...legacy, 'вариант два', 'ответ два', 'вариант второй'], 'speaker');
+  expect(methods).toEqual(['POST', 'PUT']);
+  expect(saved.steps[0].condition.nested_conditions_data.conditions[0].phrases_data.phrases).toEqual(['ответ второй', ...legacy, 'вариант два', 'ответ два', 'вариант второй']);
+});
+
+
+it('мигрирует ранее созданное слышимое действие в бесшумное', async () => {
+  let saved: any;
+  const methods: string[] = [];
+  const gateway: Gateway = async (_path, request) => {
+    if (!request?.method) return { scenarios: saved ? [saved] : [] };
+    methods.push(request.method);
+    saved = { ...JSON.parse(request.body!), id: 'same' };
+    return saved;
+  };
+  const cloud = new SaluteCloud(gateway);
+  await cloud.provisionVoiceScenario('home', 'Ответ', 'ответ да', [], 'speaker');
+  saved.steps[0].tasks[0].pronounce_data.phrase = 'Проверяю голосовой ответ';
+  await cloud.provisionVoiceScenario('home', 'Ответ', 'ответ да', [], 'speaker');
+  expect(methods).toEqual(['POST', 'PUT']);
+  expect(saved.steps[0].tasks[0].pronounce_data.phrase).toBe('');
+});

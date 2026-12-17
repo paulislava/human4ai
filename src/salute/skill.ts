@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { Router } from 'express';
 import type { AskStore, AskService } from '../asks';
-import { normalizeUtterance, voiceDialogue, VoiceDialogueState } from '../voice/dialogue';
+import { isVoiceQueueList, normalizeUtterance, voiceDialogue, VoiceDialogueState } from '../voice/dialogue';
 
 export interface SaluteSkillOptions {
   secret: string;
@@ -12,7 +12,9 @@ export interface SaluteSkillOptions {
 }
 
 const DIALOGUE_TTL_MS = 10 * 60 * 1000;
-const INVOCATION = /^\s*(?:(?:салют|джой|сбер|афина)[\s,]+)?(?:(?:запусти|открой|включи)\s+(?:навык\s+)?)?ответь\s+агенту(?=[\s,.:!?…—–-]|$)[\s,.:!?…—–-]*/iu;
+const INVOCATION = /^\s*(?:(?:салют|джой|сбер|афина)[\s,]+)?(?:(?:запусти|открой|включи)\s+(?:навык\s+)?)?(?:(?:ответь|скажи|передай)\s+(?:моему\s+)?агенту|(?:запусти|открой|включи)\s+моего\s+агента)(?=[\s,.:!?…—–-]|$)[\s,.:!?…—–-]*/iu;
+const JOY_WAKE_WORD = /^\s*джой[\s,.:!?…—–-]+/iu;
+const STUDIO_ALIAS = /^(?:моего\s+агента|мой\s+агент)$/iu;
 const ENROLLMENT_PHRASE = /^привяз(?:ать|и)\s+владельца\s+(.+)$/iu;
 const DIGIT_WORDS = ['ноль', 'один', 'два', 'три', 'четыре', 'пять', 'шесть', 'семь', 'восемь', 'девять'];
 
@@ -95,7 +97,11 @@ export function createSaluteSkillRouter(
     const raw = messageName === 'MESSAGE_TO_SKILL' && typeof payload.message?.original_text === 'string'
       ? payload.message.original_text
       : '';
-    const utterance = normalizeUtterance(raw.replace(INVOCATION, ''));
+    const invocationText = normalizeUtterance(raw.replace(INVOCATION, ''));
+    const queueText = normalizeUtterance(invocationText.replace(JOY_WAKE_WORD, ''));
+    const commandText = isVoiceQueueList(queueText) ? queueText : invocationText;
+    const launchAlias = payload.new_session === true && STUDIO_ALIAS.test(normalizeUtterance(raw));
+    const utterance = launchAlias ? '' : commandText;
     const normalized = typeof payload.message?.asr_normalized_message === 'string'
       ? normalizeUtterance(payload.message.asr_normalized_message)
       : '';
@@ -168,6 +174,7 @@ export function createSaluteSkillRouter(
       requireRead: !direct,
       inlineNext: !direct,
       canContinue: Boolean(dialogueKey),
+      optionConfirmation: 'Ответ принят.',
     });
     const finished = direct || !dialogueKey;
     if (dialogueKey) {

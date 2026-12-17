@@ -4,6 +4,8 @@ import { exactStation, providerEnabled, resolveStation, resolveVoiceTarget, Stat
 import { BridgeCallError } from '../bridge/server';
 import { BridgeStation } from '../bridge/protocol';
 
+const SPEECH_TEXT_LIMIT = 900;
+
 interface VoiceBridge {
   hasCapability(capability: string): boolean;
   stations(capability?: string): BridgeStation[];
@@ -85,25 +87,27 @@ export class VoiceService {
     maxLength?: number;
   }): string {
     const recipient = clean(config.voice.recipientName) || 'Павел';
-    const question = clean(input.question);
-    if (!input.options?.length) return `${recipient}, ${question}`;
+    if (!input.options?.length) return `${recipient}, ${clean(input.question)}`;
 
     const choices = input.options.map(clean);
+    const includeQuestion = input.includeQuestionWithOptions;
+    const question = includeQuestion ? clean(input.question) : '';
     const labels = choices.map((_, index) => {
-      const label = input.includeQuestionWithOptions && index === 0 ? 'Вариант' : 'вариант';
+      const label = includeQuestion && index === 0 ? 'Вариант' : 'вариант';
       return `${label} ${index + 1}: `;
     });
     const list = (values: string[]) => values.map((value, index) => labels[index] + value).join(', ');
-    if (!input.includeQuestionWithOptions) return `${recipient}, ${list(choices)}`;
 
     const start = `${recipient}, `;
-    const repeat = (text: string, values: string[]) =>
-      `${start}${text}${/[.!?…]$/.test(text) ? '' : '.'} ${list(values)}`;
-    const full = repeat(question, choices);
-    const limit = input.maxLength;
-    if (limit === undefined || full.length <= limit) return full;
+    const format = (text: string, values: string[]) => {
+      const questionPrefix = includeQuestion ? `${text}${/[.!?…]$/.test(text) ? '' : '.'} ` : '';
+      return start + questionPrefix + list(values);
+    };
+    const full = format(question, choices);
+    const limit = input.maxLength ?? SPEECH_TEXT_LIMIT;
+    if (full.length <= limit) return full;
 
-    const textBudget = limit - start.length - labels.join(', ').length - '. '.length;
+    const textBudget = limit - start.length - labels.join(', ').length - (includeQuestion ? '. '.length : 0);
     if (textBudget <= choices.length) return truncateForSpeech(full, limit);
 
     // Сначала оставляем место каждому номеру и варианту. Остаток отдаём вопросу.
@@ -111,7 +115,7 @@ export class VoiceService {
     const choiceLimit = Math.floor((textBudget - questionReserve) / choices.length);
     const boundedChoices = choices.map((choice) => truncateForSpeech(choice, choiceLimit));
     const questionLimit = textBudget - boundedChoices.reduce((sum, choice) => sum + choice.length, 0);
-    return repeat(truncateForSpeech(question, questionLimit), boundedChoices);
+    return format(truncateForSpeech(question, questionLimit), boundedChoices);
   }
 
   /**
@@ -119,7 +123,7 @@ export class VoiceService {
    * очереди, его всегда можно перечитать голосом («что там»).
    */
   async speak(text: string, target?: string | null, strict = false, provider?: VoiceProvider,
-    isCurrent?: () => boolean, question = false): Promise<VoiceDelivery> {
+    isCurrent?: () => boolean): Promise<VoiceDelivery> {
     const cleaned = clean(text);
     if (isCurrent && !isCurrent()) return { ok: false, detail: 'Вопрос закрыт' };
     const configured = config.voice.station.trim();
@@ -133,10 +137,8 @@ export class VoiceService {
         if (!station) return { ok: false, detail: 'Выбранная колонка недоступна' };
         if (isCurrent && !isCurrent()) return { ok: false, detail: 'Вопрос закрыт' };
         if (stationProvider(station) === 'salute' && this.salute) {
-          const hint = ' Чтобы ответить, скажите: «Салют, открой Ответь агенту».';
-          const phrase = question ? truncateForSpeech(cleaned, 900 - hint.length) + hint : cleaned;
           const delivery = await (isCurrent
-            ? this.salute.speak(station, phrase, isCurrent)
+            ? this.salute.speak(station, cleaned, isCurrent)
             : this.salute.speak(station, cleaned));
           return { ...delivery, provider: 'salute', deviceId: station.deviceId };
         }
@@ -216,7 +218,7 @@ export function clean(text: string): string {
     .replace(/\n{2,}/g, '\n')
     .trim();
 
-  return truncateForSpeech(stripped, 900);
+  return truncateForSpeech(stripped, SPEECH_TEXT_LIMIT);
 }
 
 export function truncateForSpeech(text: string, limit: number): string {

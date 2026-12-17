@@ -7,20 +7,22 @@ import {
 } from './oauth';
 import { createSaluteRuntime } from './runtime';
 
-const SHORTCUTS = {
-  yes: 'ответ да',
-  no: 'ответ нет',
-  option1: 'ответ первый',
-  option2: 'ответ второй',
-  option3: 'ответ третий',
-  skip: 'ответ позже',
-};
-
-const OPTION_ALIASES: Record<string, string[]> = {
-  option1: ['ответь агенту вариант один'],
-  option2: ['ответь агенту вариант два'],
-  option3: ['ответь агенту вариант три'],
-};
+export function shortcutDefinitions(): Record<string, { phrase: string; aliases: string[] }> {
+  const cardinal = ['один', 'два', 'три', 'четыре', 'пять', 'шесть', 'семь', 'восемь', 'девять', 'десять'];
+  const ordinal = ['первый', 'второй', 'третий', 'четвёртый', 'пятый', 'шестой', 'седьмой', 'восьмой', 'девятый', 'десятый'];
+  const definitions: Record<string, { phrase: string; aliases: string[] }> = {
+    yes: { phrase: 'ответ да', aliases: [] },
+    no: { phrase: 'ответ нет', aliases: [] },
+    skip: { phrase: 'ответ позже', aliases: [] },
+    queue: { phrase: 'какие вопросы в очереди', aliases: ['очередь вопросов'] },
+  };
+  for (let i = 0; i < cardinal.length; i++) {
+    const aliases = [`вариант ${cardinal[i]}`, `ответ ${cardinal[i]}`, `вариант ${ordinal[i]}`];
+    if (i < 3) aliases.unshift(`ответь агенту вариант ${cardinal[i]}`);
+    definitions[`option${i + 1}`] = { phrase: `ответ ${ordinal[i]}`, aliases };
+  }
+  return definitions;
+}
 
 async function readRedirect(): Promise<string> {
   let data = '';
@@ -48,17 +50,20 @@ async function main(args: string[]): Promise<void> {
       await writePrivateJson(second, tokens, uid);
       await rm(first);
     }, uid);
-  } else if ((action === 'inventory' && args.length === 1) || (action === 'shortcuts' && first && args.length === 2)) {
+  } else if ((action === 'inventory' && args.length === 1) || (action === 'shortcuts' && first && args.length >= 2 && args.length <= 3)) {
     const runtime = createSaluteRuntime();
     if (!runtime) throw new Error('Укажите SALUTE_TOKEN_FILE');
     if (action === 'inventory') {
       console.log(JSON.stringify(await runtime.listSpeakers()));
     } else {
       const homeId = first;
+      const speakers = (await runtime.listSpeakers()).filter(speaker => speaker.homeId === homeId && (!second || speaker.id === second));
+      if (speakers.length !== 1) throw new Error('Выберите единственную колонку в указанном доме');
+      const deviceId = speakers[0].id;
       const scenarioIds: Record<string, string> = {};
       const accounts = new Set<string>();
-      for (const [key, phrase] of Object.entries(SHORTCUTS)) {
-        const scenario = await runtime.provisionVoiceScenario(homeId, `Human4AI · ${phrase}`, phrase, OPTION_ALIASES[key]);
+      for (const [key, { phrase, aliases }] of Object.entries(shortcutDefinitions())) {
+        const scenario = await runtime.provisionVoiceScenario(homeId, `Human4AI · ${phrase}`, phrase, aliases, deviceId);
         scenarioIds[key] = scenario.scenarioId;
         if (scenario.accountId) accounts.add(scenario.accountId);
       }
@@ -73,7 +78,7 @@ async function main(args: string[]): Promise<void> {
       console.log(JSON.stringify({ homeId, accountId: [...accounts][0], scenarioIds }));
     }
   } else {
-    throw new Error('Использование setup-cli.js authorize <session> | finish <session> <tokens> | inventory | shortcuts <homeId>');
+    throw new Error('Использование setup-cli.js authorize <session> | finish <session> <tokens> | inventory | shortcuts <homeId> [deviceId]');
   }
 }
 

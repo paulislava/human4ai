@@ -24,7 +24,7 @@
 #   ./start.sh --agents=claude,codex,sokrat        (или --agents=all / --agents=none)
 #
 # Локальные формы токенов: --credentials-browser=telegram,yandex
-# Голосовой мост: --voice-bridge=local (эта машина) или remote с --public-url.
+# Для удалённого сервера используйте --voice-bridge=remote с --public-url.
 # Имя для навыка: --voice-agent-name=Смит --voice-agent-address-form=Смиту
 # Полезные флаги: --port=4020 --public-url=https://human4ai.example.com
 #                 --skip-mcp --skip-service --skip-stations --rebuild --help
@@ -53,6 +53,7 @@ MCP_TOKEN_ARG=""
 AGENTS_ARG=""
 CREDENTIALS_BROWSER=""
 BRIDGE_MODE="off"
+BRIDGE_MODE_SET=0
 BRIDGE_CONFIG="$ROOT/.env.voice-bridge"
 BRIDGE_CLIENT_ID=""
 alice_enabled=1
@@ -63,7 +64,7 @@ for arg in "$@"; do
   case "$arg" in
     --non-interactive) INTERACTIVE=0 ;;
     --credentials-browser=*) CREDENTIALS_BROWSER="${arg#*=}" ;;
-    --voice-bridge=*) BRIDGE_MODE="${arg#*=}" ;;
+    --voice-bridge=*) BRIDGE_MODE="${arg#*=}"; BRIDGE_MODE_SET=1 ;;
     --voice-bridge-config=*) BRIDGE_CONFIG="${arg#*=}" ;;
     --voice-bridge-client-id=*) BRIDGE_CLIENT_ID="${arg#*=}" ;;
     --skip-mcp) SKIP_MCP=1 ;;
@@ -144,8 +145,9 @@ ask_if_missing() {
 }
 
 case "$BRIDGE_MODE" in
-  off|local|remote) ;;
-  *) warn "Задай --voice-bridge=local, remote или off"; exit 1 ;;
+  local) BRIDGE_MODE="off" ;;
+  off|remote) ;;
+  *) warn "Задай --voice-bridge=remote или off"; exit 1 ;;
 esac
 if [ "$ONLY_AGENTS" = "1" ] && [ "$BRIDGE_MODE" != "off" ]; then
   warn "Регистрация моста требует доступа к конфигурации сервера. Запусти настройку на хосте службы без --only-agents."
@@ -330,24 +332,22 @@ if [ "$alice_enabled" = 1 ] && [ "$ONLY_AGENTS" = "0" ] && [ "$SKIP_STATIONS" = 
   fi
 fi
 
-if [ "$BRIDGE_MODE" != "off" ]; then
+if [ "$BRIDGE_MODE" = "remote" ]; then
   say "Регистрирую голосовой мост"
   BRIDGE_ARGS=()
-  if [ "$BRIDGE_MODE" = "local" ]; then
-    BRIDGE_URL="http://127.0.0.1:$(env_get HOST_PORT)"
-    BRIDGE_ARGS+=(--same-host)
-  else
-    BRIDGE_URL="$(env_get PUBLIC_URL)"
-    if [ -z "$BRIDGE_URL" ]; then
-      warn "Для удалённого моста нужен HTTPS-адрес сервера. Передай --public-url."
-      exit 1
-    fi
+  BRIDGE_URL="$(env_get PUBLIC_URL)"
+  if [ -z "$BRIDGE_URL" ]; then
+    warn "Для удалённого моста нужен HTTPS-адрес сервера. Передай --public-url."
+    exit 1
   fi
   if [ -n "$BRIDGE_CLIENT_ID" ]; then
     BRIDGE_ARGS+=(--client-id "$BRIDGE_CLIENT_ID")
   fi
   python3 "$ROOT/client/prepare-bridge.py" --server-env "$ENV_FILE" \
     --server-url "$BRIDGE_URL" --output "$BRIDGE_CONFIG" ${BRIDGE_ARGS[@]+"${BRIDGE_ARGS[@]}"}
+  env_set VOICE_BRIDGE_ENABLED true
+elif [ "$BRIDGE_MODE_SET" = "1" ] && [ "$ONLY_AGENTS" = "0" ]; then
+  env_set VOICE_BRIDGE_ENABLED false
 fi
 
 # ── 4. Контейнер ──────────────────────────────────────────────────
@@ -371,10 +371,7 @@ for i in $(seq 1 20); do
 done
 fi
 
-if [ "$BRIDGE_MODE" = "local" ]; then
-  say "Устанавливаю системную службу голосового моста"
-  bash "$ROOT/client/install-service.sh" --config "$BRIDGE_CONFIG"
-elif [ "$BRIDGE_MODE" = "remote" ]; then
+if [ "$BRIDGE_MODE" = "remote" ]; then
   info "Конфигурация удалённого моста сохранена в $BRIDGE_CONFIG"
   info "Передай файл защищённо на выбранную машину и запусти её установщик из client/README.md"
 fi

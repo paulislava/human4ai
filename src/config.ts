@@ -142,7 +142,7 @@ export const config = {
 
   /** Исходящие локальные клиенты: «token:client-id,token:client-id». */
   bridge: {
-    tokens: parseClientTokens(process.env.VOICE_CLIENT_TOKENS ?? ''),
+    tokens: parseClientTokens(process.env.VOICE_BRIDGE_ENABLED === 'false' ? '' : process.env.VOICE_CLIENT_TOKENS ?? ''),
   },
 
   /**

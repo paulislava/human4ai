@@ -4,7 +4,7 @@ import { clean, truncateForSpeech, VoiceService } from './voice.service';
 const REPEAT = /^(повтори|что там|какой вопрос|вопрос|что спраш[а-яё]*|ещ[ёе] раз)$/iu;
 const SKIP = /^(пропусти|пропустить|отмени|отменить|неважно|не важно|потом|позже|дальше|следующий)$/iu;
 const COUNT = /^(сколько( вопросов| их)?|очередь)$/iu;
-const LIST = /^(какие (есть )?вопросы|что в очереди|прочитай вопросы)$/iu;
+const LIST = /^(какие (есть )?вопросы( в очереди)?|очередь вопросов|что в очереди|прочитай вопросы)$/iu;
 const YES = /^(да|прочитай|продолжай)$/iu;
 const NO = /^(нет|не надо)$/iu;
 const HELP = 'Здесь отвечают на вопросы из human for ai. Ещё умею: повтори, пропусти, какие вопросы, сколько вопросов.';
@@ -39,6 +39,7 @@ interface VoiceDialogueOptions {
   requireRead?: boolean;
   inlineNext?: boolean;
   canContinue?: boolean;
+  optionConfirmation?: string;
 }
 
 const voice = new VoiceService();
@@ -47,9 +48,13 @@ export function normalizeUtterance(text: string): string {
   return text.trim().replace(/^[\s,.!?…—–-]+|[\s,.!?…—–-]+$/g, '');
 }
 
+export function isVoiceQueueList(utterance: string): boolean {
+  return LIST.test(utterance);
+}
+
 export function voiceOption(utterance: string, optionCount: number): number | undefined {
   if (!optionCount) return;
-  const choice = /^(?:вариант\s+)?([0-9]+|[а-яё]+)(?:\s+вариант)?$/iu.exec(utterance)?.[1];
+  const choice = /^(?:(?:вариант|ответ)\s+)?([0-9]+|[а-яё]+)(?:\s+вариант)?$/iu.exec(utterance)?.[1];
   if (!choice) return;
 
   const wordIndex = OPTION_WORDS.findIndex((words) => words.includes(choice.toLowerCase()));
@@ -110,7 +115,7 @@ export function voiceDialogue(
     if (!canContinue) return reply(`В очереди ${count}.`);
     return reply(`В очереди ${count}. Прочитать вопросы?`, { offer: {} });
   }
-  if (LIST.test(utterance)) return queuePage(queue(), canContinue);
+  if (isVoiceQueueList(utterance)) return queuePage(queue(), canContinue);
   if (state.offer && YES.test(utterance)) {
     const { cursor } = state.offer;
     const questionId = typeof cursor?.questionId === 'string' ? cursor.questionId : undefined;
@@ -149,6 +154,7 @@ export function voiceDialogue(
   const option = voiceOption(utterance, head?.options.length ?? 0);
   const answered = service.answerVoiceHead(option === undefined ? utterance : String(option), expected);
   if (!answered) return reply('Сейчас никто не спрашивает, ответ некому передать.');
+  if (option !== undefined && options.optionConfirmation) return afterClose(options.optionConfirmation);
   const who = truncateForSpeech(clean(answered.context ?? '') || clean(answered.client) || 'агенту', 120);
   return afterClose(`Передал ${who}.`);
 }

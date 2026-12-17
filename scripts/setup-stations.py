@@ -130,15 +130,15 @@ def setup_shortcuts(path, device_id, account_id=None):
     home = speaker and speaker.get('homeId')
     if not valid_device_id(home):
         raise ValueError('Не найден дом выбранной колонки.')
-    result = salute_cli(values, ['shortcuts', home])
+    result = salute_cli(values, ['shortcuts', home, speaker['id']])
     account = result.get('accountId') or account_id
     scenarios = result.get('scenarioIds', {})
     if not valid_device_id(account):
         raise ValueError('Сценарии подготовлены. Произнесите «Салют, ответ да» и повторите настройку для привязки аккаунта.')
-    if (result.get('homeId') != home or set(scenarios) != {'yes', 'no', 'option1', 'option2', 'option3', 'skip'}
+    if (result.get('homeId') != home or set(scenarios) != {'yes', 'no', 'skip', 'queue', *(f'option{i}' for i in range(1, 11))}
             or not all(valid_device_id(value) for value in scenarios.values())
             or len(set(scenarios.values())) != len(scenarios)):
-        raise ValueError('Сбер не подтвердил идентификаторы всех шести сценариев.')
+        raise ValueError('Сбер не подтвердил идентификаторы всех четырнадцати сценариев.')
     data = {'homeId': home, 'accountId': account, 'deviceId': device_id, 'scenarios': scenarios}
     save_settings(path, {'SALUTE_SHORT_ANSWERS': json.dumps(data, separators=(',', ':'))})
 

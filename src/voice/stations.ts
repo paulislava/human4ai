@@ -78,10 +78,13 @@ let cache: { stations: Station[]; at: number } | null = null;
 function names(): Map<string, string> {
   const out = new Map<string, string>();
   for (const pair of config.voice.stationNames.split(',')) {
-    const separator = pair.indexOf(':');
+    const entry = pair.trim();
+    const firstSeparator = entry.indexOf(':');
+    const providerSeparator = entry.startsWith('salute:') ? entry.indexOf(':', 'salute:'.length) : -1;
+    const separator = providerSeparator >= 0 ? providerSeparator : firstSeparator;
     if (separator < 0) continue;
-    const id = pair.slice(0, separator).trim();
-    const name = pair.slice(separator + 1).trim();
+    const id = entry.slice(0, separator).trim();
+    const name = entry.slice(separator + 1).trim();
     if (id && name) out.set(id, name);
   }
   return out;
