@@ -45,6 +45,8 @@ export async function describeStations(voice: Pick<VoiceService, 'stations'>) {
  * этот — нет: сессия спрашивает, колонка проговаривает, ответ уходит голосом.
  */
 export class VoiceService {
+  private questionDispatch: Promise<unknown> = Promise.resolve();
+
   constructor(private readonly bridge?: VoiceBridge, private readonly salute?: SaluteVoice) {}
 
   isAvailable(): boolean {
@@ -125,7 +127,17 @@ export class VoiceService {
    * Проговорить текст на колонке. Ошибку не пробрасываем: вопрос остаётся в
    * очереди, его всегда можно перечитать голосом («что там»).
    */
-  async speak(text: string, target?: string | null, strict = false, provider?: VoiceProvider,
+  speak(text: string, target?: string | null, strict = false, provider?: VoiceProvider,
+    isCurrent?: () => boolean): Promise<VoiceDelivery> {
+    if (!isCurrent) return this.dispatchSpeech(text, target, strict, provider);
+    // Задержка при подключении не должна менять порядок голосовых вопросов.
+    const dispatch = () => this.dispatchSpeech(text, target, strict, provider, isCurrent);
+    const result = this.questionDispatch.then(dispatch, dispatch);
+    this.questionDispatch = result;
+    return result;
+  }
+
+  private async dispatchSpeech(text: string, target: string | null | undefined, strict: boolean, provider?: VoiceProvider,
     isCurrent?: () => boolean): Promise<VoiceDelivery> {
     const cleaned = clean(text);
     if (isCurrent && !isCurrent()) return { ok: false, detail: 'Вопрос закрыт' };

@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { AskService, AskStore } from '../asks';
 import type { TelegramClient } from '../telegram';
 import { VoiceService } from '../voice/voice.service';
-import { createSaluteShortAnswerHandler, SaluteShortEvent } from './short';
+import { createSaluteQueueCallback, createSaluteShortAnswerHandler, SaluteShortEvent } from './short';
 
 const DEVICE = 'salute:speaker';
 const options = {
@@ -19,7 +19,7 @@ function fixture(callbacks?: Parameters<typeof createSaluteShortAnswerHandler>[2
   const speak = jest.spyOn(voice, 'speak').mockResolvedValue({ ok: true, detail: 'ok', provider: 'salute', deviceId: DEVICE });
   const service = new AskService(store, {} as TelegramClient, 60_000, voice);
   const handle = createSaluteShortAnswerHandler({ store, service }, options, callbacks);
-  return { db, store, service, handle, speak };
+  return { db, store, service, voice, handle, speak };
 }
 
 const NOW = 1_800_000_000_000;
@@ -173,6 +173,53 @@ it('сообщает запрос очереди без вопроса один 
     expect(onQueueAsked).toHaveBeenCalledTimes(1);
     expect(onQueueAsked).toHaveBeenCalledWith(DEVICE);
   } finally { clock.mockRestore(); db.close(); }
+});
+
+it('передаёт номер вопроса только один раз и сохраняет его в очереди', () => {
+  const { db, store, service } = fixture();
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(NOW + 2000);
+  const readQuestion = jest.fn();
+  try {
+    const question = service.create({ client: 'a', channel: 'voice', question: 'Что выбрать?', station: DEVICE });
+    const read = { ...options, scenarios: { ...options.scenarios, question10: 'question-ten' } };
+    const handle = createSaluteShortAnswerHandler({ store, service }, read, { onQuestionAsked: readQuestion });
+    expect(handle(event({ scenarioId: 'question-ten', accountId: 'foreign' }))).toBe(false);
+    expect(handle(event({ scenarioId: 'question-ten' }))).toBe(true);
+    expect(handle(event({ scenarioId: 'question-ten' }))).toBe(false);
+    expect(readQuestion.mock.calls).toEqual([[DEVICE, 10]]);
+    expect(store.get(question.id)?.status).toBe('pending');
+  } finally { clock.mockRestore(); db.close(); }
+});
+
+it('после чтения номера и всей очереди принимает ответ на последний прочитанный вопрос', async () => {
+  const { db, store, service, voice, speak } = fixture();
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(NOW);
+  try {
+    const first = service.create({ client: 'a', channel: 'voice', question: 'Первый?', options: ['Чай', 'Кофе'] });
+    const second = service.create({ client: 'b', channel: 'voice', question: 'Второй?', options: ['Яблоко', 'Персик'] });
+    const read = createSaluteQueueCallback(voice, store, service);
+    const handle = createSaluteShortAnswerHandler({ store, service }, {
+      ...options,
+      scenarios: { ...options.scenarios, question1: 'one', queue: 'queue' },
+    }, { onQueueAsked: read, onQuestionAsked: read });
+
+    clock.mockReturnValue(NOW + 2000);
+    expect(handle(event({ scenarioId: 'one', eventId: 'read-one' }))).toBe(true);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(service.currentVoiceQuestion()?.id).toBe(first.id);
+    expect(speak.mock.lastCall?.[0]).toContain('вариант 2: Кофе');
+
+    clock.mockReturnValue(NOW + 3000);
+    expect(handle(event({ scenarioId: 'queue', eventId: 'read-all' }))).toBe(true);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(service.currentVoiceQuestion()?.id).toBe(second.id);
+    expect(speak.mock.lastCall?.[0]).toContain('вариант 2: Персик');
+
+    clock.mockReturnValue(NOW + 5000);
+    expect(handle(event({ scenarioId: 'scenario-two', occurredAt: NOW + 4000 }))).toBe(true);
+    expect(store.get(second.id)?.answer).toBe('Персик');
+    expect(store.get(first.id)?.status).toBe('pending');
+  } finally { await new Promise(resolve => setImmediate(resolve)); clock.mockRestore(); db.close(); }
 });
 
 it('при пропуске последнего вопроса произносит только подтверждение', async () => {

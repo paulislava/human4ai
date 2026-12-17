@@ -14,13 +14,14 @@ export function shortcutDefinitions(): Record<string, { phrase: string; aliases:
     yes: { phrase: 'ответ да', aliases: [] },
     no: { phrase: 'ответ нет', aliases: [] },
     skip: { phrase: 'ответ позже', aliases: ['пропуск вопроса', 'пропусти вопрос'] },
-    repeat: { phrase: 'повтори вопрос', aliases: ['повтори мой вопрос'] },
+    repeat: { phrase: 'повтори вопрос', aliases: ['повтори мой вопрос', 'следующий вопрос'] },
     queue: { phrase: 'какие вопросы в очереди', aliases: ['очередь вопросов'] },
   };
   for (let i = 0; i < cardinal.length; i++) {
     const aliases = [`вариант ${cardinal[i]}`, `ответ ${cardinal[i]}`, `вариант ${ordinal[i]}`];
     if (i < 3) aliases.unshift(`ответь агенту вариант ${cardinal[i]}`);
     definitions[`option${i + 1}`] = { phrase: `ответ ${ordinal[i]}`, aliases };
+    definitions[`question${i + 1}`] = { phrase: `вопрос ${cardinal[i]}`, aliases: [`вопрос ${ordinal[i]}`] };
   }
   return definitions;
 }

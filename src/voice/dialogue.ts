@@ -1,15 +1,17 @@
 import type { Ask, AskService, AskStore, VoiceQuestionRef } from '../asks';
-import { clean, truncateForSpeech, VoiceService } from './voice.service';
+import { truncateForSpeech, VoiceService } from './voice.service';
 import { VOICE_ANSWER_ACCEPTED, VOICE_QUESTION_SKIPPED, voiceFollowupPrefix } from './followup';
 
-const REPEAT = /^(повтори|что там|какой вопрос|вопрос|что спраш[а-яё]*|ещ[ёе] раз)$/iu;
+const REPEAT = /^(повтори|следующий вопрос|что там|какой вопрос|вопрос|что спраш[а-яё]*|ещ[ёе] раз)$/iu;
 const SKIP = /^(пропусти|пропусти вопрос|пропуск вопроса|пропустить|отмени|отменить|неважно|не важно|потом|позже|дальше|следующий)$/iu;
 const COUNT = /^(сколько( вопросов| их)?|очередь)$/iu;
 const LIST = /^(какие (есть )?вопросы( в очереди)?|очередь вопросов|что в очереди|прочитай вопросы)$/iu;
-const YES = /^(да|прочитай|продолжай)$/iu;
+const CONTINUE = /^(прочитай|продолжай)$/iu;
+const YES = /^да$/iu;
 const NO = /^(нет|не надо)$/iu;
 const HELP = 'Здесь отвечают на вопросы из human for ai. Ещё умею: повтори, пропусти, какие вопросы, сколько вопросов.';
-const CONTINUE_LIST = ' Продолжить список?';
+const CONTINUE_LIST = ' Чтобы продолжить список, скажите «продолжай».';
+const READ_BY_NUMBER = ' Остальные вопросы можно прочитать по номеру.';
 export const VOICE_REPLY_LIMIT = 1024;
 
 const OPTION_WORDS = [
@@ -22,7 +24,6 @@ const OPTION_WORDS = [
 
 interface QueueCursor {
   questionId: string;
-  questionNumber: number;
 }
 
 export interface VoiceDialogueState {
@@ -53,13 +54,29 @@ export function isVoiceQueueList(utterance: string): boolean {
   return LIST.test(utterance);
 }
 
+export function isVoiceQuestionRepeat(utterance: string): boolean {
+  return REPEAT.test(utterance);
+}
+
+function spokenNumber(word: string): number {
+  const wordIndex = OPTION_WORDS.findIndex((words) => words.includes(word.toLowerCase()));
+  return wordIndex >= 0 ? wordIndex + 1 : Number(word);
+}
+
+export function voiceQuestionNumber(utterance: string): number | undefined {
+  const number = /^вопрос\s+([0-9]+|[а-яё]+)$/iu.exec(utterance)?.[1];
+  if (number) {
+    const index = spokenNumber(number);
+    if (!Number.isNaN(index)) return index;
+  }
+}
+
 export function voiceOption(utterance: string, optionCount: number): number | undefined {
   if (!optionCount) return;
   const choice = /^(?:(?:вариант|ответ)\s+)?([0-9]+|[а-яё]+)(?:\s+вариант)?$/iu.exec(utterance)?.[1];
   if (!choice) return;
 
-  const wordIndex = OPTION_WORDS.findIndex((words) => words.includes(choice.toLowerCase()));
-  const index = wordIndex >= 0 ? wordIndex + 1 : Number(choice);
+  const index = spokenNumber(choice);
   if (Number.isInteger(index) && index >= 1 && index <= optionCount) return index;
 }
 
@@ -67,27 +84,53 @@ function reply(text: string, state: VoiceDialogueState = {}): VoiceDialogueReply
   return { text: truncateForSpeech(text, VOICE_REPLY_LIMIT), state };
 }
 
-export function queuePage(queue: Ask[], canContinue: boolean, startNumber = 0): VoiceDialogueReply {
+function questionRef(ask: Ask): VoiceQuestionRef {
+  return { id: ask.id, attempt: ask.attempt ?? 0 };
+}
+
+function questionEntry(ask: Ask, number: number, limit: number): string {
+  const prefix = `Вопрос ${number}: `;
+  const text = voice.phrase({
+    ...ask,
+    includeQuestionWithOptions: true,
+    includeRecipient: false,
+    maxLength: limit - prefix.length - 1,
+  }).replace(/\s+/g, ' ');
+  return prefix + text + (/[.!?…]$/.test(text) ? '' : '.');
+}
+
+export function numberedVoiceReply(queue: Ask[], number: number, limit = VOICE_REPLY_LIMIT): VoiceDialogueReply {
+  if (!queue.length) return reply('Вопросов в очереди нет.');
+  const found = queue[number - 1];
+  const ask = found ?? queue[0];
+  const prefix = found ? '' : 'Такого вопроса нет. ';
+  return reply(prefix + questionEntry(ask, found ? number : 1, limit - prefix.length), {
+    question: questionRef(ask),
+  });
+}
+
+export function queuePage(queue: Ask[], canContinue: boolean, startNumber = 0, maxLength = VOICE_REPLY_LIMIT): VoiceDialogueReply {
   if (queue.length === 0) return reply(startNumber ? 'Больше вопросов нет.' : 'Очередь пуста.');
 
   const entries: string[] = [];
+  const suffix = canContinue ? CONTINUE_LIST : READ_BY_NUMBER;
   let usedLength = 0;
   for (const [index, ask] of queue.entries()) {
-    const entry = `${startNumber + index + 1}. ${clean(ask.question).replace(/\s+/g, ' ')}`;
-    const moreLength = index < queue.length - 1 ? CONTINUE_LIST.length : 0;
-    const limit = VOICE_REPLY_LIMIT - moreLength;
+    const moreLength = index < queue.length - 1 ? suffix.length : 0;
+    const limit = maxLength - moreLength;
+    const entry = questionEntry(ask, startNumber + index + 1, limit);
     if (entries.length > 0 && usedLength + entry.length > limit) break;
 
-    entries.push(truncateForSpeech(entry, limit));
-    usedLength += entries[entries.length - 1].length + 1;
+    entries.push(entry);
+    usedLength += entry.length + 1;
   }
 
-  if (!canContinue || entries.length === queue.length) return reply(entries.join(' '));
-  const cursor = {
-    questionId: queue[entries.length - 1].id,
-    questionNumber: startNumber + entries.length,
-  };
-  return reply(entries.join(' ') + CONTINUE_LIST, { offer: { cursor } });
+  const question = questionRef(queue[entries.length - 1]);
+  const text = entries.join(' ');
+  if (entries.length === queue.length) return reply(text, { question });
+  if (!canContinue) return reply(text + suffix, { question });
+  const cursor = { questionId: question.id };
+  return reply(text + suffix, { question, offer: { cursor } });
 }
 
 export function voiceDialogue(
@@ -96,19 +139,23 @@ export function voiceDialogue(
   state: VoiceDialogueState,
   options: VoiceDialogueOptions,
 ): VoiceDialogueReply {
-  const queue = (afterQuestionId?: string) =>
-    store.voicePending(Date.now(), afterQuestionId).filter((ask) => ask.kind === 'text');
+  const queue = (afterQuestionId?: string, now = Date.now()) =>
+    store.voicePending(now, afterQuestionId).filter((ask) => ask.kind === 'text');
   const canContinue = options.canContinue ?? true;
 
+  function announce(result: VoiceDialogueReply): VoiceDialogueReply {
+    if (result.state.question) service.beginVoiceAnnouncement(result.state.question)?.confirm();
+    return result;
+  }
+
   function read(ask: Ask, prefix = '', withOptions = false, includeRecipient = true): VoiceDialogueReply {
-    if (ask.spokenAt === null) store.update(ask.id, { spokenAt: Date.now() });
     const text = voice.phrase({
       ...ask,
       includeQuestionWithOptions: withOptions,
       includeRecipient,
       maxLength: VOICE_REPLY_LIMIT - prefix.length,
     });
-    return reply(prefix + text, { question: { id: ask.id, attempt: ask.attempt ?? 0 } });
+    return announce(reply(prefix + text, { question: questionRef(ask) }));
   }
 
   if (COUNT.test(utterance)) {
@@ -117,29 +164,44 @@ export function voiceDialogue(
     if (!canContinue) return reply(`В очереди ${count}.`);
     return reply(`В очереди ${count}. Прочитать вопросы?`, { offer: {} });
   }
-  if (isVoiceQueueList(utterance)) return queuePage(queue(), canContinue);
-  if (state.offer && YES.test(utterance)) {
+  const number = voiceQuestionNumber(utterance);
+  if (number !== undefined) return announce(numberedVoiceReply(queue(), number));
+  if (isVoiceQueueList(utterance)) return announce(queuePage(queue(), canContinue));
+  if (state.offer && (CONTINUE.test(utterance) || (!state.question && YES.test(utterance)))) {
     const { cursor } = state.offer;
     const questionId = typeof cursor?.questionId === 'string' ? cursor.questionId : undefined;
-    const number = cursor?.questionNumber;
-    const questionNumber = typeof number === 'number' && Number.isSafeInteger(number) && number > 0 ? number : 0;
-    return queuePage(queue(questionId), canContinue, questionNumber);
+    if (!questionId) return announce(queuePage(queue(), canContinue));
+    const now = Date.now();
+    const remaining = queue(questionId, now);
+    if (!remaining.length) return reply('Больше вопросов нет.');
+    return announce(queuePage(remaining, canContinue, queue(undefined, now).length - remaining.length));
   }
-  if (state.offer && NO.test(utterance)) return reply('Хорошо.');
+  if (state.offer && !state.question && NO.test(utterance)) return reply('Хорошо.');
 
   const head = service.currentVoiceQuestion();
-  const repeat = REPEAT.test(utterance);
+  const expected = head ? questionRef(head) : undefined;
+  const repeat = isVoiceQuestionRepeat(utterance);
   if (!utterance || repeat || (options.requireRead && !state.question)) {
-    if (!head) return reply(options.fresh ? `Вопросов нет. ${HELP}` : 'Вопросов нет.');
-    return read(head, '', repeat || options.requireRead);
+    const ask = head ?? service.scheduledVoiceQuestion();
+    if (!ask) return reply(options.fresh ? `Вопросов нет. ${HELP}` : 'Вопросов нет.');
+    return read(ask, '', !head || repeat || options.requireRead);
   }
 
-  if (state.question && !service.currentVoiceQuestion(state.question)) {
-    return reply('Вопрос уже закрыт. Скажите «повтори», чтобы прочитать текущий вопрос.');
+  if (state.question && (state.question.id !== expected?.id || state.question.attempt !== expected?.attempt)) {
+    const confirmed = store.confirmedVoiceQuestion();
+    if (!confirmed || confirmed.id !== expected?.id || confirmed.attempt !== expected.attempt ||
+        !store.pendingVoiceQuestion(state.question)) {
+      return reply('Вопрос уже закрыт. Скажите «повтори», чтобы прочитать текущий вопрос.');
+    }
+  }
+
+  if (!head) {
+    const scheduled = service.scheduledVoiceQuestion();
+    if (scheduled) return read(scheduled, '', true);
   }
 
   function afterClose(prefix: string): VoiceDialogueReply {
-    const next = service.currentVoiceQuestion();
+    const next = service.scheduledVoiceQuestion();
     if (!next) return reply(prefix);
     if (options.inlineNext === false || next.strictStation || next.silent) {
       service.speakHead();
@@ -148,7 +210,6 @@ export function voiceDialogue(
     return read(next, voiceFollowupPrefix(prefix, queue().length), true, false);
   }
 
-  const expected = head ? { id: head.id, attempt: head.attempt ?? 0 } : undefined;
   if (SKIP.test(utterance)) {
     return service.skipVoiceHead(expected) ? afterClose(VOICE_QUESTION_SKIPPED) : reply('Очередь пуста.');
   }

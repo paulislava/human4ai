@@ -23,6 +23,11 @@ export interface VoiceQuestionRef {
   attempt: number;
 }
 
+interface VoiceAnnouncement {
+  isPending(): boolean;
+  confirm(delivery?: { provider?: VoiceProvider; deviceId?: string }): boolean;
+}
+
 export interface Ask {
   id: string;
   attempt?: number;
@@ -143,6 +148,14 @@ export class AskStore {
         id TEXT PRIMARY KEY,
         expires_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS voice_answer_target (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        dispatched INTEGER NOT NULL DEFAULT 0,
+        confirmed INTEGER NOT NULL DEFAULT 0,
+        ask_id TEXT,
+        attempt INTEGER
+      );
     `);
 
     // Голосовой канал добавлен позже: у базы, созданной прежней версией, этих
@@ -177,6 +190,11 @@ export class AskStore {
       if (!exists) this.db.exec(`ALTER TABLE asks ADD COLUMN ${column} ${definition}`);
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_asks_channel ON asks (channel, status)');
+    const legacyHead = this.voiceHead();
+    const legacyAttempt = legacyHead?.attempt ?? 0;
+    const legacyConfirmed = legacyHead && this.hasVoiceDelivery({ id: legacyHead.id, attempt: legacyAttempt });
+    this.db.prepare('INSERT OR IGNORE INTO voice_answer_target (singleton, ask_id, attempt) VALUES (1, ?, ?)')
+      .run(legacyConfirmed ? legacyHead.id : null, legacyConfirmed ? legacyAttempt : null);
     this.purgeLegacySecrets();
   }
 
@@ -276,14 +294,14 @@ export class AskStore {
       });
     const now = Date.now();
     if (ask.channel === 'voice' && ask.kind === 'text' && ask.status === 'pending' && ask.expiresAt > now) {
-      this.changeVoiceHead(now, () => {
+      this.db.transaction(() => {
         this.db.prepare(`
           UPDATE asks SET voice_draining = 0
           WHERE channel = 'voice' AND kind = 'text' AND status = 'pending'
             AND expires_at > ? AND voice_draining
         `).run(now);
         insert();
-      });
+      }).immediate();
     } else {
       insert();
     }
@@ -328,6 +346,85 @@ export class AskStore {
     return row ? toAsk(row) : null;
   }
 
+  confirmedVoiceQuestion(now = Date.now()): Ask | null {
+    const row = this.db.prepare(`
+      SELECT asks.* FROM voice_answer_target AS target JOIN asks
+        ON asks.id = target.ask_id AND asks.attempt = target.attempt
+      WHERE target.singleton = 1 AND asks.status = 'pending' AND asks.expires_at > ?
+    `).get(now) as AskRow | undefined;
+    return row ? toAsk(row) : null;
+  }
+
+  voiceAnswerQuestion(now = Date.now()): Ask | null {
+    const history = this.db.prepare('SELECT 1 FROM voice_answer_target WHERE singleton = 1 AND ask_id IS NOT NULL').get();
+    return history ? this.confirmedVoiceQuestion(now) : this.voiceHead(now);
+  }
+
+  pendingVoiceQuestion(question: VoiceQuestionRef, now = Date.now(), sequence?: number): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM asks WHERE id = @id AND attempt = @attempt AND channel = 'voice' AND kind = 'text'
+        AND status = 'pending' AND expires_at > @now
+        AND (@sequence IS NULL OR @sequence > (SELECT confirmed FROM voice_answer_target WHERE singleton = 1))
+    `).get({ ...question, now, sequence: sequence ?? null }));
+  }
+
+  startVoiceAnnouncement(): number {
+    const row = this.db.prepare(`
+      UPDATE voice_answer_target SET dispatched = dispatched + 1 WHERE singleton = 1 RETURNING dispatched
+    `).get() as { dispatched: number };
+    return row.dispatched;
+  }
+
+  confirmVoiceAnnouncement(question: VoiceQuestionRef, sequence: number, delivery?: { provider?: VoiceProvider; deviceId?: string }): boolean {
+    const now = Date.now();
+    return this.db.transaction(() => {
+      const previous = this.db.prepare('SELECT confirmed, ask_id, attempt FROM voice_answer_target WHERE singleton = 1')
+        .get() as { confirmed: number; ask_id: string | null; attempt: number | null };
+      if (sequence <= previous.confirmed) return false;
+      const known = this.db.prepare(`
+        SELECT attempt, status, expires_at FROM asks
+        WHERE id = ? AND attempt >= ? AND channel = 'voice' AND kind = 'text'
+      `).get(question.id, question.attempt) as Pick<AskRow, 'attempt' | 'status' | 'expires_at'> | undefined;
+      if (!known) return false;
+
+      // Новая доставка заменяет прежнюю цель. Закрытый вопрос остаётся границей
+      // для запоздалых подтверждений с меньшим порядковым номером.
+      const sameQuestion = previous.ask_id === question.id && previous.attempt === question.attempt;
+      if (!sameQuestion) {
+        this.db.prepare(`
+          UPDATE asks SET spoken_at = NULL, voice_delivery_attempt = NULL,
+            salute_delivery_attempt = NULL, salute_delivery_device_id = NULL, salute_delivered_at = NULL
+          WHERE id = ? AND attempt = ? AND status = 'pending'
+        `).run(previous.ask_id, previous.attempt);
+      }
+      const eligible = known.attempt === question.attempt && known.status === 'pending' && known.expires_at > now;
+      if (eligible) {
+        const saluteDevice = delivery?.provider === 'salute' ? delivery.deviceId : undefined;
+        this.db.prepare(`
+          UPDATE asks SET spoken_at = @now, voice_delivery_attempt = @attempt,
+            salute_delivery_attempt = CASE WHEN @keepSalute THEN salute_delivery_attempt ELSE @saluteAttempt END,
+            salute_delivery_device_id = CASE WHEN @keepSalute THEN salute_delivery_device_id ELSE @saluteDevice END,
+            salute_delivered_at = CASE
+              WHEN @keepSalute OR (@sameQuestion AND salute_delivery_attempt = @attempt
+                AND salute_delivery_device_id = @saluteDevice AND salute_delivered_at IS NOT NULL)
+              THEN salute_delivered_at ELSE @saluteDeliveredAt END
+          WHERE id = @id AND attempt = @attempt
+        `).run({
+          ...question,
+          now,
+          keepSalute: Number(sameQuestion && !saluteDevice),
+          sameQuestion: Number(sameQuestion),
+          saluteAttempt: saluteDevice ? question.attempt : null,
+          saluteDevice: saluteDevice ?? null,
+          saluteDeliveredAt: saluteDevice ? now : null,
+        });
+      }
+      this.db.prepare('UPDATE voice_answer_target SET confirmed = ?, ask_id = ?, attempt = ? WHERE singleton = 1')
+        .run(sequence, question.id, question.attempt);
+      return eligible;
+    }).immediate();
+  }
+
   /** Активная голосовая очередь в порядке регистрации. Закрытый вопрос можно использовать как позицию. */
   voicePending(now = Date.now(), afterQuestionId?: string): Ask[] {
     const rows = this.db
@@ -345,19 +442,6 @@ export class AskStore {
     this.db.prepare('DELETE FROM voice_event_receipts WHERE expires_at < ?').run(now);
     return this.db.prepare('INSERT OR IGNORE INTO voice_event_receipts VALUES (?, ?)')
       .run(id, expiresAt).changes === 1;
-  }
-
-  recordVoiceDelivery(question: VoiceQuestionRef) {
-    this.db.prepare(`
-      UPDATE asks SET voice_delivery_attempt = ?, spoken_at = COALESCE(spoken_at, ?)
-      WHERE id = ? AND attempt = ? AND channel = 'voice' AND status = 'pending' AND expires_at > ?
-    `).run(question.attempt, Date.now(), question.id, question.attempt, Date.now());
-  }
-
-  recordSaluteDelivery(question: VoiceQuestionRef, deviceId: string, deliveredAt: number): void {
-    this.db.prepare(`UPDATE asks SET salute_delivery_attempt = ?, salute_delivery_device_id = ?, salute_delivered_at = ?
-      WHERE id = ? AND attempt = ? AND channel = 'voice' AND status = 'pending' AND expires_at > ?`)
-      .run(question.attempt, deviceId, deliveredAt, question.id, question.attempt, deliveredAt);
   }
 
   hasSaluteDelivery(question: VoiceQuestionRef, deviceId: string, occurredAt: number): boolean {
@@ -386,26 +470,9 @@ export class AskStore {
         AND expires_at > @now AND voice_draining)`;
   }
 
-  private changeVoiceHead(now: number, change: () => void): void {
-    this.db.transaction(() => {
-      const previous = this.voiceHead(now);
-      change();
-      if (!previous || this.voiceHead(now)?.id === previous.id) return;
-
-      // Запоздалый ответ, сказанный уже для нового вопроса, не должен выбрать
-      // вытесненный вопрос даже после его возврата в начало очереди.
-      this.db.prepare(`
-        UPDATE asks SET spoken_at = NULL, voice_delivery_attempt = NULL,
-          salute_delivery_attempt = NULL, salute_delivery_device_id = NULL, salute_delivered_at = NULL
-        WHERE id = ? AND attempt = ? AND status = 'pending'
-          AND (voice_delivery_attempt = attempt OR salute_delivery_attempt = attempt)
-      `).run(previous.id, previous.attempt ?? 0);
-    }).immediate();
-  }
-
   private closeCurrentVoiceQuestion(ask: Ask, now: number, close: () => boolean): boolean {
     return this.db.transaction(() => {
-      const current = this.voiceHead(now);
+      const current = this.voiceAnswerQuestion(now);
       if (current?.id !== ask.id || current.attempt !== (ask.attempt ?? 0) || !close()) return false;
 
       // Пометка живёт в оставшихся вопросах. Новая очередь после отмены или
@@ -449,15 +516,11 @@ export class AskStore {
     }
 
     if (sets.length === 0) return;
-    const update = () => this.db.prepare(`UPDATE asks SET ${sets.join(', ')} WHERE id = @id`).run(values);
     if (patch.status === 'pending') {
-      const now = Date.now();
       sets.push(`voice_draining = channel IS 'voice' AND kind = 'text' AND (${this.voiceDrainingQuery()})`);
-      values.now = now;
-      this.changeVoiceHead(now, update);
-    } else {
-      update();
+      values.now = Date.now();
     }
+    this.db.prepare(`UPDATE asks SET ${sets.join(', ')} WHERE id = @id`).run(values);
     if (patch.status && patch.status !== 'answered') this.clearSecretAnswer(id);
   }
 
@@ -837,7 +900,7 @@ export class AskService {
   speakHead(acknowledgment?: string, replyTarget?: { station?: string | null; provider?: VoiceProvider }): void {
     const voice = this.voice;
     if (!voice) return;
-    const head = this.currentVoiceQuestion();
+    const head = this.scheduledVoiceQuestion();
     const sayAcknowledgment = () => acknowledgment
       ? voice.speak(acknowledgment, replyTarget?.station, Boolean(replyTarget?.station), replyTarget?.provider)
       : undefined;
@@ -857,7 +920,7 @@ export class AskService {
     let displaced = false;
     const isCurrent = () => {
       if (!stillReserved()) return false;
-      const current = this.currentVoiceQuestion(question) !== null;
+      const current = this.scheduledVoiceQuestion(question) !== null;
       displaced ||= !current;
       return current;
     };
@@ -888,25 +951,19 @@ export class AskService {
       let reconsider = false;
       try {
         if (separateTarget) await sayAcknowledgment();
-        const result = isCurrent()
-          ? await voice.speak(phrase, station, strict, provider, isCurrent)
+        const announcement = isCurrent() ? this.beginVoiceAnnouncement(question) : null;
+        const result = announcement
+          ? await voice.speak(phrase, station, strict, provider, () => isCurrent() && announcement.isPending())
           : { ok: false, detail: 'Изменился текущий вопрос' };
         console.log(`[ask] ${head.id}: озвучен=${result.ok} (${result.detail})`);
+        if (result.ok && announcement?.confirm(result)) return;
         if (!stillReserved()) return;
-        if (result.ok && isCurrent()) {
-          if (result.provider === 'salute' && result.deviceId) {
-            this.store.recordSaluteDelivery(question, result.deviceId, Date.now());
-          }
-          this.store.recordVoiceDelivery(question);
-          return;
-        }
-        // Успешную доставку вытесненного вопроса нельзя использовать для его следующего хода.
-        // Освобождаем резерв при известном результате, чтобы снова прочитать вопрос по его очереди.
+        // Результат предыдущей отправки мог прийти уже после подтверждения более новой озвучки.
         const reserved = this.store.get(head.id);
         if (!result.outcomeUnknown && reserved?.status === 'pending' && reserved.attempt === question.attempt &&
           reserved.spokenAt === spokenAt && !this.store.hasVoiceDelivery(question)) {
           this.store.update(head.id, { spokenAt: head.spokenAt });
-          reconsider = displaced && this.currentVoiceQuestion(question) !== null;
+          reconsider = displaced && this.scheduledVoiceQuestion(question) !== null;
         }
       } finally {
         if (stillReserved()) this.speaking.delete(head.id);
@@ -916,17 +973,33 @@ export class AskService {
   }
 
   saluteQuestionForEvent(deviceId: string, occurredAt: number): Ask | null {
-    const question = this.currentVoiceQuestion();
+    const question = this.store.confirmedVoiceQuestion();
     if (!question || question.silent) return null;
     const ref = { id: question.id, attempt: question.attempt ?? 0 };
     return this.store.hasSaluteDelivery(ref, deviceId, occurredAt) ? question : null;
   }
 
   currentVoiceQuestion(expected?: VoiceQuestionRef): Ask | null {
+    const head = this.store.voiceAnswerQuestion();
+    if (!head) return null;
+    if (expected && (head.id !== expected.id || head.attempt !== expected.attempt)) return null;
+    return head;
+  }
+
+  scheduledVoiceQuestion(expected?: VoiceQuestionRef): Ask | null {
     const head = this.store.voiceHead();
     if (head?.kind !== 'text') return null;
     if (expected && (head.id !== expected.id || head.attempt !== expected.attempt)) return null;
     return head;
+  }
+
+  beginVoiceAnnouncement(question: VoiceQuestionRef): VoiceAnnouncement | null {
+    if (!this.store.pendingVoiceQuestion(question)) return null;
+    const sequence = this.store.startVoiceAnnouncement();
+    return {
+      isPending: () => this.store.pendingVoiceQuestion(question, Date.now(), sequence),
+      confirm: (delivery) => this.store.confirmVoiceAnnouncement(question, sequence, delivery),
+    };
   }
 
   /**

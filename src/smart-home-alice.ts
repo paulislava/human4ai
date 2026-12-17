@@ -1,8 +1,8 @@
 import type { AskService, AskStore } from './asks';
 import { aliceControlId, type ActionResult } from './smart-home-store';
-import { queuePage } from './voice/dialogue';
+import { numberedVoiceReply, queuePage } from './voice/dialogue';
 import { VOICE_ANSWER_ACCEPTED, VOICE_QUESTION_SKIPPED } from './voice/followup';
-import type { VoiceService } from './voice/voice.service';
+import { SPEECH_TEXT_LIMIT, type VoiceService } from './voice/voice.service';
 
 export interface AliceQuestionControlsOptions {
   asks: { store: AskStore; service: AskService };
@@ -11,8 +11,10 @@ export interface AliceQuestionControlsOptions {
 
 const controls = [
   ...Array.from({ length: 10 }, (_, index) => ({ command: index + 1, name: `Вариант ${index + 1}` })),
+  ...Array.from({ length: 10 }, (_, index) => ({ command: `question${index + 1}`, name: `Вопрос ${index + 1}` })),
   { command: 'queue', name: 'Очередь вопросов' },
   { command: 'repeat', name: 'Повтор вопроса' },
+  { command: 'next', name: 'Следующий вопрос' },
   { command: 'skip', name: 'Пропуск вопроса' },
 ] as const;
 
@@ -32,22 +34,29 @@ export function createAliceQuestionControls({ asks, voice }: AliceQuestionContro
       const control = byId.get(id);
       if (!control || !hasAccess()) return invalid;
       const { command } = control;
-      if (command === 'queue') {
+      if (command === 'queue' || (typeof command === 'string' && /^question(?:10|[1-9])$/.test(command))) {
         const queue = asks.store.voicePending().filter(ask => ask.kind === 'text' && !ask.silent);
-        const { text } = queuePage(queue, false);
-        return (await voice.speak(text, undefined, false, undefined, hasAccess)).ok ? done : unavailable;
+        const result = command === 'queue' ? queuePage(queue, false, 0, SPEECH_TEXT_LIMIT) : numberedVoiceReply(queue, Number(command.slice(8)), SPEECH_TEXT_LIMIT);
+        const ticket = result.state.question && asks.service.beginVoiceAnnouncement(result.state.question);
+        if (result.state.question && !ticket) return unavailable;
+        const valid = () => hasAccess() && (!ticket || ticket.isPending());
+        const delivery = await voice.speak(result.text, undefined, false, undefined, valid);
+        if (!delivery.ok || !hasAccess() || (ticket && !ticket.confirm(delivery))) return unavailable;
+        return done;
       }
 
-      const question = asks.service.currentVoiceQuestion();
+      const readCurrent = command === 'repeat' || command === 'next';
+      const question = asks.service.currentVoiceQuestion() ?? (readCurrent ? asks.service.scheduledVoiceQuestion() : null);
       if (!question || question.silent) return invalid;
       const expected = { id: question.id, attempt: question.attempt ?? 0 };
-      if (command === 'repeat') {
+      if (readCurrent) {
         const text = voice.phrase({ ...question, includeQuestionWithOptions: true });
-        const stillCurrent = () => hasAccess() && Boolean(asks.service.currentVoiceQuestion(expected));
+        const ticket = asks.service.beginVoiceAnnouncement(expected);
+        if (!ticket) return unavailable;
+        const stillCurrent = () => hasAccess() && ticket.isPending();
         const delivery = await voice.speak(text, undefined, false, undefined, stillCurrent);
-        if (!delivery.ok || !stillCurrent()) return unavailable;
-        asks.store.recordVoiceDelivery(expected);
-        return done;
+        if (!delivery.ok || !hasAccess()) return unavailable;
+        return ticket.confirm(delivery) ? done : unavailable;
       }
 
       if (!asks.store.hasVoiceDelivery(expected)) return invalid;

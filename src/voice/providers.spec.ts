@@ -39,6 +39,26 @@ describe('выбор и доставка на колонки разных сис
     expect(send).toHaveBeenCalledWith(salute, question, isCurrent);
   });
 
+  it('передаёт озвучиваемые вопросы по порядку даже при задержке первого транспорта', async () => {
+    let releaseFirst!: () => void;
+    const firstCanSend = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const sent: string[] = [];
+    const send = async (_station: Station, text: string) => {
+      if (text === 'Первый вопрос?') await firstCanSend;
+      sent.push(text);
+      return { ok: true, detail: 'Мини' };
+    };
+    const voice = new VoiceService(undefined, { stations: async () => [salute], speak: send });
+
+    const first = voice.speak('Первый вопрос?', salute.deviceId, true, undefined, () => true);
+    const second = voice.speak('Второй вопрос?', salute.deviceId, true, undefined, () => true);
+    await new Promise(resolve => setImmediate(resolve));
+    releaseFirst();
+    await Promise.all([first, second]);
+
+    expect(sent).toEqual(['Первый вопрос?', 'Второй вопрос?']);
+  });
+
   it('сохраняет все десять вариантов при автоматической озвучке длинного вопроса на Салюте', async () => {
     const send = jest.fn(async (_station: Station, text: string) => ({
       ok: text.length <= 1000,

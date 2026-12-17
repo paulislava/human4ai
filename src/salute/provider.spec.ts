@@ -171,7 +171,10 @@ describe('Salute transports', () => {
     } } }] });
   });
 
-  it('reuses an active answer scenario when Sber omits its description', async () => {
+  it.each([
+    ['ответ второй', 'ответь агенту вариант два', 'вариант два'],
+    ['повтори вопрос', 'повтори мой вопрос', 'следующий вопрос'],
+  ])('reuses the active «%s» scenario when Sber omits its description', async (phrase, oldAlias, newAlias) => {
     let saved: Record<string, unknown> | undefined;
     let duplicateActive = false;
     const methods: string[] = [];
@@ -187,11 +190,11 @@ describe('Salute transports', () => {
     };
     const cloud = new SaluteCloud(gateway);
     const setup = (aliases: string[]) => cloud.provisionVoiceScenario(
-      'home-a', 'Human4AI · ответ второй', 'ответ второй', aliases, 'speaker-a',
+      'home-a', `Human4AI · ${phrase}`, phrase, aliases, 'speaker-a',
     );
 
-    await setup(['ответь агенту вариант два']);
-    const aliases = ['ответь агенту вариант два', 'вариант два'];
+    await setup([oldAlias]);
+    const aliases = [oldAlias, newAlias];
     await expect(setup(aliases)).resolves.toMatchObject({ scenarioId: 'managed-scenario' });
     await expect(setup(aliases)).resolves.toMatchObject({ scenarioId: 'managed-scenario' });
     duplicateActive = true;

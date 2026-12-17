@@ -296,12 +296,27 @@ it.each([
 ])('читает всю очередь по входной реплике «%s»', async (text) => {
   const { db, app, store, service } = fixture();
   try {
-    const first = service.create({ client: 'alpha', channel: 'voice', question: 'Проверить сборку?' });
+    const first = service.create({ client: 'alpha', channel: 'voice', question: 'Проверить сборку?', options: ['Сейчас', 'Позже'] });
     const next = service.create({ client: 'beta', channel: 'voice', question: 'Обновить зависимости?' });
     const result = await call(app, utterance(1, text, { newSession: true }));
-    expect(result.json.payload.pronounceText).toBe('1. Проверить сборку? 2. Обновить зависимости?');
+    expect(result.json.payload.pronounceText).toBe('Вопрос 1: Проверить сборку? Вариант 1: Сейчас, вариант 2: Позже. Вопрос 2: Обновить зависимости?');
     expect(store.get(first.id)?.status).toBe('pending');
     expect(store.get(next.id)?.status).toBe('pending');
+  } finally { db.close(); }
+});
+
+it.each(['Джой, вопрос второй', 'Салют, вопрос 2', 'Джой, передай моему агенту вопрос два'])('читает по номеру «%s» без записи ответа', async (text) => {
+  const { db, app, store, service } = fixture();
+  try {
+    const first = service.create({ client: 'alpha', channel: 'voice', question: 'Проверить сборку?' });
+    const next = service.create({ client: 'beta', channel: 'voice', question: 'Обновить зависимости?', options: ['Да', 'Нет'] });
+    const result = await call(app, utterance(1, text, { newSession: true }));
+    expect(result.json.payload.pronounceText).toBe('Вопрос 2: Обновить зависимости? Вариант 1: Да, вариант 2: Нет.');
+    expect(store.get(first.id)?.status).toBe('pending');
+    expect(store.get(next.id)?.status).toBe('pending');
+    await call(app, utterance(2, 'вариант два'));
+    expect(store.get(next.id)?.answer).toBe('Нет');
+    expect(store.get(first.id)?.status).toBe('pending');
   } finally { db.close(); }
 });
 
@@ -358,6 +373,17 @@ it('после прямого ответа продолжает диалог с�
     await call(app, utterance(2, 'нет'));
     expect(store.get(first.id)?.answer).toBe('да');
     expect(store.get(next.id)?.answer).toBe('нет');
+  } finally { db.close(); }
+});
+
+it.each(['Джой, следующий вопрос', 'Салют, следующий вопрос'])('повторяет текущий вопрос по команде «%s»', async (text) => {
+  const { db, app, store, service } = fixture();
+  try {
+    const question = service.create({ client: 'agent', channel: 'voice', question: 'Какой цвет?', options: ['Красный', 'Синий'] });
+    await call(app, utterance(1, 'Запусти моего агента', { newSession: true }));
+    const result = await call(app, utterance(2, text));
+    expect(result.json.payload.pronounceText).toContain('Какой цвет? Вариант 1: Красный, вариант 2: Синий');
+    expect(store.get(question.id)?.status).toBe('pending');
   } finally { db.close(); }
 });
 

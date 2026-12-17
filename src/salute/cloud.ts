@@ -271,7 +271,9 @@ export class SaluteCloud {
       if (existing) {
         const scenario = identifyVoiceScenario(existing);
         if (this.isExactVoiceScenario(existing, phrases, deviceId, false)) return scenario;
-        const legacyAliases = aliases.filter(alias => /^ответь агенту вариант (один|два|три)$/u.test(alias));
+        const legacyAliases = aliases.filter(alias =>
+          /^ответь агенту вариант (один|два|три)$/u.test(alias) ||
+          (phrase === 'повтори вопрос' && alias === 'повтори мой вопрос'));
         if (!this.isExactVoiceScenario(existing, phrases, undefined, true) && !this.isExactVoiceScenario(existing, [phrase], undefined, true) && !this.isExactVoiceScenario(existing, [phrase, ...legacyAliases], undefined, true)) throw new Error('Настроенный сценарий ответа Салюта изменён');
         const response = await this.gateway(`${SCENARIOS}/${encodeURIComponent(scenario.scenarioId)}`, jsonRequest('PUT', body));
         return { ...scenario, accountId: string(object(unwrap(response)).account_id) ?? scenario.accountId };

@@ -93,7 +93,8 @@ test('one Alice control set uses the global question delivered to Salute and rep
   })).json()).payload.devices as { id: string; name: string; room?: string }[];
   const devices = await discover();
   const names = [...Array.from({ length: 10 }, (_, index) => `Вариант ${index + 1}`),
-    'Очередь вопросов', 'Повтор вопроса', 'Пропуск вопроса'];
+    ...Array.from({ length: 10 }, (_, index) => `Вопрос ${index + 1}`),
+    'Очередь вопросов', 'Повтор вопроса', 'Следующий вопрос', 'Пропуск вопроса'];
   expect(devices.map(device => device.name).sort()).toEqual([...names].sort());
   expect(devices.every(device => device.room === undefined)).toBe(true);
 
@@ -119,6 +120,22 @@ test('one Alice control set uses the global question delivered to Salute and rep
   expect(await discover()).toEqual(devices);
   asks.service.speakHead();
   expect(speak).not.toHaveBeenCalled();
+  expect(await action('list-options', 'Очередь вопросов')).toEqual({ status: 'DONE' });
+  expect(speak.mock.lastCall?.[0]).toContain('Вариант 1: Раз');
+  expect(await action('indexed', 'Вопрос 2', false)).toEqual({ status: 'DONE' });
+  expect(speak.mock.lastCall?.[0]).toContain('Второй вопрос?');
+  expect(speak.mock.lastCall?.[0]).toContain('Вариант 1: Раз');
+  expect(await action('missing', 'Вопрос 10')).toEqual({ status: 'DONE' });
+  expect(speak.mock.lastCall?.[0]).toContain('Такого вопроса нет. Вопрос 1: Первый вопрос?');
+  expect(speak.mock.lastCall?.[0]).toContain('Вариант 1: Да');
+  expect(await action('restore-second', 'Вопрос 2')).toEqual({ status: 'DONE' });
+  for (const on of [false, true]) {
+    expect(await action(`next-${on}`, 'Следующий вопрос', on)).toEqual({ status: 'DONE' });
+    expect(speak.mock.lastCall?.[0]).toContain('Второй вопрос?');
+    expect(speak.mock.lastCall?.[0]).toContain('Вариант 1: Раз');
+    expect(asks.store.get(first.id)?.status).toBe('pending');
+    expect(asks.store.get(second.id)?.status).toBe('pending');
+  }
   expect(await action('select', 'Вариант 2', false)).toEqual({ status: 'DONE' });
   expect(asks.store.get(second.id)).toMatchObject({ status: 'answered', answer: 'Два' });
   expect(speak.mock.lastCall?.[0]).toContain('Ответ принят. Осталось 1 вопрос, вопрос 1: Первый вопрос?');
@@ -143,6 +160,8 @@ test('one Alice control set uses the global question delivered to Salute and rep
   expect(await action('silent-skip', 'Пропуск вопроса')).toMatchObject({ status: 'ERROR' });
   expect(asks.store.get(silent.id)?.status).toBe('pending');
   asks.service.cancel(silent.id);
+  expect(await action('empty-index', 'Вопрос 1')).toEqual({ status: 'DONE' });
+  expect(speak.mock.lastCall?.[0]).toBe('Вопросов в очереди нет.');
 
   const legacy = asks.service.create({
     client: 'test', channel: 'voice', kind: 'text', question: 'Ранее озвученный вопрос?', options: ['Да'],
@@ -443,4 +462,28 @@ test('persists notification changes and only settles the delivery revision that 
   expect(store.dueCallback()).toMatchObject({ device_id: device.id, enabled: 0 });
   store.unlink(family);
   expect(store.dueCallback()).toBeUndefined();
+});
+
+test('answer targets the question most recently read by its Alice number', async () => {
+  const registry = new SmartHomeStore(db, Buffer.alloc(32, 57), false);
+  const { code: pairing } = registry.issuePairingCode();
+  const flow = registry.beginLink('state', '');
+  const { code } = registry.authorize(flow, pairing)!;
+  const { access_token } = registry.issueTokens('authorization_code', code)!;
+  const headers = { Authorization: `Bearer ${access_token}` };
+  await fetch(`${origin}/smart-home/v1.0/user/devices`, { headers });
+  const first = asks.service.create({ client: 'test', channel: 'voice', kind: 'text', question: 'Первый?', options: ['Да'] });
+  const second = asks.service.create({ client: 'test', channel: 'voice', kind: 'text', question: 'Второй?', options: ['Нет'] });
+  asks.service.speakHead();
+  await Promise.resolve();
+  const act = async (id: string, request: string) => {
+    const response = await jsonRequest('/smart-home/v1.0/user/devices/action', { ...headers, 'X-Request-Id': request }, {
+      payload: { devices: [{ id, capabilities: [onOff(true)] }] },
+    });
+    return (await response.json()).payload.devices[0].capabilities[0].state.action_result;
+  };
+  expect(await act(aliceControlId('question1'), 'read-first')).toEqual({ status: 'DONE' });
+  expect(await act(aliceControlId(1), 'answer-read')).toEqual({ status: 'DONE' });
+  expect(asks.store.get(first.id)).toMatchObject({ status: 'answered', answer: 'Да' });
+  expect(asks.store.get(second.id)?.status).toBe('pending');
 });
