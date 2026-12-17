@@ -73,10 +73,11 @@ describe('голосовые уведомления о ходе работы', (
     const notifications = service();
     expect(await notifications.submit({ ...event, afk: true, station: 'Кабинет' })).toMatchObject({ status: 'spoken' });
     expect(speak).toHaveBeenCalledWith(event.text, 'other', true, undefined, expect.any(Function));
-    jest.spyOn(TelegramClient.prototype, 'isConfigured').mockReturnValue(true);
-    const telegram = jest.spyOn(TelegramClient.prototype, 'sendMessage').mockResolvedValue();
-    expect(await notifications.submit({ ...event, event_id: 'missing', kind: 'result', afk: true, station: 'Кухня' }))
-      .toMatchObject({ status: 'unavailable', telegram: 'sent' });
+    const telegram = jest.fn().mockResolvedValue('sent');
+    expect(await notifications.submit(
+      { ...event, event_id: 'missing', kind: 'result', afk: true, station: 'Кухня' },
+      { conversation: () => ({ client: 'claude-code', threadId: event.thread_id, sendTelegram: telegram }) },
+    )).toMatchObject({ status: 'unavailable', telegram: 'sent' });
     expect(telegram).toHaveBeenCalledWith(event.text);
     expect(speak).toHaveBeenCalledTimes(1);
   });

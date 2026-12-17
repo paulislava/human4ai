@@ -757,7 +757,12 @@ paths:
                   type: string
                 also_telegram:
                   type: boolean
-                  description: Переопределяет настройку дублирования уведомления в Telegram.
+                  description: false отключает копию в Telegram. Когда дублирование включено, сообщение может прийти при ошибке озвучки.
+                thread_id:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+                  description: Стабильный ID разговора для общей темы Telegram с вопросами того же клиента.
                 provider:
                   type: string
                   enum: [alice, salute]
@@ -782,6 +787,12 @@ paths:
                   telegram:
                     type: string
                     enum: [sent, failed, disabled, unavailable]
+        '400':
+          description: Неверный thread_id или provider.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '401':
           description: Неверный X-Token.
           content:

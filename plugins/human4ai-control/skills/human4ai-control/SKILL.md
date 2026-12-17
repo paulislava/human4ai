@@ -34,9 +34,11 @@ Maintain a per-conversation control mode: `off`, `voice`, or `telegram`.
 
 Если Human4AI подключён, вызывай `notify_progress` после каждого
 содержательного изменения и перед вопросом вне АФК. Передавай короткую
-фразу без секретов, стабильные `thread_id` (имя клиента и ID разговора) и
-`event_id` (уникальный ID события). Для клиента без доступного ID разговора
-создай ID при первом событии и используй его до конца разговора. Типы событий
+фразу без секретов и `event_id` (уникальный ID события). Передавай одни и те
+же `thread_id` и `client` во всех вызовах Human4AI этого разговора, если
+клиент предоставляет стабильный ID разговора. Иначе используй контекст
+MCP-сессии. Если транспорт не передаёт ID, создай `thread_id` при первом
+событии и используй его в каждом вопросе и уведомлении разговора. Типы событий
 `stage` (крупный этап завершён), `check` (этап начат или завершилась проверка,
 сборка либо деплой), `update` (прочее значимое изменение), `blocker` (нужно
 участие) и `result` (итог всей задачи, в том числе неудача). При повторе вызова
@@ -112,10 +114,9 @@ This text copy is mandatory for voice and Telegram modes. Never hide the questio
 - Telegram: call `ask_user` with `channel: "telegram"`.
 - Use `kind: "secret"` for secrets and never reproduce the returned secret in chat.
 - Pass concise context explaining who asks and why.
-- Если коннектор предоставляет стабильный ID текущего разговора или треда,
-  передавай его в `thread_id` для вопросов из этого разговора. Передавай исходный
-  ID длиной до 128 символов. Если подходящего ID нет, опусти параметр.
-  Один разговор использует один ID для последовательных вопросов.
+- Передавай тот же `thread_id` (до 128 символов) и `client`, что при вызове
+  `notify_progress`. Если транспорт определяет сессию, можно опускать
+  `thread_id` во всех вопросах и уведомлениях.
 - For choices, pass `options`; a Telegram poll choice is the answer.
 
 Обычно вызывай `ask_user` и `wait_answer` без параметра `wait`: действует предел
@@ -129,6 +130,9 @@ This text copy is mandatory for voice and Telegram modes. Never hide the questio
 If the result is `pending`, call `wait_answer` until `answered`, in batches of at most five calls, posting «Жду ответа…» between batches. Stop on `skipped`, `timeout`, or `failed`. On `failed`, keep the visible text question and continue through normal chat; do not wait silently.
 
 Для прямой озвучки используй `voice_say`. При явном запросе Алисы или Салюта используй соответственно `alice_say` или `salute_say`.
+При включённом дублировании Human4AI добавит копию в тему Telegram. Для
+сообщения только в Telegram используй `telegram_send` с теми же `thread_id`
+и `client`. Передай `also_telegram: false`, если нужна только озвучка.
 
 ## Ответы через Алису и Салют
 

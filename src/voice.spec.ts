@@ -42,6 +42,7 @@ function fakeTelegram() {
       sent.push(text);
       return (nextMessageId += 1);
     },
+    sendMessage: async (text: string) => { sent.push(text); },
     sendPoll: async () => ({ messageId: (nextMessageId += 1), pollId: `poll-${nextMessageId}` }),
     setReaction: async (messageId: number) => {
       reactions.push(messageId);
@@ -678,6 +679,7 @@ describe('MCP', () => {
       'alice_say',
       'salute_say',
       'voice_say',
+      'telegram_send',
       'wait_ci',
       'queue_status',
     ]);
@@ -812,9 +814,11 @@ describe('MCP', () => {
     expect(res.status).toBe(202);
   });
 
-  it('сообщает о вопросе Codex без регистрации вопроса и отправки в Telegram', async () => {
+  it('дублирует объявление о вопросе Codex без регистрации вопроса в очереди', async () => {
     const setup = makeSetup();
     const db = new Database(':memory:');
+    const alsoTelegram = config.voice.alsoTelegram;
+    config.voice.alsoTelegram = true;
     try {
       jest.spyOn(setup.voice, 'stations').mockResolvedValue([
         { deviceId: 'main', label: 'Миди', host: 'station', port: 1961, platform: 'speaker' },
@@ -824,11 +828,12 @@ describe('MCP', () => {
         name: 'notify_progress',
         arguments: { thread_id: 'codex:1', event_id: 'question-1', kind: 'question', text: 'Выкатить?', agent: 'Codex' },
       }), auth);
-      expect(res.body.result.structuredContent).toMatchObject({ status: 'spoken', telegram: 'disabled' });
+      expect(res.body.result.structuredContent).toMatchObject({ status: 'spoken', telegram: 'sent' });
       expect(setup.said).toEqual(['Новый вопрос: Выкатить? Ответьте в Codex.']);
       expect(setup.store.voicePending()).toHaveLength(0);
-      expect(setup.sent).toHaveLength(0);
+      expect(setup.sent).toEqual(['Новый вопрос: Выкатить? Ответьте в Codex.']);
     } finally {
+      config.voice.alsoTelegram = alsoTelegram;
       db.close();
     }
   });

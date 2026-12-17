@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline';
+import { randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { request as httpsRequest } from 'node:https';
 import { execFile } from 'node:child_process';
@@ -9,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
 const protocolVersion = '2025-06-18';
+const sessionId = randomUUID();
 const routes = {
   human4ai: '/mcp',
   'smart-home': '/mcp/smart-home',
@@ -484,7 +486,10 @@ async function callUnified(request, signal) {
       const entry = listing.get(params?.name);
       if (!entry) return error(id, -32602, 'Неизвестный инструмент Human4AI.');
       const startedAt = Date.now();
-      const response = await forward(entry.name, request, signal);
+      const upstreamRequest = entry.name === 'human4ai'
+        ? { ...request, params: { ...params, _meta: { ...params._meta, 'human4ai/session-id': sessionId } } }
+        : request;
+      const response = await forward(entry.name, upstreamRequest, signal);
       if (response === undefined) throw new Error();
       if (entry.name === 'human4ai' && params.name === 'wait_ci') {
         const args = params.arguments;

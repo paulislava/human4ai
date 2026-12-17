@@ -455,6 +455,9 @@ def notify_human4ai(text, station=None, command="alice-say", also_telegram=None)
     if not text or not (HUMAN4AI_TOKEN or HUMAN4AI_MCP_TOKEN or _npm_runtime()):
         return False
     args = {"text": text}
+    thread_id = os.environ.get("HUMAN4AI_THREAD_ID", "").strip()
+    if thread_id:
+        args["thread_id"] = thread_id
     if _get("HUMAN4AI_ALSO_TELEGRAM") in ("0", "1"):
         args["also_telegram"] = _get("HUMAN4AI_ALSO_TELEGRAM") == "1"
     if also_telegram is not None:

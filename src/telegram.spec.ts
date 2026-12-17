@@ -277,7 +277,7 @@ describe('Telegram topic creation', () => {
       .mockRejectedValueOnce(new Error('timeout'))
       .mockResolvedValueOnce({ data: { result: { message_thread_id: 110 } } });
 
-    await expect(client.createTopic('First')).resolves.toBeNull();
+    await expect(client.createTopic('First')).resolves.toBeUndefined();
     await expect(client.createTopic('Second')).resolves.toBe(110);
     expect(post).toHaveBeenCalledTimes(2);
   });

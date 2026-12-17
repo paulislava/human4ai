@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { NextFunction, Request, Response, Router } from 'express';
 import { Ask, AskChannel, AskService, AskStore } from './asks';
 import { config } from './config';
-import { parseAskThreadId } from './ask-thread';
+import { mcpConversationThread, parseAskThreadId } from './ask-thread';
 import { GitHubWaiter, isGitHubActionsUrl } from './github';
 import { GITLAB_WAIT_MAX_MS, GitLabWaiter } from './gitlab';
 import { hasOwnerMcpBearer } from './owner-mcp-auth';
@@ -30,6 +30,17 @@ import { VoiceProvider } from './voice/stations';
 const PROTOCOL_VERSION = '2025-06-18';
 const SERVER_INFO = { name: 'human4ai', title: 'Вопросы Павлу', version: '1.0.0' };
 
+const telegramConversationFields = {
+  thread_id: {
+    type: 'string', minLength: 1, maxLength: 128,
+    description: 'Стабильный ID разговора для общей темы Telegram.',
+  },
+  client: {
+    type: 'string', maxLength: 64,
+    description: 'Имя клиента. Используй одно значение для вопросов и уведомлений этого разговора.',
+  },
+};
+
 interface RpcRequest {
   jsonrpc?: string;
   id?: string | number | null;
@@ -44,7 +55,7 @@ const progressTool = {
   inputSchema: {
     type: 'object',
     properties: {
-      thread_id: { type: 'string', maxLength: 128, description: 'Стабильный ID чата с именем клиента.' },
+      ...telegramConversationFields,
       event_id: { type: 'string', maxLength: 128, description: 'ID события. При повторе передай прежнее значение.' },
       kind: { type: 'string', enum: ['question', 'blocker', 'result', 'stage', 'check', 'update'],
         description: 'Вопрос, блокер, итог задачи, завершение крупного этапа, начало этапа или результат проверки, прочее изменение.' },
@@ -52,8 +63,9 @@ const progressTool = {
       agent: { type: 'string', maxLength: 64, description: 'Имя текущего агента для вопроса, например Codex или OpenClaw.' },
       afk: { type: 'boolean', description: 'Явный АФК в текущем чате.' },
       station: { type: 'string', maxLength: 128, description: 'Колонка или комната, которую пользователь явно указал в АФК.' },
+      also_telegram: { type: 'boolean', description: 'Передай false, чтобы пропустить копию в Telegram.' },
     },
-    required: ['thread_id', 'event_id', 'kind', 'text'],
+    required: ['event_id', 'kind', 'text'],
     additionalProperties: false,
   },
 };
@@ -92,20 +104,10 @@ const TOOLS = [
           items: { type: 'string' },
           description: 'Варианты ответа: зачитываются на колонке, в Telegram уходят опросом.',
         },
-        client: {
-          type: 'string',
-          maxLength: 64,
-          description: 'Имя клиента, который задаёт вопрос, например Codex.',
-        },
+        ...telegramConversationFields,
         context: {
           type: 'string',
           description: 'Кто спрашивает (звучит в вопросе): проект, задача.',
-        },
-        thread_id: {
-          type: 'string',
-          minLength: 1,
-          maxLength: 128,
-          description: 'Стабильный идентификатор разговора клиента для повторного использования темы Telegram.',
         },
         also_telegram: {
           type: 'boolean',
@@ -167,11 +169,12 @@ const TOOLS = [
       'Произнести текст на колонке. Передача ответа через очередь доступна в ask_user. Ответа ' +
       'не ждём и в очередь ничего не кладём. Годится, чтобы сообщить о готовности ' +
       'долгой работы, о падении сборки или просто позвать. Нужен ответ — это ' +
-      'ask_user. При настройке Telegram уведомление дублируется. Текст произносится вслух: короткая разговорная фраза без markdown, ' +
+      'ask_user. При настройке Telegram подтверждённая озвучка дублируется в теме разговора. Текст произносится вслух: короткая разговорная фраза без markdown, ' +
       'путей и кода.',
     inputSchema: {
       type: 'object',
       properties: {
+        ...telegramConversationFields,
         text: { type: 'string', description: 'Что сказать, одной фразой.' },
         station: {
           type: 'string',
@@ -187,6 +190,16 @@ const TOOLS = [
       required: ['text'],
     },
   })),
+  {
+    name: 'telegram_send',
+    title: 'Отправить сообщение в Telegram',
+    description: 'Отправить сообщение от бота в Telegram. Используй те же client и thread_id, что для остальных сообщений разговора.',
+    inputSchema: {
+      type: 'object',
+      properties: { ...telegramConversationFields, text: { type: 'string', minLength: 1, maxLength: 4000 } },
+      required: ['text'],
+    },
+  },
   {
     name: 'wait_ci',
     title: 'Дождаться GitLab CI или GitHub Actions',
@@ -293,6 +306,15 @@ export function createMcpRouter(
 ): Router {
   const router = Router();
 
+  function conversation(args: Record<string, unknown>, sessionThreadId?: string) {
+    const client = typeof args.client === 'string' ? args.client.replace(/\s+/g, ' ').trim().slice(0, 64) : '';
+    const threadId = parseAskThreadId(args.thread_id);
+    return sessionThreadId
+      ? asks.service.mcpConversation(sessionThreadId, client, threadId,
+        (from, to) => progress?.bindConversation(from, to.client, to.threadId))
+      : { client: client || 'claude-code', threadId };
+  }
+
   /**
    * Дождаться, пока вопрос уйдёт из pending, но не дольше `waitMs`.
    *
@@ -336,11 +358,18 @@ export function createMcpRouter(
     return result(ask, id);
   }
 
-  async function callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal) {
+  async function callTool(name: string, args: Record<string, unknown>, signal?: AbortSignal, fallbackThreadId?: string) {
     switch (name) {
-      case 'notify_progress':
+      case 'notify_progress': {
         if (!progress) throw new Error('Уведомления об этапах недоступны');
-        return progress.submit(args);
+        return progress.submit(args, {
+          sessionThreadId: fallbackThreadId,
+          conversation: () => {
+            const { client, threadId } = conversation(args, fallbackThreadId);
+            return { client, threadId, sendTelegram: (text) => asks.service.sendTelegramNotice(text, client, threadId) };
+          },
+        });
+      }
       case 'ask_user': {
         const question = String(args.question ?? '').trim();
         if (!question) throw new Error('question обязателен');
@@ -362,17 +391,14 @@ export function createMcpRouter(
           );
         }
 
-        const client = typeof args.client === 'string'
-          ? args.client.replace(/\s+/g, ' ').trim().slice(0, 64)
-          : '';
+        const source = conversation(args, fallbackThreadId);
         const context = typeof args.context === 'string' ? args.context : null;
         const requestedStation = typeof args.station === 'string' ? args.station : undefined;
         const strict = afkVoice && !!progress;
         const station = strict ? await progress.stationId(requestedStation) : requestedStation;
         const silent = args.afk === true && (args.silent === true || localNotificationsMuted() || (strict && !station));
         const ask = asks.service.create({
-          client: client || 'claude-code',
-          threadId: parseAskThreadId(args.thread_id),
+          ...source,
           alsoTelegram: afkVoice ? true : typeof args.also_telegram === 'boolean' ? args.also_telegram : undefined,
           channel,
           kind,
@@ -415,11 +441,28 @@ export function createMcpRouter(
 
         const station = typeof args.station === 'string' ? args.station : null;
         const alsoTelegram = typeof args.also_telegram === 'boolean' ? args.also_telegram : undefined;
+        const { client, threadId } = conversation(args, fallbackThreadId);
         const provider: VoiceProvider | undefined = name === 'alice_say' ? 'alice' : name === 'salute_say' ? 'salute' : undefined;
-        const { ok, detail, telegram } = await sendVoiceNotice(voice, text, station, alsoTelegram, false, provider);
+        const { ok, detail, telegram } = await sendVoiceNotice(voice, text, station, {
+          alsoTelegram,
+          telegramOnVoiceFailure: true,
+          provider,
+          sendTelegram: (message) => asks.service.sendTelegramNotice(message, client, threadId),
+        });
         if (!ok && telegram !== 'sent') throw new Error(`колонка не произнесла: ${detail}. Telegram: ${telegram}`);
 
         return ok ? { ok, station: detail, telegram } : { ok, station: null, detail, telegram };
+      }
+
+      case 'telegram_send': {
+        const text = typeof args.text === 'string' ? args.text.trim() : '';
+        if (!text || text.length > 4000) throw new Error('text должен быть непустой строкой длиной до 4000 символов');
+        const { client, threadId } = conversation(args, fallbackThreadId);
+        const telegram = await asks.service.sendTelegramNotice(text, client, threadId);
+        if (telegram !== 'sent') {
+          throw new Error(telegram === 'unavailable' ? 'Telegram не настроен' : 'Не удалось подтвердить отправку сообщения в Telegram');
+        }
+        return { ok: true, telegram };
       }
 
       case 'wait_ci': {
@@ -474,7 +517,7 @@ export function createMcpRouter(
     }
   }
 
-  async function handle(message: RpcRequest, signal?: AbortSignal) {
+  async function handle(message: RpcRequest, signal?: AbortSignal, httpThreadId?: string) {
     const { id, method, params = {} } = message;
     if (id === undefined || id === null) return null; // уведомление: ответа не ждут
 
@@ -505,7 +548,9 @@ export function createMcpRouter(
       >;
 
       try {
-        const data = await callTool(name, args, signal);
+        const meta = params._meta as Record<string, unknown> | undefined;
+        const fallbackThreadId = httpThreadId ?? mcpConversationThread(meta?.['human4ai/session-id']);
+        const data = await callTool(name, args, signal, fallbackThreadId);
         return {
           jsonrpc: '2.0',
           id,
@@ -558,6 +603,8 @@ export function createMcpRouter(
   router.post('/mcp', authenticate, async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const body = req.body;
+    if (body?.method === 'initialize' && body.id != null) res.setHeader('Mcp-Session-Id', crypto.randomUUID());
+    const threadId = mcpConversationThread(req.header('mcp-session-id'));
     const controller = new AbortController();
     req.once('aborted', () => controller.abort());
     res.once('close', () => {
@@ -565,12 +612,12 @@ export function createMcpRouter(
     });
 
     if (Array.isArray(body)) {
-      const answers = (await Promise.all(body.map((message) => handle(message, controller.signal)))).filter(Boolean);
+      const answers = (await Promise.all(body.map((message) => handle(message, controller.signal, threadId)))).filter(Boolean);
       answers.length ? res.json(answers) : res.status(202).end();
       return;
     }
 
-    const answer = await handle(body ?? {}, controller.signal);
+    const answer = await handle(body ?? {}, controller.signal, threadId);
     answer ? res.json(answer) : res.status(202).end();
   });
 

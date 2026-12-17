@@ -81,7 +81,7 @@ async function main() {
   const token = await tokenForHome();
   if (process.argv[2] === '--call-tool') {
     const name = process.argv[3];
-    if (!['queue_status', 'alice_say', 'salute_say', 'voice_say'].includes(name)) throw new Error('Недопустимая команда');
+    if (!['queue_status', 'alice_say', 'salute_say', 'voice_say', 'telegram_send'].includes(name)) throw new Error('Недопустимая команда');
     const args = JSON.parse(fs.readFileSync(0, 'utf8'));
     const signal = AbortSignal.timeout(40_000);
     const daemon = await connect(token, true, signal);
@@ -108,6 +108,7 @@ async function main() {
     }
     process.stdout.write(JSON.stringify({ pid: info.pid, version: info.version }) + '\n'); return;
   }
+  const sessionId = crypto.randomUUID();
   const pending = new Map(); const controllers = new Set(); let closed = false;
   const output = msg => { if (!closed) process.stdout.write(JSON.stringify(msg) + '\n'); };
   const fail = (id, code, message) => output({ jsonrpc: '2.0', id, error: { code, message } });
@@ -118,6 +119,9 @@ async function main() {
   input.on('line', line => {
     let msg; try { msg = JSON.parse(line); } catch (_) { fail(null, -32700, 'Ошибка разбора JSON'); return; }
     if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') { fail(null, -32600, 'Некорректный запрос'); return; }
+    if (msg.method === 'tools/call') {
+      msg.params = { ...msg.params, _meta: { ...msg.params?._meta, 'human4ai/session-id': sessionId } };
+    }
     const hasId = Object.prototype.hasOwnProperty.call(msg, 'id');
     if (msg.method === 'notifications/cancelled') pending.get(msg.params?.requestId)?.abort();
     const controller = new AbortController(); controllers.add(controller); if (hasId) pending.set(msg.id, controller);

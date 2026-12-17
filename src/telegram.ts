@@ -44,6 +44,8 @@ export function isUnavailableTelegramTopic(error: unknown): boolean {
   return telegramBadRequest(error, /message thread not found|topic[ _](?:closed|deleted)/i);
 }
 
+export type TelegramDelivery = 'sent' | 'failed' | 'disabled' | 'unavailable';
+
 function telegramBadRequest(error: unknown, description: RegExp): boolean {
   if (!axios.isAxiosError(error) || error.response?.status !== 400) return false;
   const message = error.response.data?.description;
@@ -228,10 +230,10 @@ export class TelegramClient {
     return { messageId, pollId };
   }
 
-  async sendMessage(text: string): Promise<void> {
+  async sendMessage(text: string, threadId?: number): Promise<void> {
     await axios.post(
       `${this.apiUrl()}/sendMessage`,
-      { chat_id: config.telegram.chatId, text },
+      { chat_id: config.telegram.chatId, text, ...(threadId ? { message_thread_id: threadId } : {}) },
       requestOptions({ timeout: 15_000 }),
     );
   }
@@ -422,12 +424,13 @@ export class TelegramClient {
   /**
    * Отдельная тема под вопрос. Возвращает `message_thread_id` или `null`, если
    * темы в этом чате недоступны — тогда тредом работает цепочка реплаев.
+   * При неизвестном результате возвращает undefined.
    *
    * Тип чата заранее не проверяем: в личных чатах `getChat` не сообщает ничего
    * про темы, но `createForumTopic` там работает. Проще попробовать и запомнить
    * отказ, чем угадывать по признакам.
    */
-  async createTopic(name: string): Promise<number | null> {
+  async createTopic(name: string): Promise<number | null | undefined> {
     if (!this.isConfigured() || this.topicsUnsupportedUntil > Date.now()) return null;
 
     try {
@@ -439,17 +442,17 @@ export class TelegramClient {
       );
 
       const threadId = response.data?.result?.message_thread_id;
-      return Number.isSafeInteger(threadId) && threadId > 0 ? threadId : null;
+      return Number.isSafeInteger(threadId) && threadId > 0 ? threadId : undefined;
     } catch (error) {
       // Обычная личка, группа без тем или отсутствие прав. Через несколько
       // минут проверим снова: настройки чата и бота могут измениться.
       const status = axios.isAxiosError(error) ? error.response?.status : undefined;
       if (status === 400 || status === 403) {
         this.topicsUnsupportedUntil = Date.now() + 5 * 60_000;
-      } else {
-        console.error('Telegram createForumTopic: временная ошибка');
+        return null;
       }
-      return null;
+      console.error('Telegram createForumTopic: временная ошибка');
+      return undefined;
     }
   }
 

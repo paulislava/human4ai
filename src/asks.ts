@@ -1,8 +1,10 @@
 import { localNotificationsMuted } from './voice/progress';
+import { isMcpConversationThread, threadClient } from './ask-thread';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { config } from './config';
 import { isUnavailableTelegramTopic, REACTIONS, TelegramClient } from './telegram';
+import type { TelegramDelivery } from './telegram';
 import { voiceFollowupPrefix } from './voice/followup';
 import type { VoiceProvider } from './voice/stations';
 import { SPEECH_TEXT_LIMIT, VoiceService } from './voice/voice.service';
@@ -17,6 +19,17 @@ export type AskStatus = 'pending' | 'answered' | 'timeout' | 'taken' | 'skipped'
  * Куда уходит вопрос: реплаем в Telegram или на колонку.
  */
 export type AskChannel = 'telegram' | 'voice';
+
+interface TelegramConversation {
+  client: string;
+  threadId: string;
+}
+
+function telegramScope(): string {
+  // Публичный ID бота остаётся прежним при замене токена.
+  const botId = config.telegram.botToken.split(':', 1)[0];
+  return JSON.stringify([botId, config.telegram.chatId.trim().toLowerCase()]);
+}
 
 export interface VoiceQuestionRef {
   id: string;
@@ -144,6 +157,12 @@ export class AskStore {
         PRIMARY KEY (scope, client, thread_id)
       );
 
+      CREATE TABLE IF NOT EXISTS mcp_telegram_conversations (
+        session_id TEXT PRIMARY KEY,
+        client TEXT,
+        thread_id TEXT
+      );
+
       CREATE TABLE IF NOT EXISTS voice_event_receipts (
         id TEXT PRIMARY KEY,
         expires_at INTEGER NOT NULL
@@ -258,6 +277,52 @@ export class AskStore {
       DELETE FROM ask_telegram_topics
       WHERE scope = ? AND client = ? AND thread_id = ? AND telegram_thread_id = ?
     `).run(scope, client, threadId, topicId);
+  }
+
+  mcpConversation(sessionId: string): TelegramConversation | null | undefined {
+    const row = this.db.prepare('SELECT client, thread_id AS threadId FROM mcp_telegram_conversations WHERE session_id = ?')
+      .get(sessionId) as { client: string | null; threadId: string | null } | undefined;
+    if (!row) return undefined;
+    return row.client !== null && row.threadId !== null ? { client: row.client, threadId: row.threadId } : null;
+  }
+
+  private setMcpConversation(sessionId: string, conversation: TelegramConversation | null): void {
+    this.db.prepare(`
+      INSERT INTO mcp_telegram_conversations (session_id, client, thread_id) VALUES (?, ?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET client = excluded.client, thread_id = excluded.thread_id
+    `).run(sessionId, conversation?.client ?? null, conversation?.threadId ?? null);
+  }
+
+  bindMcpConversation(
+    scope: string,
+    sessionId: string,
+    conversation: TelegramConversation,
+    clientSpecified: boolean,
+    targetPending: boolean,
+    moveProgress: () => void,
+  ): { conversation: TelegramConversation; movePendingTopic: boolean } {
+    return this.db.transaction(() => {
+      const bound = this.mcpConversation(sessionId);
+      if (bound?.threadId === conversation.threadId && (!clientSpecified || bound.client === conversation.client)) {
+        return { conversation: bound, movePendingTopic: false };
+      }
+      if (bound === null) return { conversation, movePendingTopic: false };
+
+      // При нескольких явно названных разговорах транспорт использует отдельную тему.
+      this.setMcpConversation(sessionId, bound ? null : conversation);
+      if (bound) return { conversation, movePendingTopic: false };
+      moveProgress();
+
+      const { client, threadId } = conversation;
+      if (targetPending || this.getTelegramTopic(scope, client, threadId) !== null) {
+        return { conversation, movePendingTopic: false };
+      }
+      const current = this.getTelegramTopic(scope, '', sessionId);
+      if (current === null) return { conversation, movePendingTopic: true };
+      this.rememberTelegramTopic(scope, client, threadId, current);
+      this.forgetTelegramTopic(scope, '', sessionId, current);
+      return { conversation, movePendingTopic: false };
+    }).immediate();
   }
 
   markTelegramReplyDeleted(id: string, messageId: number): void {
@@ -681,6 +746,59 @@ export class AskService {
       : this.telegram.isConfigured();
   }
 
+  mcpConversation(
+    sessionId: string,
+    client?: string,
+    threadId?: string,
+    moveProgress?: (from: string, to: TelegramConversation) => void,
+  ): TelegramConversation {
+    const source = { client: client || 'claude-code', threadId: threadId ?? sessionId };
+    if (!threadId) return this.store.mcpConversation(sessionId) ?? source;
+    const scope = telegramScope();
+    const targetPending = this.creatingTopics.has(JSON.stringify([scope, source.client, source.threadId]));
+    const binding = this.store.bindMcpConversation(
+      scope, sessionId, source, Boolean(client), targetPending, () => moveProgress?.(sessionId, source),
+    );
+    if (binding.movePendingTopic) this.movePendingTopic(scope, sessionId, source);
+    return binding.conversation;
+  }
+
+  private movePendingTopic(scope: string, sessionId: string, { client, threadId }: TelegramConversation): void {
+    const sourceKey = JSON.stringify([scope, '', sessionId]);
+    const targetKey = JSON.stringify([scope, client, threadId]);
+    const pending = this.creatingTopics.get(sourceKey);
+    if (!pending || this.creatingTopics.has(targetKey)) return;
+    this.creatingTopics.delete(sourceKey);
+    // Запрос к Telegram уже начался. Переносим ожидание и запись ID на явную пару.
+    const moved = pending.then((id) => {
+      if (id !== null) this.store.rememberTelegramTopic(scope, client, threadId, id);
+      return id;
+    }).finally(() => this.creatingTopics.delete(targetKey));
+    this.creatingTopics.set(targetKey, moved);
+    void moved.catch(() => {});
+  }
+
+  async sendTelegramNotice(text: string, client: string, threadId?: string): Promise<TelegramDelivery> {
+    if (!this.telegram.isConfigured()) return 'unavailable';
+
+    try {
+      const name = `💬 ${client}: ${text}`.replace(/\s+/g, ' ').slice(0, 128);
+      const topic = threadId ? await this.telegramTopic(client, threadId, name) : null;
+      try {
+        await this.telegram.sendMessage(text.slice(0, 4000), topic ?? undefined);
+      } catch (error) {
+        if (!threadId || topic === null || !isUnavailableTelegramTopic(error)) throw error;
+        const replacement = await this.telegramTopic(client, threadId, name, topic);
+        await this.telegram.sendMessage(text.slice(0, 4000), replacement ?? undefined);
+      }
+      return 'sent';
+    } catch {
+      // Ошибка HTTP может содержать токен бота в URL запроса.
+      console.error('[telegram] отправка уведомления не подтверждена');
+      return 'failed';
+    }
+  }
+
   create(input: CreateAskInput): Ask {
     const now = Date.now();
     const ask: Ask = {
@@ -821,7 +939,10 @@ export class AskService {
    *      опрос с вариантами. Реплай принимается на заголовок и приглашение.
    */
   private async sendToTelegram(ask: Ask): Promise<void> {
-    let threadId = await this.telegramTopic(ask);
+    const name = this.buildTopicName(ask);
+    let threadId = ask.threadId
+      ? await this.telegramTopic(ask.client, ask.threadId, name)
+      : (await this.telegram.createTopic(name)) ?? null;
     if (this.store.get(ask.id)?.status !== 'pending') return;
 
     const text = this.buildText(ask);
@@ -833,7 +954,7 @@ export class AskService {
       if (!ask.threadId || threadId === null || !isUnavailableTelegramTopic(error)) throw error;
       // Telegram явно отклонил отправку. После сетевой ошибки результат
       // неизвестен, поэтому повторять отправку по другому адресу нельзя.
-      threadId = await this.telegramTopic(ask, threadId);
+      threadId = await this.telegramTopic(ask.client, ask.threadId, name, threadId);
       if (this.store.get(ask.id)?.status !== 'pending') return;
       anchorId = await this.telegram.sendQuestion({ text, silent, threadId: threadId ?? undefined });
     }
@@ -866,33 +987,33 @@ export class AskService {
     this.store.update(ask.id, { telegramMessageId: promptId });
   }
 
-  private async telegramTopic(ask: Ask, unavailableId?: number): Promise<number | null> {
-    const name = this.buildTopicName(ask);
-    if (!ask.threadId) return this.telegram.createTopic(name);
-
-    // Публичный ID бота остаётся прежним при замене токена.
-    const botId = config.telegram.botToken.split(':', 1)[0];
-    const scope = JSON.stringify([botId, config.telegram.chatId.trim().toLowerCase()]);
-    const threadId = ask.threadId;
-    const existing = this.store.getTelegramTopic(scope, ask.client, threadId);
+  private async telegramTopic(client: string, threadId: string, name: string, unavailableId?: number): Promise<number | null> {
+    const bound = isMcpConversationThread(threadId) ? this.store.mcpConversation(threadId) : null;
+    if (bound) ({ client, threadId } = bound);
+    const scope = telegramScope();
+    const topicClient = threadClient(client, threadId);
+    const existing = this.store.getTelegramTopic(scope, topicClient, threadId);
     if (existing !== null) {
       if (existing !== unavailableId) return existing;
-      this.store.forgetTelegramTopic(scope, ask.client, threadId, existing);
+      this.store.forgetTelegramTopic(scope, topicClient, threadId, existing);
     }
 
-    const key = JSON.stringify([scope, ask.client, threadId]);
+    const key = JSON.stringify([scope, topicClient, threadId]);
     const pending = this.creatingTopics.get(key);
     if (pending) return pending;
 
     const creation = this.telegram.createTopic(name).then((id) => {
-      if (id !== null) this.store.rememberTelegramTopic(scope, ask.client, threadId, id);
+      if (id === undefined) throw new Error('Не удалось подтвердить создание темы Telegram');
+      if (id !== null && this.creatingTopics.get(key) === creation) {
+        this.store.rememberTelegramTopic(scope, topicClient, threadId, id);
+      }
       return id;
     });
     this.creatingTopics.set(key, creation);
     try {
       return await creation;
     } finally {
-      this.creatingTopics.delete(key);
+      if (this.creatingTopics.get(key) === creation) this.creatingTopics.delete(key);
     }
   }
 

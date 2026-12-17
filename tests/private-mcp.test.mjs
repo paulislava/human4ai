@@ -14,7 +14,7 @@ const server = fileURLToPath(new URL('../plugins/human4ai-control/scripts/privat
 const services = {
   '/mcp': {
     key: 'human4ai',
-    names: ['ask_user', 'wait_answer', 'cancel_ask', 'alice_say', 'salute_say', 'voice_say', 'wait_ci', 'queue_status'],
+    names: ['ask_user', 'wait_answer', 'cancel_ask', 'alice_say', 'salute_say', 'voice_say', 'telegram_send', 'wait_ci', 'queue_status'],
   },
   '/mcp/smart-home': {
     key: 'smart-home',
@@ -265,6 +265,26 @@ test('all exposes upstream tools with their schemas and routes every call to its
       assert.deepEqual(response.result, result(pathname, { params: { arguments: args } }));
     }
   }
+});
+
+test('all forwards a stable session ID for Telegram tools and preserves an explicit thread_id', { timeout: 5000 }, async (t) => {
+  const first = await openMcp(t);
+  const second = await openMcp(t);
+  for (const adapter of [first, second]) {
+    await adapter.request('tools/call', { name: 'telegram_send', arguments: { text: 'Сообщение' } });
+  }
+  await first.request('tools/call', { name: 'voice_say', arguments: { text: 'Новость', thread_id: 'explicit-chat' } });
+
+  const calls = (adapter) => adapter.requests
+    .filter(({ request }) => request.method === 'tools/call')
+    .map(({ request }) => request.params);
+  const [message, voice] = calls(first);
+  const session = (params) => params._meta?.['human4ai/session-id'];
+  assert.ok(session(message));
+  assert.ok(session(calls(second)[0]));
+  assert.notEqual(session(message), session(calls(second)[0]));
+  assert.equal(session(message), session(voice));
+  assert.equal(voice.arguments.thread_id, 'explicit-chat');
 });
 
 test('all discovers all tools and calls each endpoint using only the dedicated owner key', { timeout: 5000 }, async (t) => {

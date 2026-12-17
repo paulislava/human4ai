@@ -86,6 +86,22 @@ class AliceSayTests(unittest.TestCase):
                 self.assertEqual(post.call_args.kwargs['json']['params']['arguments']['text'], 'Привет')
                 self.assertNotIn('station', post.call_args.kwargs['json']['params']['arguments'])
 
+    def test_remote_voice_cli_forwards_session_thread(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = load_script(directory)
+            for token, mcp in [('HUMAN4AI_TOKEN', False), ('HUMAN4AI_MCP_TOKEN', True)]:
+                with self.subTest(token=token), \
+                     patch.object(app, token, 'test-token'), \
+                     patch.dict(os.environ, {'HUMAN4AI_THREAD_ID': 'conversation-1'}), \
+                     patch.object(app._S, 'post') as post:
+                    post.return_value.json.return_value = (
+                        {'result': {'structuredContent': {'ok': True}}} if mcp else {'ok': True}
+                    )
+                    self.assertTrue(app.notify_human4ai('Привет'))
+                    payload = post.call_args.kwargs['json']
+                    args = payload['params']['arguments'] if mcp else payload
+                    self.assertEqual(args.get('thread_id'), 'conversation-1')
+
     def test_mcp_token_stays_paired_with_configured_endpoint(self):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, 'config').write_text(

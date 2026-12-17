@@ -172,18 +172,28 @@ export function createServer(
 
   /** Проверка озвучки: произнести фразу на колонке. */
   app.post('/api/voice/say', authenticate, async (req: Request, res: Response) => {
-    const { text, station, also_telegram: alsoTelegram, provider } = req.body ?? {};
+    const { text, station, also_telegram: alsoTelegram, provider, thread_id: rawThreadId } = req.body ?? {};
     if (provider !== undefined && !voiceProvider(provider)) {
       res.status(400).json({ error: 'provider: alice | salute' });
+      return;
+    }
+    let threadId: string | undefined;
+    try {
+      threadId = parseAskThreadId(rawThreadId);
+    } catch (error) {
+      res.status(400).json({ error: (error as Error).message });
       return;
     }
     const result = await sendVoiceNotice(
       voice,
       typeof text === 'string' && text.trim() ? text : 'Проверка связи',
       typeof station === 'string' ? station : null,
-      typeof alsoTelegram === 'boolean' ? alsoTelegram : undefined,
-      false,
-      voiceProvider(provider),
+      {
+        alsoTelegram: typeof alsoTelegram === 'boolean' ? alsoTelegram : undefined,
+        telegramOnVoiceFailure: true,
+        provider: voiceProvider(provider),
+        sendTelegram: (message) => asks.service.sendTelegramNotice(message, req.clientName!, threadId),
+      },
     );
     res.json(result);
   });
