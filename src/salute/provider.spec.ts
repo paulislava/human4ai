@@ -292,7 +292,93 @@ describe('Salute transports', () => {
     })).rejects.toMatchObject({ delivery: 'unknown' });
     expect(socket.send).toHaveBeenCalledTimes(1);
   });
+
+  it('reuses a verified address when discovery goes quiet between announcements', async () => {
+    const speaker = { ...command, serial: 'discovery-quiet' };
+    const oldSocket = Object.assign(acknowledgingSocket(), { readyState: 1 });
+    const newSocket = acknowledgingSocket();
+    const resolve = jest.fn().mockResolvedValueOnce('192.168.1.42').mockRejectedValue(new Error('mDNS timeout'));
+    const connect = jest.fn().mockResolvedValueOnce(oldSocket).mockResolvedValueOnce(newSocket);
+
+    await speakSaluteLocal(speaker, 'Яблоко или персик?', undefined, { resolve, connect });
+    await expect(speakSaluteLocal({ ...speaker, certificate: 'current-certificate' }, 'Ответ принят', undefined, { resolve, connect }))
+      .resolves.toBeUndefined();
+
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(connect.mock.calls).toEqual([
+      ['192.168.1.42', 'fixture-certificate'],
+      ['192.168.1.42', 'current-certificate', 1_500],
+    ]);
+    expect(oldSocket.send).toHaveBeenCalledTimes(1);
+    expect(oldSocket.terminate).toHaveBeenCalledTimes(1);
+    expect(newSocket.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('rediscovers once if the cached address fails verification before speech', async () => {
+    const speaker = { ...command, serial: 'changed-address' };
+    const socket = acknowledgingSocket();
+    const resolve = jest.fn().mockResolvedValueOnce('192.168.1.42').mockResolvedValueOnce('192.168.1.43');
+    const connect = jest.fn()
+      .mockResolvedValueOnce(socket)
+      .mockRejectedValueOnce(new Error('Peer certificate changed'))
+      .mockResolvedValueOnce(socket);
+
+    await speakSaluteLocal(speaker, 'Яблоко или персик?', undefined, { resolve, connect });
+    await expect(speakSaluteLocal(speaker, 'Ответ принят', undefined, { resolve, connect })).resolves.toBeUndefined();
+
+    expect(resolve).toHaveBeenCalledTimes(2);
+    expect(connect.mock.calls.map(([address]) => address)).toEqual(['192.168.1.42', '192.168.1.42', '192.168.1.43']);
+    expect(socket.send).toHaveBeenCalledTimes(2);
+  });
+
+  it('sends consecutive announcements on the same open authenticated connection', async () => {
+    const speaker = { ...command, serial: 'open-connection' };
+    const socket = Object.assign(acknowledgingSocket(), {
+      readyState: 1,
+      ping: jest.fn((nonce: Buffer): void => { socket.emit('pong', nonce); }),
+    });
+    const resolve = jest.fn().mockResolvedValue('192.168.1.42');
+    const connect = jest.fn().mockResolvedValue(socket);
+
+    await speakSaluteLocal(speaker, 'Яблоко или персик?', undefined, { resolve, connect });
+    await speakSaluteLocal(speaker, 'Ответ принят', undefined, { resolve, connect });
+
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(socket.ping).toHaveBeenCalledTimes(1);
+    expect(socket.send).toHaveBeenCalledTimes(2);
+    expect(socket.terminate).not.toHaveBeenCalled();
+  });
+
+  it('replaces an idle connection that no longer answers before sending speech', async () => {
+    const speaker = { ...command, serial: 'unresponsive-connection' };
+    const idleSocket = Object.assign(acknowledgingSocket(), {
+      readyState: 1,
+      ping: jest.fn(),
+    });
+    const freshSocket = acknowledgingSocket();
+    const resolve = jest.fn().mockResolvedValue('192.168.1.42');
+    const connect = jest.fn().mockResolvedValueOnce(idleSocket).mockResolvedValueOnce(freshSocket);
+
+    await speakSaluteLocal(speaker, 'Яблоко или персик?', undefined, { resolve, connect });
+    await speakSaluteLocal(speaker, 'Ответ принят', undefined, { resolve, connect });
+
+    expect(idleSocket.send).toHaveBeenCalledTimes(1);
+    expect(idleSocket.ping).toHaveBeenCalledTimes(1);
+    expect(idleSocket.terminate).toHaveBeenCalledTimes(1);
+    expect(freshSocket.send).toHaveBeenCalledTimes(1);
+    expect(connect).toHaveBeenCalledTimes(2);
+  });
 });
+
+function acknowledgingSocket(): LocalSocket {
+  const socket = new EventEmitter() as LocalSocket;
+  socket.terminate = jest.fn();
+  socket.send = jest.fn((data, done) => {
+    socket.emit('message', Buffer.concat([data.subarray(0, 40), Buffer.from([50, 0])]), true);
+    done();
+  });
+  return socket;
+}
 
 const command: SaluteLocalCommand = {
   serial: 'serial',

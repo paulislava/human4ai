@@ -16,8 +16,59 @@ export interface SaluteLocalCommand {
 }
 
 export interface LocalSocket extends EventEmitter {
+  readonly readyState?: number;
+  ping?(data: Buffer): void;
   send(data: Buffer, callback: (error?: Error) => void): void;
   terminate(): void;
+}
+
+const ADDRESS_TTL_MS = 60_000;
+const SOCKET_IDLE_MS = 15_000;
+const CACHED_HANDSHAKE_MS = 1_500;
+const MAX_CACHED_ADDRESSES = 128;
+const verifiedAddresses = new Map<string, { address: string; expiresAt: number }>();
+const idleConnections = new Map<string, { socket: LocalSocket; certificate: string; timer: NodeJS.Timeout }>();
+
+function takeIdleConnection(key: string) {
+  const idle = idleConnections.get(key);
+  if (idle) {
+    clearTimeout(idle.timer);
+    idleConnections.delete(key);
+  }
+  return idle;
+}
+
+function keepIdleConnection(key: string, socket: LocalSocket, certificate: string): void {
+  takeIdleConnection(key)?.socket.terminate();
+  const timer = setTimeout(() => {
+    idleConnections.delete(key);
+    socket.terminate();
+  }, SOCKET_IDLE_MS).unref();
+  idleConnections.set(key, { socket, certificate, timer });
+}
+
+function checkIdleConnection(socket: LocalSocket): Promise<boolean> {
+  return new Promise(resolve => {
+    const nonce = Buffer.from(randomUUID());
+    const finish = (alive: boolean) => {
+      clearTimeout(timer);
+      socket.off('pong', onPong);
+      socket.off('close', onClose);
+      socket.off('error', onClose);
+      resolve(alive);
+    };
+    const onPong = (value: Buffer) => { if (nonce.equals(value)) finish(true); };
+    const onClose = () => finish(false);
+    const timer = setTimeout(onClose, 400);
+    socket.on('pong', onPong);
+    socket.once('close', onClose);
+    socket.once('error', onClose);
+    try {
+      socket.ping?.(nonce);
+    } catch {
+      onClose();
+    }
+  });
 }
 
 function varint(value: number): Buffer {
@@ -98,7 +149,7 @@ function checkAck(raw: Buffer, messageId: string): number | undefined {
   }
 }
 
-function connectPinned(host: string, certificate: string): Promise<LocalSocket> {
+function connectPinned(host: string, certificate: string, handshakeTimeout = 4_000): Promise<LocalSocket> {
   if (!isLocalAddress(host)) throw new Error('Некорректный локальный адрес колонки Салюта');
   const digest = (raw: Buffer) => createHash('sha256').update(raw).digest();
   const expected = digest(new X509Certificate(certificate).raw);
@@ -117,7 +168,7 @@ function connectPinned(host: string, certificate: string): Promise<LocalSocket> 
     const socket = new WebSocket(`wss://${host}:20000`, {
       agent,
       followRedirects: false,
-      handshakeTimeout: 4_000,
+      handshakeTimeout,
       perMessageDeflate: false,
       maxPayload: 65_536,
     });
@@ -173,13 +224,58 @@ export async function speakSaluteLocal(
         !command.sourceId.startsWith('sberhome-audio_') || !command.token || !command.certificate) {
       throw new Error('Срок локального допуска Салюта истёк');
     }
-    const address = await deps.resolve(command);
-    checkCurrent(isCurrent);
-    socket = await deps.connect(address, command.certificate);
+    const key = JSON.stringify([command.product, command.serial]);
+    const cached = verifiedAddresses.get(key);
+    const idle = takeIdleConnection(key);
+    if (idle) {
+      if (cached && cached.expiresAt > Date.now() && idle.certificate === command.certificate &&
+          idle.socket.readyState === WebSocket.OPEN && await checkIdleConnection(idle.socket) &&
+          idle.socket.readyState === WebSocket.OPEN && cached.expiresAt > Date.now()) {
+        socket = idle.socket;
+      } else {
+        idle.socket.terminate();
+      }
+    }
+    const reusedConnection = socket !== undefined;
+    let address: string;
+    if (!socket && cached && cached.expiresAt > Date.now()) {
+      checkCurrent(isCurrent);
+      if (command.expiresAt <= Date.now()) throw new Error('Срок локального допуска Салюта истёк');
+      try {
+        socket = await deps.connect(cached.address, command.certificate, CACHED_HANDSHAKE_MS);
+      } catch {
+        // No speech frame has been written. Discovery may find a new address.
+        if (verifiedAddresses.get(key) === cached) verifiedAddresses.delete(key);
+      }
+    }
+    if (socket && cached) {
+      address = cached.address;
+    } else {
+      checkCurrent(isCurrent);
+      address = await deps.resolve(command);
+      checkCurrent(isCurrent);
+      if (command.expiresAt <= Date.now()) throw new Error('Срок локального допуска Салюта истёк');
+      socket = await deps.connect(address, command.certificate);
+    }
     checkCurrent(isCurrent);
     if (command.expiresAt <= Date.now()) throw new Error('Срок локального допуска Салюта истёк');
+    if (!reusedConnection) {
+      verifiedAddresses.delete(key);
+      verifiedAddresses.set(key, { address, expiresAt: Date.now() + ADDRESS_TTL_MS });
+      if (verifiedAddresses.size > MAX_CACHED_ADDRESSES) {
+        const oldest = verifiedAddresses.keys().next();
+        if (!oldest.done) {
+          verifiedAddresses.delete(oldest.value);
+          takeIdleConnection(oldest.value)?.socket.terminate();
+        }
+      }
+    }
     attempted = true;
     await exchange(socket, command, text);
+    if (socket.readyState === WebSocket.OPEN && verifiedAddresses.has(key)) {
+      keepIdleConnection(key, socket, command.certificate);
+      socket = undefined;
+    }
   } catch (error) {
     if (error instanceof SaluteSendError) throw error;
     throw new SaluteSendError(attempted ? 'unknown' : 'not_sent',
