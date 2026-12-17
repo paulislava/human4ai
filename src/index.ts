@@ -8,6 +8,10 @@ import { createServer } from './server';
 import { TelegramClient } from './telegram';
 import { VoiceService } from './voice/voice.service';
 import { BridgeServer } from './bridge/server';
+import { createSaluteRuntime } from './salute/runtime';
+import { createSaluteShortAnswerHandler, createSaluteQueueCallback, createSaluteRepeatCallback, SaluteShortAnswerOptions } from './salute/short';
+import { createSaluteVoice } from './voice/salute';
+import { providerEnabled } from './voice/stations';
 
 export interface RuntimeOptions {
   host?: string;
@@ -34,15 +38,32 @@ export async function startRuntime(options: RuntimeOptions = {}) {
   let store: TaskStore | undefined;
   let telegram: TelegramClient | undefined;
   let bridge: BridgeServer | undefined;
+  let stopSalute: (() => void) | undefined;
   try {
     store = new TaskStore();
     telegram = new TelegramClient();
     bridge = new BridgeServer(config.bridge.tokens);
     const orchestrator = new CaptchaOrchestrator(store, telegram);
     const askStore = new AskStore(store.db);
-    const voice = new VoiceService(bridge);
+    const salute = providerEnabled('salute') ? createSaluteRuntime() : undefined;
+    const voice = new VoiceService(bridge, salute && createSaluteVoice(
+      salute, bridge, process.env.SALUTE_BRIDGE_CLIENT_ID?.trim() ?? '',
+      Boolean(process.env.SALUTE_SKILL_SECRET && process.env.SALUTE_SKILL_PROJECT_ID),
+    ));
     const askService = new AskService(askStore, telegram, config.defaultTimeoutMs, voice);
-    const app = createServer(store, orchestrator, { store: askStore, service: askService }, voice, undefined, options.localMcpAuth);
+    if (salute && process.env.SALUTE_SHORT_ANSWERS) {
+      const settings = JSON.parse(process.env.SALUTE_SHORT_ANSWERS) as SaluteShortAnswerOptions;
+      const queue = { store: askStore, service: askService };
+      const readQueue = createSaluteQueueCallback(voice, askStore, askService);
+      const handleShortAnswer = createSaluteShortAnswerHandler(queue, settings, {
+        onRepeatAsked: createSaluteRepeatCallback(voice, askStore, askService),
+        onQueueAsked: readQueue,
+        onQuestionAsked: readQueue,
+      });
+      stopSalute = salute.subscribeVoiceEvents(settings.homeId, (event) => { handleShortAnswer(event); });
+    }
+    const app = createServer(store, orchestrator, { store: askStore, service: askService }, voice,
+      undefined, options.localMcpAuth, salute?.smartHome);
     bridge.attach(server);
     app.locals.attachCodexStatus?.(server);
     server.on('upgrade', (req, socket) => {
@@ -66,12 +87,14 @@ export async function startRuntime(options: RuntimeOptions = {}) {
         voice: askService.isAvailable('voice'),
       },
       async close(): Promise<void> {
+        stopSalute?.();
         telegram!.stopPolling(); bridge!.close(); app.locals.closeCodexStatus?.();
         await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
         store!.close();
       },
     };
   } catch (error) {
+    stopSalute?.();
     telegram?.stopPolling(); bridge?.close(); store?.close();
     await new Promise<void>(resolve => server.close(() => resolve()));
     throw error;

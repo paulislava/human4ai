@@ -1,36 +1,33 @@
 import { config } from '../config';
-import { TelegramClient } from '../telegram';
-import { VoiceService } from './voice.service';
+import type { TelegramDelivery } from '../telegram';
+import type { VoiceProvider } from './stations';
+import type { VoiceService } from './voice.service';
 
-type TelegramDelivery = 'sent' | 'failed' | 'disabled' | 'unavailable';
-
-async function sendTelegram(text: string, enabled: boolean): Promise<TelegramDelivery> {
-  if (!enabled) return 'disabled';
-
-  const client = new TelegramClient();
-  if (!client.isConfigured()) return 'unavailable';
-
-  try {
-    await client.sendMessage(text.slice(0, 4000));
-    return 'sent';
-  } catch {
-    // Axios errors may include the bot token in the URL.
-    console.error('[voice] уведомление в Telegram не отправлено');
-    return 'failed';
-  }
+interface VoiceNoticeOptions {
+  alsoTelegram?: boolean;
+  telegramOnVoiceFailure?: boolean;
+  sendTelegram?: (text: string) => Promise<TelegramDelivery>;
+  strict?: boolean;
+  provider?: VoiceProvider;
+  isCurrent?: () => boolean;
 }
 
 export async function sendVoiceNotice(
   voice: VoiceService,
   text: string,
   station: string | null,
-  alsoTelegram = config.voice.alsoTelegram,
-  strict = false,
+  options: VoiceNoticeOptions,
 ) {
-  const [spoken, telegram] = await Promise.all([
-    strict && !station ? { ok: false, detail: 'Выбранная колонка недоступна' }
-      : strict ? voice.speak(text, station, true) : voice.speak(text, station),
-    sendTelegram(text, alsoTelegram),
-  ]);
+  const { strict = false, provider, isCurrent, sendTelegram } = options;
+  const speak = () => strict && !station
+    ? Promise.resolve({ ok: false, detail: 'Выбранная колонка недоступна' })
+    : voice.speak(text, station, strict, provider, isCurrent);
+  const telegramEnabled = sendTelegram && (options.alsoTelegram ?? config.voice.alsoTelegram);
+  if (telegramEnabled && options.telegramOnVoiceFailure) {
+    const [spoken, telegram] = await Promise.all([speak(), sendTelegram(text)]);
+    return { ...spoken, telegram };
+  }
+  const spoken = await speak();
+  const telegram = telegramEnabled && spoken.ok ? await sendTelegram(text) : 'disabled';
   return { ...spoken, telegram };
 }

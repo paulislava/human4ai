@@ -1,9 +1,13 @@
 import { localNotificationsMuted } from './voice/progress';
+import { isMcpConversationThread, threadClient } from './ask-thread';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { config } from './config';
 import { isUnavailableTelegramTopic, REACTIONS, TelegramClient } from './telegram';
-import { VoiceService } from './voice/voice.service';
+import type { TelegramDelivery } from './telegram';
+import { voiceFollowupPrefix } from './voice/followup';
+import type { VoiceProvider } from './voice/stations';
+import { SPEECH_TEXT_LIMIT, VoiceService } from './voice/voice.service';
 
 /**
  * `secret` и `code` — значения, которые нельзя оставлять на диске:
@@ -12,14 +16,34 @@ import { VoiceService } from './voice/voice.service';
 export type AskKind = 'secret' | 'code' | 'text';
 export type AskStatus = 'pending' | 'answered' | 'timeout' | 'taken' | 'skipped' | 'failed';
 /**
- * Куда уходит вопрос: реплаем в Telegram или голосом на Яндекс-Станцию.
- * Голосовой канал строго FIFO — вслух звучит только первый вопрос очереди,
- * и ответ Павла достаётся тому, кто спросил раньше.
+ * Куда уходит вопрос: реплаем в Telegram или на колонку.
  */
 export type AskChannel = 'telegram' | 'voice';
 
+interface TelegramConversation {
+  client: string;
+  threadId: string;
+}
+
+function telegramScope(): string {
+  // Публичный ID бота остаётся прежним при замене токена.
+  const botId = config.telegram.botToken.split(':', 1)[0];
+  return JSON.stringify([botId, config.telegram.chatId.trim().toLowerCase()]);
+}
+
+export interface VoiceQuestionRef {
+  id: string;
+  attempt: number;
+}
+
+interface VoiceAnnouncement {
+  isPending(): boolean;
+  confirm(delivery?: { provider?: VoiceProvider; deviceId?: string }): boolean;
+}
+
 export interface Ask {
   id: string;
+  attempt?: number;
   client: string;
   /** Непрозрачный идентификатор сессии клиента. */
   threadId?: string | null;
@@ -63,6 +87,7 @@ export interface Ask {
 
 interface AskRow {
   id: string;
+  attempt: number;
   client: string;
   thread_id: string | null;
   also_telegram: 0 | 1 | null;
@@ -131,6 +156,25 @@ export class AskStore {
         telegram_thread_id INTEGER NOT NULL,
         PRIMARY KEY (scope, client, thread_id)
       );
+
+      CREATE TABLE IF NOT EXISTS mcp_telegram_conversations (
+        session_id TEXT PRIMARY KEY,
+        client TEXT,
+        thread_id TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS voice_event_receipts (
+        id TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS voice_answer_target (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        dispatched INTEGER NOT NULL DEFAULT 0,
+        confirmed INTEGER NOT NULL DEFAULT 0,
+        ask_id TEXT,
+        attempt INTEGER
+      );
     `);
 
     // Голосовой канал добавлен позже: у базы, созданной прежней версией, этих
@@ -143,6 +187,12 @@ export class AskStore {
       ['strict_station', 'INTEGER'],
       ['station', 'TEXT'],
       ['spoken_at', 'INTEGER'],
+      ['attempt', 'INTEGER NOT NULL DEFAULT 0'],
+      ['voice_delivery_attempt', 'INTEGER'],
+      ['voice_draining', 'INTEGER NOT NULL DEFAULT 0'],
+      ['salute_delivery_attempt', 'INTEGER'],
+      ['salute_delivery_device_id', 'TEXT'],
+      ['salute_delivered_at', 'INTEGER'],
       ['finalized_at', 'INTEGER'],
       ['telegram_anchor_message_id', 'INTEGER'],
       ['telegram_thread_id', 'INTEGER'],
@@ -159,6 +209,11 @@ export class AskStore {
       if (!exists) this.db.exec(`ALTER TABLE asks ADD COLUMN ${column} ${definition}`);
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_asks_channel ON asks (channel, status)');
+    const legacyHead = this.voiceHead();
+    const legacyAttempt = legacyHead?.attempt ?? 0;
+    const legacyConfirmed = legacyHead && this.hasVoiceDelivery({ id: legacyHead.id, attempt: legacyAttempt });
+    this.db.prepare('INSERT OR IGNORE INTO voice_answer_target (singleton, ask_id, attempt) VALUES (1, ?, ?)')
+      .run(legacyConfirmed ? legacyHead.id : null, legacyConfirmed ? legacyAttempt : null);
     this.purgeLegacySecrets();
   }
 
@@ -224,6 +279,52 @@ export class AskStore {
     `).run(scope, client, threadId, topicId);
   }
 
+  mcpConversation(sessionId: string): TelegramConversation | null | undefined {
+    const row = this.db.prepare('SELECT client, thread_id AS threadId FROM mcp_telegram_conversations WHERE session_id = ?')
+      .get(sessionId) as { client: string | null; threadId: string | null } | undefined;
+    if (!row) return undefined;
+    return row.client !== null && row.threadId !== null ? { client: row.client, threadId: row.threadId } : null;
+  }
+
+  private setMcpConversation(sessionId: string, conversation: TelegramConversation | null): void {
+    this.db.prepare(`
+      INSERT INTO mcp_telegram_conversations (session_id, client, thread_id) VALUES (?, ?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET client = excluded.client, thread_id = excluded.thread_id
+    `).run(sessionId, conversation?.client ?? null, conversation?.threadId ?? null);
+  }
+
+  bindMcpConversation(
+    scope: string,
+    sessionId: string,
+    conversation: TelegramConversation,
+    clientSpecified: boolean,
+    targetPending: boolean,
+    moveProgress: () => void,
+  ): { conversation: TelegramConversation; movePendingTopic: boolean } {
+    return this.db.transaction(() => {
+      const bound = this.mcpConversation(sessionId);
+      if (bound?.threadId === conversation.threadId && (!clientSpecified || bound.client === conversation.client)) {
+        return { conversation: bound, movePendingTopic: false };
+      }
+      if (bound === null) return { conversation, movePendingTopic: false };
+
+      // При нескольких явно названных разговорах транспорт использует отдельную тему.
+      this.setMcpConversation(sessionId, bound ? null : conversation);
+      if (bound) return { conversation, movePendingTopic: false };
+      moveProgress();
+
+      const { client, threadId } = conversation;
+      if (targetPending || this.getTelegramTopic(scope, client, threadId) !== null) {
+        return { conversation, movePendingTopic: false };
+      }
+      const current = this.getTelegramTopic(scope, '', sessionId);
+      if (current === null) return { conversation, movePendingTopic: true };
+      this.rememberTelegramTopic(scope, client, threadId, current);
+      this.forgetTelegramTopic(scope, '', sessionId, current);
+      return { conversation, movePendingTopic: false };
+    }).immediate();
+  }
+
   markTelegramReplyDeleted(id: string, messageId: number): void {
     this.db.prepare(`
       UPDATE asks SET telegram_reply_deleted_at = ?
@@ -232,7 +333,7 @@ export class AskStore {
   }
 
   create(ask: Ask): void {
-    this.db
+    const insert = () => this.db
       .prepare(
         `INSERT INTO asks (id, client, thread_id, also_telegram, silent, strict_station, channel, kind, question, context, link, options,
                            status, answer, telegram_message_id, telegram_poll_id,
@@ -256,6 +357,19 @@ export class AskStore {
         answer: ask.kind === 'text' ? ask.answer : null,
         options: JSON.stringify(ask.options),
       });
+    const now = Date.now();
+    if (ask.channel === 'voice' && ask.kind === 'text' && ask.status === 'pending' && ask.expiresAt > now) {
+      this.db.transaction(() => {
+        this.db.prepare(`
+          UPDATE asks SET voice_draining = 0
+          WHERE channel = 'voice' AND kind = 'text' AND status = 'pending'
+            AND expires_at > ? AND voice_draining
+        `).run(now);
+        insert();
+      }).immediate();
+    } else {
+      insert();
+    }
   }
 
   get(id: string): Ask | null {
@@ -283,18 +397,97 @@ export class AskStore {
   }
 
   /**
-   * Первый неотвеченный голосовой вопрос — им и «говорит» очередь.
-   * Просроченные пропускаем: их клиенты уже перестали ждать.
+   * Новый вопрос звучит первым. После голосового ответа или пропуска разбираем
+   * оставшиеся вопросы в порядке регистрации до появления нового вопроса.
    */
   voiceHead(now = Date.now()): Ask | null {
     const row = this.db
       .prepare(
         `SELECT * FROM asks
-          WHERE channel = 'voice' AND status = 'pending' AND expires_at > ?
-          ORDER BY rowid LIMIT 1`,
+          WHERE channel = 'voice' AND kind = 'text' AND status = 'pending' AND expires_at > ?
+          ORDER BY CASE WHEN voice_draining THEN rowid ELSE -rowid END LIMIT 1`,
       )
       .get(now) as AskRow | undefined;
     return row ? toAsk(row) : null;
+  }
+
+  confirmedVoiceQuestion(now = Date.now()): Ask | null {
+    const row = this.db.prepare(`
+      SELECT asks.* FROM voice_answer_target AS target JOIN asks
+        ON asks.id = target.ask_id AND asks.attempt = target.attempt
+      WHERE target.singleton = 1 AND asks.status = 'pending' AND asks.expires_at > ?
+    `).get(now) as AskRow | undefined;
+    return row ? toAsk(row) : null;
+  }
+
+  voiceAnswerQuestion(now = Date.now()): Ask | null {
+    const history = this.db.prepare('SELECT 1 FROM voice_answer_target WHERE singleton = 1 AND ask_id IS NOT NULL').get();
+    return history ? this.confirmedVoiceQuestion(now) : this.voiceHead(now);
+  }
+
+  pendingVoiceQuestion(question: VoiceQuestionRef, now = Date.now(), sequence?: number): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM asks WHERE id = @id AND attempt = @attempt AND channel = 'voice' AND kind = 'text'
+        AND status = 'pending' AND expires_at > @now
+        AND (@sequence IS NULL OR @sequence > (SELECT confirmed FROM voice_answer_target WHERE singleton = 1))
+    `).get({ ...question, now, sequence: sequence ?? null }));
+  }
+
+  startVoiceAnnouncement(): number {
+    const row = this.db.prepare(`
+      UPDATE voice_answer_target SET dispatched = dispatched + 1 WHERE singleton = 1 RETURNING dispatched
+    `).get() as { dispatched: number };
+    return row.dispatched;
+  }
+
+  confirmVoiceAnnouncement(question: VoiceQuestionRef, sequence: number, delivery?: { provider?: VoiceProvider; deviceId?: string }): boolean {
+    const now = Date.now();
+    return this.db.transaction(() => {
+      const previous = this.db.prepare('SELECT confirmed, ask_id, attempt FROM voice_answer_target WHERE singleton = 1')
+        .get() as { confirmed: number; ask_id: string | null; attempt: number | null };
+      if (sequence <= previous.confirmed) return false;
+      const known = this.db.prepare(`
+        SELECT attempt, status, expires_at FROM asks
+        WHERE id = ? AND attempt >= ? AND channel = 'voice' AND kind = 'text'
+      `).get(question.id, question.attempt) as Pick<AskRow, 'attempt' | 'status' | 'expires_at'> | undefined;
+      if (!known) return false;
+
+      // Новая доставка заменяет прежнюю цель. Закрытый вопрос остаётся границей
+      // для запоздалых подтверждений с меньшим порядковым номером.
+      const sameQuestion = previous.ask_id === question.id && previous.attempt === question.attempt;
+      if (!sameQuestion) {
+        this.db.prepare(`
+          UPDATE asks SET spoken_at = NULL, voice_delivery_attempt = NULL,
+            salute_delivery_attempt = NULL, salute_delivery_device_id = NULL, salute_delivered_at = NULL
+          WHERE id = ? AND attempt = ? AND status = 'pending'
+        `).run(previous.ask_id, previous.attempt);
+      }
+      const eligible = known.attempt === question.attempt && known.status === 'pending' && known.expires_at > now;
+      if (eligible) {
+        const saluteDevice = delivery?.provider === 'salute' ? delivery.deviceId : undefined;
+        this.db.prepare(`
+          UPDATE asks SET spoken_at = @now, voice_delivery_attempt = @attempt,
+            salute_delivery_attempt = CASE WHEN @keepSalute THEN salute_delivery_attempt ELSE @saluteAttempt END,
+            salute_delivery_device_id = CASE WHEN @keepSalute THEN salute_delivery_device_id ELSE @saluteDevice END,
+            salute_delivered_at = CASE
+              WHEN @keepSalute OR (@sameQuestion AND salute_delivery_attempt = @attempt
+                AND salute_delivery_device_id = @saluteDevice AND salute_delivered_at IS NOT NULL)
+              THEN salute_delivered_at ELSE @saluteDeliveredAt END
+          WHERE id = @id AND attempt = @attempt
+        `).run({
+          ...question,
+          now,
+          keepSalute: Number(sameQuestion && !saluteDevice),
+          sameQuestion: Number(sameQuestion),
+          saluteAttempt: saluteDevice ? question.attempt : null,
+          saluteDevice: saluteDevice ?? null,
+          saluteDeliveredAt: saluteDevice ? now : null,
+        });
+      }
+      this.db.prepare('UPDATE voice_answer_target SET confirmed = ?, ask_id = ?, attempt = ? WHERE singleton = 1')
+        .run(sequence, question.id, question.attempt);
+      return eligible;
+    }).immediate();
   }
 
   /** Активная голосовая очередь в порядке регистрации. Закрытый вопрос можно использовать как позицию. */
@@ -310,6 +503,55 @@ export class AskStore {
     return rows.map(toAsk);
   }
 
+  claimVoiceEvent(id: string, now: number, expiresAt: number): boolean {
+    this.db.prepare('DELETE FROM voice_event_receipts WHERE expires_at < ?').run(now);
+    return this.db.prepare('INSERT OR IGNORE INTO voice_event_receipts VALUES (?, ?)')
+      .run(id, expiresAt).changes === 1;
+  }
+
+  hasSaluteDelivery(question: VoiceQuestionRef, deviceId: string, occurredAt: number): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM asks WHERE id = ? AND attempt = ? AND salute_delivery_attempt = ?
+      AND salute_delivery_device_id = ? AND salute_delivered_at < ?`)
+      .get(question.id, question.attempt, question.attempt, deviceId, occurredAt));
+  }
+
+  hasVoiceDelivery(question: VoiceQuestionRef): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM asks WHERE id = ? AND attempt = ? AND voice_delivery_attempt = ?
+    `).get(question.id, question.attempt, question.attempt));
+  }
+
+  skipPending(ask: Ask): boolean {
+    const now = Date.now();
+    return this.closeCurrentVoiceQuestion(ask, now, () => this.db.prepare(`
+      UPDATE asks SET status = 'skipped'
+      WHERE id = ? AND attempt = ? AND status = 'pending' AND expires_at > ?
+    `).run(ask.id, ask.attempt ?? 0, now).changes === 1);
+  }
+
+  private voiceDrainingQuery(): string {
+    return `EXISTS (SELECT 1 FROM asks
+      WHERE channel = 'voice' AND kind = 'text' AND status = 'pending'
+        AND expires_at > @now AND voice_draining)`;
+  }
+
+  private closeCurrentVoiceQuestion(ask: Ask, now: number, close: () => boolean): boolean {
+    return this.db.transaction(() => {
+      const current = this.voiceAnswerQuestion(now);
+      if (current?.id !== ask.id || current.attempt !== (ask.attempt ?? 0) || !close()) return false;
+
+      // Пометка живёт в оставшихся вопросах. Новая очередь после отмены или
+      // истечения всех вопросов снова начинается с самого нового.
+      this.db.prepare(`
+        UPDATE asks SET voice_draining = 1, spoken_at = NULL, voice_delivery_attempt = NULL,
+          salute_delivery_attempt = NULL, salute_delivery_device_id = NULL, salute_delivered_at = NULL
+        WHERE channel = 'voice' AND kind = 'text' AND status = 'pending'
+          AND expires_at > ? AND NOT voice_draining
+      `).run(now);
+      return true;
+    }).immediate();
+  }
+
   update(id: string, patch: Partial<Ask>): void {
     const columns: Record<string, string> = {
       status: 'status',
@@ -323,6 +565,7 @@ export class AskStore {
       finalizedAt: 'finalized_at',
       station: 'station',
       spokenAt: 'spoken_at',
+      attempt: 'attempt',
       expiresAt: 'expires_at',
     };
 
@@ -338,17 +581,21 @@ export class AskStore {
     }
 
     if (sets.length === 0) return;
+    if (patch.status === 'pending') {
+      sets.push(`voice_draining = channel IS 'voice' AND kind = 'text' AND (${this.voiceDrainingQuery()})`);
+      values.now = Date.now();
+    }
     this.db.prepare(`UPDATE asks SET ${sets.join(', ')} WHERE id = @id`).run(values);
     if (patch.status && patch.status !== 'answered') this.clearSecretAnswer(id);
   }
 
-  recordAnswer(ask: Ask, answer: string, replyMessageId: number | null): boolean {
+  recordAnswer(ask: Ask, answer: string, replyMessageId: number | null, byVoice = false): boolean {
     const now = Date.now();
-    const changed = this.db.prepare(`
+    const close = () => this.db.prepare(`
       UPDATE asks SET status = 'answered', answer = ?, telegram_reply_message_id = ?
-      WHERE id = ? AND status = 'pending' AND expires_at > ?
-    `).run(ask.kind === 'text' ? answer : null, replyMessageId, ask.id, now);
-    if (changed.changes !== 1) return false;
+      WHERE id = ? AND attempt = ? AND status = 'pending' AND expires_at > ?
+    `).run(ask.kind === 'text' ? answer : null, replyMessageId, ask.id, ask.attempt ?? 0, now).changes === 1;
+    if (!(byVoice ? this.closeCurrentVoiceQuestion(ask, now, close) : close())) return false;
 
     if (ask.kind !== 'text') {
       const secret = { value: answer, expiresAt: ask.expiresAt };
@@ -422,6 +669,7 @@ export class AskStore {
 function toAsk(row: AskRow): Ask {
   return {
     id: row.id,
+    attempt: row.attempt,
     client: row.client,
     threadId: row.thread_id,
     alsoTelegram: row.also_telegram === null ? null : row.also_telegram === 1,
@@ -482,6 +730,7 @@ export class AskService {
   private readonly creatingTopics = new Map<string, Promise<number | null>>();
   private readonly deletingReplies = new Map<number, Promise<boolean>>();
   private readonly running = new Map<string, Promise<Ask>>();
+  private readonly speaking = new Map<string, { attempt: number; acknowledgment?: string }>();
 
   constructor(
     private readonly store: AskStore,
@@ -495,6 +744,59 @@ export class AskService {
     return channel === 'voice'
       ? Boolean(this.voice?.isAvailable())
       : this.telegram.isConfigured();
+  }
+
+  mcpConversation(
+    sessionId: string,
+    client?: string,
+    threadId?: string,
+    moveProgress?: (from: string, to: TelegramConversation) => void,
+  ): TelegramConversation {
+    const source = { client: client || 'claude-code', threadId: threadId ?? sessionId };
+    if (!threadId) return this.store.mcpConversation(sessionId) ?? source;
+    const scope = telegramScope();
+    const targetPending = this.creatingTopics.has(JSON.stringify([scope, source.client, source.threadId]));
+    const binding = this.store.bindMcpConversation(
+      scope, sessionId, source, Boolean(client), targetPending, () => moveProgress?.(sessionId, source),
+    );
+    if (binding.movePendingTopic) this.movePendingTopic(scope, sessionId, source);
+    return binding.conversation;
+  }
+
+  private movePendingTopic(scope: string, sessionId: string, { client, threadId }: TelegramConversation): void {
+    const sourceKey = JSON.stringify([scope, '', sessionId]);
+    const targetKey = JSON.stringify([scope, client, threadId]);
+    const pending = this.creatingTopics.get(sourceKey);
+    if (!pending || this.creatingTopics.has(targetKey)) return;
+    this.creatingTopics.delete(sourceKey);
+    // Запрос к Telegram уже начался. Переносим ожидание и запись ID на явную пару.
+    const moved = pending.then((id) => {
+      if (id !== null) this.store.rememberTelegramTopic(scope, client, threadId, id);
+      return id;
+    }).finally(() => this.creatingTopics.delete(targetKey));
+    this.creatingTopics.set(targetKey, moved);
+    void moved.catch(() => {});
+  }
+
+  async sendTelegramNotice(text: string, client: string, threadId?: string): Promise<TelegramDelivery> {
+    if (!this.telegram.isConfigured()) return 'unavailable';
+
+    try {
+      const name = `💬 ${client}: ${text}`.replace(/\s+/g, ' ').slice(0, 128);
+      const topic = threadId ? await this.telegramTopic(client, threadId, name) : null;
+      try {
+        await this.telegram.sendMessage(text.slice(0, 4000), topic ?? undefined);
+      } catch (error) {
+        if (!threadId || topic === null || !isUnavailableTelegramTopic(error)) throw error;
+        const replacement = await this.telegramTopic(client, threadId, name, topic);
+        await this.telegram.sendMessage(text.slice(0, 4000), replacement ?? undefined);
+      }
+      return 'sent';
+    } catch {
+      // Ошибка HTTP может содержать токен бота в URL запроса.
+      console.error('[telegram] отправка уведомления не подтверждена');
+      return 'failed';
+    }
   }
 
   create(input: CreateAskInput): Ask {
@@ -637,7 +939,10 @@ export class AskService {
    *      опрос с вариантами. Реплай принимается на заголовок и приглашение.
    */
   private async sendToTelegram(ask: Ask): Promise<void> {
-    let threadId = await this.telegramTopic(ask);
+    const name = this.buildTopicName(ask);
+    let threadId = ask.threadId
+      ? await this.telegramTopic(ask.client, ask.threadId, name)
+      : (await this.telegram.createTopic(name)) ?? null;
     if (this.store.get(ask.id)?.status !== 'pending') return;
 
     const text = this.buildText(ask);
@@ -649,7 +954,7 @@ export class AskService {
       if (!ask.threadId || threadId === null || !isUnavailableTelegramTopic(error)) throw error;
       // Telegram явно отклонил отправку. После сетевой ошибки результат
       // неизвестен, поэтому повторять отправку по другому адресу нельзя.
-      threadId = await this.telegramTopic(ask, threadId);
+      threadId = await this.telegramTopic(ask.client, ask.threadId, name, threadId);
       if (this.store.get(ask.id)?.status !== 'pending') return;
       anchorId = await this.telegram.sendQuestion({ text, silent, threadId: threadId ?? undefined });
     }
@@ -682,74 +987,150 @@ export class AskService {
     this.store.update(ask.id, { telegramMessageId: promptId });
   }
 
-  private async telegramTopic(ask: Ask, unavailableId?: number): Promise<number | null> {
-    const name = this.buildTopicName(ask);
-    if (!ask.threadId) return this.telegram.createTopic(name);
-
-    // Публичный ID бота остаётся прежним при замене токена.
-    const botId = config.telegram.botToken.split(':', 1)[0];
-    const scope = JSON.stringify([botId, config.telegram.chatId.trim().toLowerCase()]);
-    const threadId = ask.threadId;
-    const existing = this.store.getTelegramTopic(scope, ask.client, threadId);
+  private async telegramTopic(client: string, threadId: string, name: string, unavailableId?: number): Promise<number | null> {
+    const bound = isMcpConversationThread(threadId) ? this.store.mcpConversation(threadId) : null;
+    if (bound) ({ client, threadId } = bound);
+    const scope = telegramScope();
+    const topicClient = threadClient(client, threadId);
+    const existing = this.store.getTelegramTopic(scope, topicClient, threadId);
     if (existing !== null) {
       if (existing !== unavailableId) return existing;
-      this.store.forgetTelegramTopic(scope, ask.client, threadId, existing);
+      this.store.forgetTelegramTopic(scope, topicClient, threadId, existing);
     }
 
-    const key = JSON.stringify([scope, ask.client, threadId]);
+    const key = JSON.stringify([scope, topicClient, threadId]);
     const pending = this.creatingTopics.get(key);
     if (pending) return pending;
 
     const creation = this.telegram.createTopic(name).then((id) => {
-      if (id !== null) this.store.rememberTelegramTopic(scope, ask.client, threadId, id);
+      if (id === undefined) throw new Error('Не удалось подтвердить создание темы Telegram');
+      if (id !== null && this.creatingTopics.get(key) === creation) {
+        this.store.rememberTelegramTopic(scope, topicClient, threadId, id);
+      }
       return id;
     });
     this.creatingTopics.set(key, creation);
     try {
       return await creation;
     } finally {
-      this.creatingTopics.delete(key);
+      if (this.creatingTopics.get(key) === creation) this.creatingTopics.delete(key);
     }
   }
 
-  /** Проговорить первый вопрос очереди, если он ещё не звучал. */
-  speakHead(): void {
-    if (!this.voice) return;
+  /** Озвучить текущий вопрос. После ответа или пропуска добавить подтверждение и число оставшихся вопросов. */
+  speakHead(acknowledgment?: string, replyTarget?: { station?: string | null; provider?: VoiceProvider }): void {
+    const voice = this.voice;
+    if (!voice) return;
+    const head = this.scheduledVoiceQuestion();
+    const sayAcknowledgment = () => acknowledgment
+      ? voice.speak(acknowledgment, replyTarget?.station, Boolean(replyTarget?.station), replyTarget?.provider)
+      : undefined;
+    if (!head || head.silent || (head.strictStation && (!head.station || localNotificationsMuted()))) {
+      void sayAcknowledgment();
+      return;
+    }
+    if (!acknowledgment && head.spokenAt !== null) return;
 
-    const head = this.store.voiceHead();
-    if (!head || head.spokenAt || head.silent || (head.strictStation && localNotificationsMuted())) return;
+    const question = { id: head.id, attempt: head.attempt ?? 0 };
+    const previous = this.speaking.get(head.id);
+    if (previous?.attempt === question.attempt &&
+      (!acknowledgment || previous.acknowledgment === acknowledgment)) return;
+    const speaking = { attempt: question.attempt, acknowledgment };
+    this.speaking.set(head.id, speaking);
+    const stillReserved = () => this.speaking.get(head.id) === speaking;
+    let displaced = false;
+    const isCurrent = () => {
+      if (!stillReserved()) return false;
+      const current = this.scheduledVoiceQuestion(question) !== null;
+      displaced ||= !current;
+      return current;
+    };
 
-    const queueLength = this.store.voicePending().length;
-    // Пометку ставим заранее: пока идёт отправка (сеть, прокси, колонка),
-    // второй вопрос успел бы позвать speakHead и проговорить то же самое.
-    this.store.update(head.id, { spokenAt: Date.now() });
-    const phrase = this.voice.phrase({
+    // Сохраняем резерв до отправки, чтобы повторный запуск не озвучивал вопрос с неизвестным результатом.
+    const spokenAt = Date.now();
+    this.store.update(head.id, { spokenAt });
+    const queueLength = this.store.voicePending().filter((ask) => ask.kind === 'text').length;
+    const separateTarget = Boolean(acknowledgment && head.station && replyTarget?.station && head.station !== replyTarget.station);
+    const prefix = acknowledgment ? voiceFollowupPrefix(separateTarget ? '' : acknowledgment, queueLength).trimStart() : '';
+    const phrase = prefix + voice.phrase({
       question: head.question,
       client: head.client,
       context: head.context,
       options: head.options,
       queueLength,
+      ...(acknowledgment ? {
+        includeRecipient: false,
+        includeQuestionWithOptions: true,
+        maxLength: SPEECH_TEXT_LIMIT - prefix.length,
+      } : {}),
     });
-    const delivery = head.strictStation
-      ? this.voice.speak(phrase, head.station, true)
-      : this.voice.speak(phrase, head.station);
-    void delivery.then(({ ok, detail }) => {
-      console.log(`[ask] ${head.id}: озвучен=${ok} (${detail})`);
-      if (!ok) this.store.update(head.id, { spokenAt: null });
-    });
+    const station = head.station ?? replyTarget?.station ?? null;
+    const strict = head.strictStation === true || Boolean(replyTarget?.station && station === replyTarget.station);
+    const provider = separateTarget ? undefined : replyTarget?.provider;
+
+    void (async () => {
+      let reconsider = false;
+      try {
+        if (separateTarget) await sayAcknowledgment();
+        const announcement = isCurrent() ? this.beginVoiceAnnouncement(question) : null;
+        const result = announcement
+          ? await voice.speak(phrase, station, strict, provider, () => isCurrent() && announcement.isPending())
+          : { ok: false, detail: 'Изменился текущий вопрос' };
+        console.log(`[ask] ${head.id}: озвучен=${result.ok} (${result.detail})`);
+        if (result.ok && announcement?.confirm(result)) return;
+        if (!stillReserved()) return;
+        // Результат предыдущей отправки мог прийти уже после подтверждения более новой озвучки.
+        const reserved = this.store.get(head.id);
+        if (!result.outcomeUnknown && reserved?.status === 'pending' && reserved.attempt === question.attempt &&
+          reserved.spokenAt === spokenAt && !this.store.hasVoiceDelivery(question)) {
+          this.store.update(head.id, { spokenAt: head.spokenAt });
+          reconsider = displaced && this.scheduledVoiceQuestion(question) !== null;
+        }
+      } finally {
+        if (stillReserved()) this.speaking.delete(head.id);
+      }
+      if (reconsider) this.speakHead();
+    })();
+  }
+
+  saluteQuestionForEvent(deviceId: string, occurredAt: number): Ask | null {
+    const question = this.store.confirmedVoiceQuestion();
+    if (!question || question.silent) return null;
+    const ref = { id: question.id, attempt: question.attempt ?? 0 };
+    return this.store.hasSaluteDelivery(ref, deviceId, occurredAt) ? question : null;
+  }
+
+  currentVoiceQuestion(expected?: VoiceQuestionRef): Ask | null {
+    const head = this.store.voiceAnswerQuestion();
+    if (!head) return null;
+    if (expected && (head.id !== expected.id || head.attempt !== expected.attempt)) return null;
+    return head;
+  }
+
+  scheduledVoiceQuestion(expected?: VoiceQuestionRef): Ask | null {
+    const head = this.store.voiceHead();
+    if (head?.kind !== 'text') return null;
+    if (expected && (head.id !== expected.id || head.attempt !== expected.attempt)) return null;
+    return head;
+  }
+
+  beginVoiceAnnouncement(question: VoiceQuestionRef): VoiceAnnouncement | null {
+    if (!this.store.pendingVoiceQuestion(question)) return null;
+    const sequence = this.store.startVoiceAnnouncement();
+    return {
+      isPending: () => this.store.pendingVoiceQuestion(question, Date.now(), sequence),
+      confirm: (delivery) => this.store.confirmVoiceAnnouncement(question, sequence, delivery),
+    };
   }
 
   /**
-   * Ответ голосом уходит первому вопросу в очереди: у навыка Алисы нет способа
-   * указать, какой именно вопрос имеется в виду, поэтому порядок и решает.
-   * -> закрытый вопрос или null, если очередь пуста.
+   * Принимает ответ на голову очереди. Если указан уже прочитанный вопрос,
+   * его идентификатор и попытка должны по-прежнему совпадать.
    */
-  answerVoiceHead(text: string): Ask | null {
-    const head = this.store.voiceHead();
+  answerVoiceHead(text: string, expected?: VoiceQuestionRef): Ask | null {
+    const head = this.currentVoiceQuestion(expected);
     if (!head) return null;
-
-    const closed = this.deliver(head, text, 'голосом');
-    return closed ?? this.store.get(head.id);
+    return this.deliver(head, text, 'голосом');
   }
 
   /**
@@ -767,7 +1148,7 @@ export class AskService {
     replyMessageId = ask.telegramReplyMessageId,
   ): Ask | null {
     const answer = this.resolveOption(ask, text.trim());
-    if (!this.store.recordAnswer(ask, answer, replyMessageId)) return null;
+    if (!this.store.recordAnswer(ask, answer, replyMessageId, how === 'голосом')) return null;
     this.wakeWaiter(ask.id);
 
     if (how === 'голосом' && ask.telegramMessageId) {
@@ -779,11 +1160,9 @@ export class AskService {
   }
 
   /** «Пропусти»: снимаем голову очереди, клиент уходит в терминальный фолбэк. */
-  skipVoiceHead(): Ask | null {
-    const head = this.store.voiceHead();
-    if (!head) return null;
-
-    this.store.update(head.id, { status: 'skipped' });
+  skipVoiceHead(expected?: VoiceQuestionRef): Ask | null {
+    const head = this.currentVoiceQuestion(expected);
+    if (!head || !this.store.skipPending(head)) return null;
 
     this.wakeWaiter(head.id);
 
@@ -997,6 +1376,7 @@ export class AskService {
       telegramThreadId: null,
       finalizedAt: null,
       spokenAt: null,
+      attempt: (ask.attempt ?? 0) + 1,
       // Срок продлеваем: иначе повтор упирался бы в остаток от первой попытки.
       expiresAt: Date.now() + this.defaultTimeoutMs,
     });

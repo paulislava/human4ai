@@ -74,10 +74,14 @@ save_setting() {
   mv "$temp_config" "$config"
 }
 save_setting TELEGRAM_CHAT_ID "$chat_id"
+save_setting HUMAN4AI_VOICE_NPM_PORT "$port"
 save_setting VOICE_AGENT_NAME "$agent_name"
 save_setting VOICE_AGENT_ADDRESS_FORM "$address_form"
 
-if grep -q '^VOICE_YANDEX_TOKEN=.' "$config" && ! grep -q '^VOICE_STATIONS=.' "$config"; then
+if grep -q '^VOICE_PROVIDERS=.*salute' "$config"; then
+  printf '%s\n' 'Настройте Салют по docs/SALUTE.md; затем выберите колонки через scripts/setup-stations.py.'
+fi
+if { ! grep -q '^VOICE_PROVIDERS=' "$config" || grep -Eq '^VOICE_PROVIDERS=([^,]*,)*alice(,|$)' "$config"; } && grep -q '^VOICE_YANDEX_TOKEN=.' "$config" && ! grep -q '^VOICE_STATIONS=.' "$config"; then
   if found="$(node "$root/scripts/find-stations.mjs" --env)"; then
     while IFS= read -r line; do
       case "$line" in

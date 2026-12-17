@@ -21,6 +21,59 @@ class StationSetupTests(unittest.TestCase):
         self.env = Path(self.tmp.name) / '.env'
         self.env.write_text('VOICE_YANDEX_TOKEN=secret-token\nVOICE_STATION_NAMES=id1:Моя колонка\nOTHER=keep\n', encoding='utf-8')
 
+    def test_set_providers_and_standalone_notifications(self):
+        module.providers(self.env, ['salute'])
+        module.progress_enabled(self.env, False)
+        _, values = module.settings(self.env)
+        self.assertEqual(values['VOICE_PROVIDERS'], 'salute')
+        self.assertEqual(values['VOICE_PROGRESS_ENABLED'], '0')
+        result = subprocess.run([sys.executable, str(SCRIPT), '--env-file', str(self.env), 'providers'], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        module.progress_enabled(self.env, True)
+        _, values = module.settings(self.env)
+        self.assertEqual(values['VOICE_PROVIDERS'], '')
+        self.assertEqual(values['VOICE_PROGRESS_ENABLED'], '1')
+
+    def test_unified_inventory_and_selection_preserve_existing_default(self):
+        with self.env.open('a', encoding='utf-8') as stream:
+            stream.write('VOICE_PROVIDERS=alice,salute\nVOICE_STATION=id1\nSALUTE_TOKEN_FILE=/private/token\n')
+        alice = [{'deviceId': 'id1', 'label': 'Миди', 'name': 'Миди', 'room': 'Зал'}]
+        salute = [{'id': 'abc', 'name': 'Салют', 'roomName': 'Кухня'}]
+        with patch.object(module, 'discover', return_value=alice), patch.object(module, 'salute_inventory', return_value=salute):
+            stations = module.inventory(self.env)
+        self.assertEqual([x['deviceId'] for x in stations], ['id1', 'salute:abc'])
+        self.assertTrue(stations[0]['default'])
+        self.assertEqual(stations[1]['room'], 'Кухня')
+        module.choose(self.env, 'salute:abc', stations)
+        _, values = module.settings(self.env)
+        self.assertEqual(values['VOICE_STATION'], 'salute:abc')
+
+    def test_room_override_preserves_explicit_no_room_and_other_settings(self):
+        module.room_override(self.env, 'salute:123', 'Кухня #1')
+        module.room_override(self.env, 'id1', None)
+        _, values = module.settings(self.env)
+        self.assertEqual(json.loads(values['VOICE_STATION_ROOM_OVERRIDES']),
+                         {'salute:123': 'Кухня #1', 'id1': None})
+        self.assertEqual(values['OTHER'], 'keep')
+
+    def test_shortcuts_bind_only_discovered_speaker_home_and_six_distinct_scenarios(self):
+        speakers = [{'id': 'mini', 'homeId': 'home-1', 'name': 'Мини'}]
+        ids = {name: 'id-' + name for name in ('yes', 'no', 'skip', 'queue', *('option' + str(i) for i in range(1, 11)))}
+        with patch.object(module, 'salute_inventory', return_value=speakers), \
+             patch.object(module, 'salute_cli', return_value={'homeId': 'home-1', 'accountId': 'owner', 'scenarioIds': ids}) as cli:
+            module.setup_shortcuts(self.env, 'salute:mini')
+        cli.assert_called_once_with(unittest.mock.ANY, ['shortcuts', 'home-1', 'mini'])
+        _, values = module.settings(self.env)
+        self.assertEqual(json.loads(values['SALUTE_SHORT_ANSWERS']), {
+            'homeId': 'home-1', 'accountId': 'owner', 'deviceId': 'salute:mini', 'scenarios': ids,
+        })
+        before = self.env.read_bytes()
+        with patch.object(module, 'salute_inventory', return_value=speakers), \
+             patch.object(module, 'salute_cli', return_value={'homeId': 'home-1', 'scenarioIds': ids}):
+            with self.assertRaisesRegex(ValueError, 'Сценарии подготовлены'):
+                module.setup_shortcuts(self.env, 'salute:mini')
+        self.assertEqual(self.env.read_bytes(), before)
+
     def test_notifications_command_preserves_settings_and_replaces_choices(self):
         with self.env.open('a', encoding='utf-8') as stream:
             stream.write('VOICE_PROGRESS_LEVEL=minimal\nVOICE_PROGRESS_INTERVAL_MINUTES=0\n')

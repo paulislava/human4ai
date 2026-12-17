@@ -25,7 +25,13 @@ class NpmSetupTests(unittest.TestCase):
         self.assertEqual(trace[:3], ['discover', 'selected station-2', 'stations discovered'])
         self.assertIn('standalone CLI config', trace)
 
-    def run_setup(self, *, use_checkout, with_voice=False):
+    def test_salute_only_guides_setup_without_yandex_discovery(self):
+        result, trace = self.run_setup(use_checkout=False, with_salute=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('discover', trace)
+        self.assertIn('docs/SALUTE.md', result.stdout)
+
+    def run_setup(self, *, use_checkout, with_voice=False, with_salute=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             state = root / 'state'
@@ -47,6 +53,8 @@ class NpmSetupTests(unittest.TestCase):
             (root / 'src/index.ts').write_text('fixture checkout')
             archive = root / 'manual.tgz'
             archive.touch()
+            if with_salute:
+                (state / '.env').write_text('VOICE_PROVIDERS=salute\n')
             if with_voice:
                 (state / '.env').write_text('VOICE_YANDEX_TOKEN=fixture\nVOICE_STATION=station-2\n')
             (cli / 'install-cli.sh').write_text('''if grep -q '^VOICE_YANDEX_TOKEN=' "$HUMAN4AI_HOME/.env"; then

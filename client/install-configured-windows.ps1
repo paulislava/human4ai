@@ -14,7 +14,7 @@ $Utf8 = New-Object System.Text.UTF8Encoding $false
 $Config = [ordered]@{}
 $allowedKeys = @(
   'HUMAN4AI_URL', 'HUMAN4AI_VOICE_CLIENT_TOKEN', 'HUMAN4AI_CLIENT_ID',
-  'VOICE_YANDEX_TOKEN', 'VOICE_STATION', 'VOICE_STATION_NAMES', 'VOICE_STATION_ROOMS', 'VOICE_STATIONS'
+  'VOICE_YANDEX_TOKEN', 'VOICE_PROVIDERS', 'VOICE_STATION', 'VOICE_STATION_NAMES', 'VOICE_STATION_ROOMS', 'VOICE_STATIONS'
 )
 $source = Get-Item -LiteralPath $ConfigFile
 if ($source.PSIsContainer -or ($source.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -25,8 +25,11 @@ foreach ($line in Get-Content -LiteralPath $source.FullName -Encoding UTF8) {
     $Config[$Matches[1]] = $Matches[2]
   }
 }
-foreach ($key in $allowedKeys[0..3]) {
+foreach ($key in $allowedKeys[0..2]) {
   if (-not $Config[$key]) { throw "В конфигурации голосового моста отсутствует $key" }
+}
+if ((-not $Config['VOICE_PROVIDERS'] -or $Config['VOICE_PROVIDERS'].Split(',') -contains 'alice') -and -not $Config['VOICE_YANDEX_TOKEN']) {
+  throw 'В конфигурации моста Алисы отсутствует VOICE_YANDEX_TOKEN'
 }
 try { $url = [uri]$Config['HUMAN4AI_URL'] } catch { throw 'Некорректный адрес Human4AI' }
 if (-not $url.IsAbsoluteUri -or $url.Scheme -notin @('http', 'https') -or
@@ -84,7 +87,7 @@ try {
   } finally { Pop-Location }
 
   foreach ($relative in @('config.js', 'bridge/protocol.js', 'voice/client.js',
-      'voice/glagol.js', 'voice/stations.js')) {
+      'voice/glagol.js', 'voice/stations.js', 'salute/local.js', 'salute/cloud.js', 'salute/discovery.js', 'salute/http.js')) {
     $target = Join-Path (Join-Path $Release 'dist') $relative
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
     Copy-Item (Join-Path (Join-Path $Stage 'dist') $relative) $target
@@ -94,14 +97,14 @@ try {
   try {
     Run-Checked $Npm @('install', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund')
   } finally { Pop-Location }
-  if (-not $Config['VOICE_STATIONS']) {
+  if ($Config['VOICE_YANDEX_TOKEN'] -and -not $Config['VOICE_STATIONS']) {
     $stations = & $Node (Join-Path $Root 'scripts\find-stations.mjs') --env 2>$null
     foreach ($line in $stations) {
       if ($line -match '^(VOICE_STATIONS|VOICE_STATION)=(.*)$' -and -not $Config[$Matches[1]]) {
         $Config[$Matches[1]] = $Matches[2]
       }
     }
-    if (-not $Config['VOICE_STATIONS']) {
+    if ($Config['VOICE_YANDEX_TOKEN'] -and -not $Config['VOICE_STATIONS']) {
       Write-Warning 'Колонки пока не найдены. Для озвучки добавьте VOICE_STATIONS в настройки моста.'
     }
   }

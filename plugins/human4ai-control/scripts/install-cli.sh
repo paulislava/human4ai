@@ -28,8 +28,8 @@ python="$(command -v python3)" || { echo "Для alice-say нужен python3" >
 node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 18 ? 1 : 0)' ||
   { echo "Для ожидания CI нужен Node.js 18+" >&2; exit 1; }
 
-commands=(alice-say human4ai-ci-track human4ai-ci-status)
-files=(alice-say ci-track.cjs ci-status.cjs)
+commands=(alice-say salute-say voice-say human4ai-ci-track human4ai-ci-status)
+files=(alice-say alice-say alice-say ci-track.cjs ci-status.cjs)
 for i in "${!commands[@]}"; do
   path="$bin_dir/${commands[i]}"
   if [[ -L "$path" ]]; then
@@ -88,11 +88,11 @@ if [[ "$bin_dir" == "$HOME/.local/bin" ]]; then
   fi
   add_path "$bash_login"
 fi
-if [[ -n "$station_config" ]] && grep -q '^VOICE_STATION=.' "$station_config"; then
+if [[ -n "$station_config" ]] && { [[ -n "$voice_env_file" ]] || grep -q '^VOICE_STATION=.' "$station_config"; }; then
   profile_dir="${XDG_CONFIG_HOME:-$HOME/.config}/human4ai"
   mkdir -p "$profile_dir"
   tmp_profile="$(mktemp "$profile_dir/.stations.XXXXXX")"
-  awk '/^VOICE_STATION(_NAMES|_ROOMS)?=/' "$station_config" > "$tmp_profile"
+  awk '/^VOICE_STATION(_NAMES|_ROOMS|_ROOM_OVERRIDES)?=/' "$station_config" > "$tmp_profile"
   if [[ -n "$station_mcp_url" ]]; then
     printf 'HUMAN4AI_VOICE_MCP_URL=%s\n' "$station_mcp_url" >> "$tmp_profile"
   fi

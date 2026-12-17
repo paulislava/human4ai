@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export HUMAN4AI_SAY_COMMAND="${0##*/}"
 SOURCE="${BASH_SOURCE[0]}"
 while [ -h "$SOURCE" ]; do
   SOURCE_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"

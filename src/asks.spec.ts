@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { AskService, AskStore } from './asks';
 import { REACTIONS, TelegramClient } from './telegram';
+import type { Station } from './voice/stations';
+import { VoiceService } from './voice/voice.service';
 
 /** Телеграм подменяем: тесты не должны никуда ходить и никого спрашивать. */
 function fakeTelegram() {
@@ -51,6 +53,457 @@ function makeService(timeoutMs = 5_000) {
 
 /** Ждём микрозадачи: приборка в чате идёт фоном, ответ клиенту её не ждёт. */
 const flush = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+describe('порядок голосовых ответов', () => {
+  const question = (service: AskService, text: string, timeoutMs?: number) =>
+    service.create({ client: 'test', channel: 'voice', question: text, timeoutMs });
+
+  it.each(['answer', 'skip'] as const)('после %s на новый вопрос продолжает со старого после рестарта', (action) => {
+    const db = new Database(':memory:');
+    const { telegram } = fakeTelegram();
+    try {
+      const store = new AskStore(db);
+      const service = new AskService(store, telegram, 5_000);
+      const oldest = question(service, 'Старый?');
+      const middle = question(service, 'Средний?');
+      const newest = question(service, 'Новый?');
+      expect(service.currentVoiceQuestion()?.id).toBe(newest.id);
+      expect(service.skipVoiceHead({ id: oldest.id, attempt: 0 })).toBeNull();
+      expect(service.answerVoiceHead('прошлый ответ', { id: newest.id, attempt: 1 })).toBeNull();
+
+      const expected = { id: newest.id, attempt: 0 };
+      const closed = action === 'skip' ? service.skipVoiceHead(expected) : service.answerVoiceHead('первый ответ', expected);
+      expect(closed).toMatchObject({ id: newest.id, status: action === 'skip' ? 'skipped' : 'answered' });
+
+      const restartedStore = new AskStore(db);
+      const restarted = new AskService(restartedStore, telegram, 5_000);
+      expect(restartedStore.voicePending().map(({ id }) => id)).toEqual([oldest.id, middle.id]);
+      expect(restarted.answerVoiceHead('запоздалый ответ', expected)).toBeNull();
+      expect(restarted.answerVoiceHead('второй ответ')?.id).toBe(oldest.id);
+      expect(restarted.skipVoiceHead()?.id).toBe(middle.id);
+      expect(restarted.currentVoiceQuestion()).toBeNull();
+
+      question(restarted, 'В новой очереди первый?');
+      const latest = question(restarted, 'В новой очереди последний?');
+      expect(restarted.currentVoiceQuestion()?.id).toBe(latest.id);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('новый вопрос прерывает разбор очереди, после него снова выбирается самый старый', () => {
+    const { store, service } = makeService();
+    const oldest = question(service, 'Старый?');
+    const middle = question(service, 'Средний?');
+    const newest = question(service, 'Новый?');
+    expect(service.answerVoiceHead('Первый ответ')?.id).toBe(newest.id);
+    expect(service.currentVoiceQuestion()?.id).toBe(oldest.id);
+
+    const arrival = question(service, 'Вопрос поступил во время разбора?');
+    expect(store.voicePending().map(({ id }) => id)).toEqual([oldest.id, middle.id, arrival.id]);
+    expect(service.currentVoiceQuestion()?.id).toBe(arrival.id);
+    expect(service.answerVoiceHead('Запоздалый ответ', { id: oldest.id, attempt: 0 })).toBeNull();
+    expect(service.skipVoiceHead()?.id).toBe(arrival.id);
+    expect(service.answerVoiceHead('Второй ответ')?.id).toBe(oldest.id);
+    expect(service.answerVoiceHead('Третий ответ')?.id).toBe(middle.id);
+    expect(service.currentVoiceQuestion()).toBeNull();
+  });
+
+  it('сбрасывает порядок после истечения и отмены оставшихся вопросов', () => {
+    const { service } = makeService();
+    const time = jest.spyOn(Date, 'now').mockReturnValue(100);
+    try {
+      question(service, 'Истечёт?', 10);
+      const cancelled = question(service, 'Отменят?');
+      const newest = question(service, 'Сначала я?');
+      expect(service.answerVoiceHead('да')?.id).toBe(newest.id);
+      service.cancel(cancelled.id);
+      time.mockReturnValue(111);
+      expect(service.currentVoiceQuestion()).toBeNull();
+
+      question(service, 'Следующий первый?');
+      const latest = question(service, 'Следующий последний?');
+      expect(service.currentVoiceQuestion()?.id).toBe(latest.id);
+    } finally {
+      time.mockRestore();
+    }
+  });
+
+  it('произносит подтверждение и старый вопрос одной репликой и учитывает фактическую доставку', async () => {
+    const store = new AskStore(new Database(':memory:'));
+    const { telegram } = fakeTelegram();
+    const voice = new VoiceService();
+    const deviceId = 'salute:test';
+    const speak = jest.spyOn(voice, 'speak').mockResolvedValue({ ok: true, detail: 'колонка', provider: 'salute', deviceId });
+    const service = new AskService(store, telegram, 5_000, voice);
+    const oldest = service.create({ client: 'test', channel: 'voice', question: 'Ранний?', options: ['Да', 'Нет'] });
+    question(service, 'Средний?');
+    const newest = question(service, 'Самый новый?');
+    expect(service.answerVoiceHead('да')?.id).toBe(newest.id);
+
+    service.speakHead('Ответ принят.', { station: deviceId, provider: 'salute' });
+    service.speakHead();
+    expect(speak).toHaveBeenCalledTimes(1);
+    expect(speak).toHaveBeenCalledWith('Ответ принят. Осталось 2 вопроса, вопрос 1: Ранний? Вариант 1: Да, вариант 2: Нет',
+      deviceId, true, 'salute', expect.any(Function));
+    expect(service.saluteQuestionForEvent(deviceId, Date.now() + 1)).toBeNull();
+    await flush();
+    expect(service.saluteQuestionForEvent(deviceId, Date.now() + 1)?.id).toBe(oldest.id);
+  });
+
+  it('сохраняет все десять вариантов в доставленной реплике с подтверждением и длинным вопросом', async () => {
+    const db = new Database(':memory:');
+    try {
+      const station: Station = {
+        deviceId: 'salute:test', host: '', label: 'Колонка', platform: 'sberboom-mini', port: 20000, provider: 'salute',
+      };
+      const deliver = jest.fn(async (_station: Station, _text: string) => ({ ok: true, detail: 'колонка' }));
+      const voice = new VoiceService(undefined, { stations: async () => [station], speak: deliver });
+      jest.spyOn(voice, 'stations').mockResolvedValue([station]);
+      const { telegram } = fakeTelegram();
+      const service = new AskService(new AskStore(db), telegram, 5_000, voice);
+      const options = Array.from({ length: 10 }, (_, index) => `Пункт ${index + 1}`);
+      service.create({
+        client: 'test', channel: 'voice', question: 'Какой из вариантов выбрать для проверки? '.repeat(40), options,
+      });
+      question(service, 'Новый вопрос?');
+      expect(service.answerVoiceHead('да')).not.toBeNull();
+
+      service.speakHead('Ответ принят.', { station: station.deviceId, provider: 'salute' });
+      await flush();
+      expect(deliver).toHaveBeenCalledTimes(1);
+      const text = deliver.mock.calls[0][1];
+      expect(text).toMatch(/^Ответ принят\. Осталось 1 вопрос, вопрос 1: Какой из вариантов/);
+      expect(Array.from(text.matchAll(/вариант (\d+): (Пункт \d+)/giu), (match) => match.slice(1))).toEqual(
+        options.map((option, index) => [String(index + 1), option]),
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  it('озвучивает только подтверждение на выбранной колонке для пустой очереди и тихого продолжения', async () => {
+    const store = new AskStore(new Database(':memory:'));
+    const { telegram } = fakeTelegram();
+    const voice = new VoiceService();
+    const speak = jest.spyOn(voice, 'speak').mockResolvedValue({ ok: true, detail: 'колонка' });
+    const service = new AskService(store, telegram, 5_000, voice);
+    const target = { station: 'salute:test', provider: 'salute' } as const;
+    const silent = service.create({ client: 'test', channel: 'voice', question: 'Тихий вопрос?', silent: true });
+    question(service, 'Новый вопрос?');
+
+    expect(service.skipVoiceHead()).not.toBeNull();
+    service.speakHead('Вопрос пропущен.', target);
+    expect(service.skipVoiceHead()?.id).toBe(silent.id);
+    service.speakHead('Вопрос пропущен.', target);
+    expect(speak.mock.calls).toEqual([
+      ['Вопрос пропущен.', target.station, true, target.provider],
+      ['Вопрос пропущен.', target.station, true, target.provider],
+    ]);
+  });
+
+  it('возвращается к старому вопросу после достоверной отмены его незавершённой озвучки и закрытия нового', async () => {
+    const store = new AskStore(new Database(':memory:'));
+    const { telegram } = fakeTelegram();
+    const voice = new VoiceService();
+    const speak = jest.spyOn(voice, 'speak').mockResolvedValue({ ok: true, detail: 'колонка' });
+    let finishFirst!: () => void;
+    speak.mockImplementationOnce((_text, _station, _strict, _provider, isCurrent) => new Promise((resolve) => {
+      finishFirst = () => resolve({ ok: Boolean(isCurrent?.()), detail: 'Колонка не начала озвучку' });
+    }));
+    const service = new AskService(store, telegram, 5_000, voice);
+    const oldest = question(service, 'Старый вопрос?');
+    service.speakHead();
+    const newest = question(service, 'Новый вопрос?');
+    service.speakHead();
+    finishFirst();
+    await flush();
+
+    service.cancel(newest.id);
+    expect(service.scheduledVoiceQuestion()?.id).toBe(oldest.id);
+    expect(service.currentVoiceQuestion()).toBeNull();
+    expect(speak.mock.calls.map(([text]) => text)).toEqual([
+      expect.stringContaining('Старый вопрос?'),
+      expect.stringContaining('Новый вопрос?'),
+      expect.stringContaining('Старый вопрос?'),
+    ]);
+    await flush();
+    expect(service.currentVoiceQuestion()?.id).toBe(oldest.id);
+    expect(store.hasVoiceDelivery({ id: oldest.id, attempt: 0 })).toBe(true);
+  });
+
+  it('учитывает успешную озвучку старого вопроса, пока колонка не подтвердила новый', async () => {
+    const db = new Database(':memory:');
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(100);
+    try {
+      const store = new AskStore(db);
+      const { telegram } = fakeTelegram();
+      const voice = new VoiceService();
+      const deviceId = 'salute:test';
+      const delivered = { ok: true, detail: 'колонка', provider: 'salute', deviceId } as const;
+      let completeFirst!: () => void;
+      const speak = jest.spyOn(voice, 'speak')
+        .mockResolvedValue(delivered)
+        .mockImplementationOnce(() => new Promise((resolve) => { completeFirst = () => resolve(delivered); }))
+        .mockResolvedValueOnce({ ok: false, detail: 'Колонка не подтвердила озвучку', outcomeUnknown: true });
+      const service = new AskService(store, telegram, 5_000, voice);
+      const oldest = question(service, 'Старый вопрос?');
+      const oldestRef = { id: oldest.id, attempt: 0 };
+      service.speakHead();
+      clock.mockReturnValue(110);
+      const newest = question(service, 'Новый вопрос?');
+      service.speakHead();
+      completeFirst();
+      await flush();
+
+      expect(service.currentVoiceQuestion()?.id).toBe(oldest.id);
+      expect(store.hasVoiceDelivery(oldestRef)).toBe(true);
+      expect(service.saluteQuestionForEvent(deviceId, 120)?.id).toBe(oldest.id);
+
+      clock.mockReturnValue(130);
+      service.cancel(newest.id);
+      expect(service.currentVoiceQuestion()?.id).toBe(oldest.id);
+      expect(speak.mock.calls.map(([text]) => text)).toEqual([
+        expect.stringContaining('Старый вопрос?'),
+        expect.stringContaining('Новый вопрос?'),
+      ]);
+      await flush();
+      expect(store.hasVoiceDelivery(oldestRef)).toBe(true);
+      expect(service.saluteQuestionForEvent(deviceId, 120)?.id).toBe(oldest.id);
+      expect(service.saluteQuestionForEvent(deviceId, 140)?.id).toBe(oldest.id);
+    } finally {
+      clock.mockRestore();
+      db.close();
+    }
+  });
+
+  it('переходит к новому вопросу только после подтверждения его озвучки', async () => {
+    const db = new Database(':memory:');
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(100);
+    try {
+      const store = new AskStore(db);
+      const { telegram } = fakeTelegram();
+      const voice = new VoiceService();
+      const deviceId = 'salute:test';
+      const delivered = { ok: true, detail: 'колонка', provider: 'salute', deviceId } as const;
+      let confirmSecond!: () => void;
+      jest.spyOn(voice, 'speak').mockResolvedValueOnce(delivered)
+        .mockImplementationOnce(() => new Promise((resolve) => { confirmSecond = () => resolve(delivered); }));
+      const service = new AskService(store, telegram, 5_000, voice);
+      const oldest = question(service, 'Старый вопрос?');
+      service.speakHead();
+      await flush();
+
+      clock.mockReturnValue(110);
+      const newest = question(service, 'Новый вопрос?');
+      service.speakHead();
+      const beforeConfirmation = service.currentVoiceQuestion()?.id;
+      const beforeEventTarget = service.saluteQuestionForEvent(deviceId, 115)?.id;
+      clock.mockReturnValue(120);
+      confirmSecond();
+      await flush();
+
+      const restarted = new AskService(new AskStore(db), telegram, 5_000, voice);
+      expect(beforeConfirmation).toBe(oldest.id);
+      expect(beforeEventTarget).toBe(oldest.id);
+      expect(restarted.currentVoiceQuestion()?.id).toBe(newest.id);
+      expect(restarted.saluteQuestionForEvent(deviceId, 115)).toBeNull();
+      expect(restarted.saluteQuestionForEvent(deviceId, 125)?.id).toBe(newest.id);
+    } finally {
+      clock.mockRestore();
+      db.close();
+    }
+  });
+
+  it('принимает ответ на явно прочитанный вопрос и игнорирует запоздалое подтверждение более ранней отправки', () => {
+    const { service } = makeService();
+    const indexed = question(service, 'Вопрос по номеру?');
+    const newest = question(service, 'Новый вопрос?');
+    const indexedRef = { id: indexed.id, attempt: 0 };
+    const newestRef = { id: newest.id, attempt: 0 };
+    const pending = service.beginVoiceAnnouncement(newestRef)!;
+    const explicit = service.beginVoiceAnnouncement(indexedRef)!;
+    expect(pending.isPending()).toBe(true);
+    expect(explicit.confirm()).toBe(true);
+    expect(service.scheduledVoiceQuestion()?.id).toBe(newest.id);
+    expect(service.currentVoiceQuestion()?.id).toBe(indexed.id);
+    expect(pending.isPending()).toBe(false);
+    expect(pending.confirm()).toBe(false);
+    expect(service.answerVoiceHead('Запоздалый ответ', newestRef)).toBeNull();
+    expect(service.answerVoiceHead('Ответ на озвученный вопрос', indexedRef)).toMatchObject({
+      id: indexed.id, answer: 'Ответ на озвученный вопрос',
+    });
+    expect(pending.confirm()).toBe(false);
+    expect(service.beginVoiceAnnouncement(indexedRef)).toBeNull();
+    expect(service.currentVoiceQuestion()).toBeNull();
+    expect(service.scheduledVoiceQuestion()?.id).toBe(newest.id);
+  });
+
+  it('ждёт озвучку следующего вопроса после закрытия последнего прочитанного вопроса в Telegram', () => {
+    const db = new Database(':memory:');
+    try {
+      const { telegram } = fakeTelegram();
+      const store = new AskStore(db);
+      const service = new AskService(store, telegram, 5_000);
+      const spoken = question(service, 'Уже озвученный вопрос?');
+      expect(service.currentVoiceQuestion()?.id).toBe(spoken.id);
+      expect(service.beginVoiceAnnouncement({ id: spoken.id, attempt: 0 })?.confirm()).toBe(true);
+      const unspoken = question(service, 'Следующий вопрос?');
+      const unspokenRef = { id: unspoken.id, attempt: 0 };
+      const announcement = service.beginVoiceAnnouncement(unspokenRef)!;
+
+      store.update(spoken.id, { telegramMessageId: 77 });
+      expect(service.handleReply(77, 'Ответ через Telegram')).toBe(true);
+      const restartedStore = new AskStore(db);
+      const restarted = new AskService(restartedStore, telegram, 5_000);
+      expect(restarted.scheduledVoiceQuestion()?.id).toBe(unspoken.id);
+      expect(restarted.currentVoiceQuestion()).toBeNull();
+      expect(restarted.answerVoiceHead('Запоздалый ответ')).toBeNull();
+      expect(restarted.skipVoiceHead(unspokenRef)).toBeNull();
+      expect(restartedStore.recordAnswer(unspoken, 'Ответ на неозвученный вопрос', null, true)).toBe(false);
+      expect(restartedStore.get(unspoken.id)?.status).toBe('pending');
+
+      expect(announcement.confirm()).toBe(true);
+      expect(restarted.answerVoiceHead('Ответ после озвучки', unspokenRef)).toMatchObject({
+        id: unspoken.id, answer: 'Ответ после озвучки',
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('оставляет подтверждение Салюта при чтении того же вопроса в навыке', () => {
+    const { service } = makeService();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(100);
+    try {
+      const ask = question(service, 'Один вопрос для двух колонок?');
+      const ref = { id: ask.id, attempt: 0 };
+      const firstSpeaker = 'salute:first';
+      const secondSpeaker = 'salute:second';
+      expect(service.beginVoiceAnnouncement(ref)?.confirm({ provider: 'salute', deviceId: firstSpeaker })).toBe(true);
+      clock.mockReturnValue(105);
+      expect(service.beginVoiceAnnouncement(ref)?.confirm()).toBe(true);
+      expect(service.saluteQuestionForEvent(firstSpeaker, 106)?.id).toBe(ask.id);
+
+      clock.mockReturnValue(110);
+      expect(service.beginVoiceAnnouncement(ref)?.confirm({ provider: 'salute', deviceId: firstSpeaker })).toBe(true);
+      expect(service.saluteQuestionForEvent(firstSpeaker, 106)?.id).toBe(ask.id);
+
+      clock.mockReturnValue(120);
+      expect(service.beginVoiceAnnouncement(ref)?.confirm({ provider: 'salute', deviceId: secondSpeaker })).toBe(true);
+      expect(service.saluteQuestionForEvent(firstSpeaker, 121)).toBeNull();
+      expect(service.saluteQuestionForEvent(secondSpeaker, 119)).toBeNull();
+      expect(service.saluteQuestionForEvent(secondSpeaker, 121)?.id).toBe(ask.id);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each(['закрытого', 'повторно открытого'] as const)(
+    'учитывает успех озвучки %s вопроса без назначения его целью ответа',
+    (status) => {
+      const { store, service } = makeService();
+      const deviceId = 'salute:test';
+      const delivery = { provider: 'salute', deviceId } as const;
+      const first = question(service, 'Предыдущий вопрос?');
+      const firstRef = { id: first.id, attempt: 0 };
+      expect(service.beginVoiceAnnouncement(firstRef)?.confirm(delivery)).toBe(true);
+      const repeatFirst = service.beginVoiceAnnouncement(firstRef)!;
+      const second = question(service, 'Уже отправленный вопрос?');
+      const sent = service.beginVoiceAnnouncement({ id: second.id, attempt: 0 })!;
+      store.update(second.id, { telegramMessageId: 77 });
+      expect(service.handleReply(77, 'Закрыт в Telegram')).toBe(true);
+      if (status === 'повторно открытого') store.update(second.id, { status: 'pending', attempt: 1, spokenAt: null });
+      expect(service.currentVoiceQuestion()?.id).toBe(first.id);
+
+      expect(sent.confirm(delivery)).toBe(false);
+      expect(service.currentVoiceQuestion()).toBeNull();
+      expect(service.saluteQuestionForEvent(deviceId, Date.now() + 1)).toBeNull();
+      expect(repeatFirst.confirm(delivery)).toBe(false);
+      const next = service.scheduledVoiceQuestion()!;
+      expect(service.beginVoiceAnnouncement({ id: next.id, attempt: next.attempt! })?.confirm(delivery)).toBe(true);
+      expect(service.currentVoiceQuestion()?.id).toBe(next.id);
+    },
+  );
+
+  it('учитывает успех отправки после того, как запланирован повтор того же вопроса', async () => {
+    const db = new Database(':memory:');
+    try {
+      const { telegram } = fakeTelegram();
+      const voice = new VoiceService();
+      let conclude!: () => void;
+      jest.spyOn(voice, 'speak')
+        .mockImplementationOnce(() => new Promise((resolve) => {
+          conclude = () => resolve({ ok: true, detail: 'колонка', provider: 'salute', deviceId: 'salute:test' });
+        }))
+        .mockResolvedValue({ ok: false, detail: 'Нет подтверждения', outcomeUnknown: true });
+      const service = new AskService(new AskStore(db), telegram, 5_000, voice);
+      const ask = question(service, 'Этот вопрос уже отправлен?');
+      service.speakHead();
+      await flush();
+      service.speakHead('Ответ принят.');
+      conclude();
+      await flush();
+      expect(service.saluteQuestionForEvent('salute:test', Date.now() + 1)?.id).toBe(ask.id);
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each(['отмены', 'ответа в Telegram', 'отмены повторной попытки'] as const)(
+    'отклоняет старую команду Салюта после %s нового вопроса',
+    async (close) => {
+      const db = new Database(':memory:');
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(100);
+      try {
+        const store = new AskStore(db);
+        const { telegram } = fakeTelegram();
+        const voice = new VoiceService();
+        const deviceId = 'salute:test';
+        const speak = jest.spyOn(voice, 'speak').mockResolvedValue({ ok: true, detail: 'колонка', provider: 'salute', deviceId });
+        const service = new AskService(store, telegram, 5_000, voice);
+        const oldest = question(service, 'Старый вопрос?');
+        const retry = close === 'отмены повторной попытки';
+        const previous = retry ? service.create({ client: 'test', channel: 'voice', question: 'Новый вопрос?', alsoTelegram: false }) : null;
+        if (previous) service.cancel(previous.id);
+        else service.speakHead();
+        await flush();
+        expect(service.saluteQuestionForEvent(deviceId, 105)?.id).toBe(oldest.id);
+
+        clock.mockReturnValue(110);
+        const newest = previous ?? question(service, 'Новый вопрос?');
+        const running = previous ? service.retry(newest.id) : undefined;
+        if (!running) service.speakHead();
+        await flush();
+        const priorTarget = service.saluteQuestionForEvent(deviceId, 120)?.id;
+
+        clock.mockReturnValue(130);
+        if (close === 'ответа в Telegram') {
+          store.update(newest.id, { telegramMessageId: 77 });
+          expect(service.handleReply(77, 'Ответ')).toBe(true);
+        } else {
+          service.cancel(newest.id);
+        }
+        const delayedTarget = service.saluteQuestionForEvent(deviceId, 120);
+        await running;
+        expect(priorTarget).toBe(newest.id);
+        expect(service.currentVoiceQuestion()?.id).toBe(oldest.id);
+        expect(delayedTarget).toBeNull();
+        await flush();
+        expect(speak.mock.calls.map(([text]) => text)).toEqual([
+          expect.stringContaining('Старый вопрос?'),
+          expect.stringContaining('Новый вопрос?'),
+          expect.stringContaining('Старый вопрос?'),
+        ]);
+        expect(service.saluteQuestionForEvent(deviceId, 120)).toBeNull();
+        expect(service.saluteQuestionForEvent(deviceId, 140)?.id).toBe(oldest.id);
+      } finally {
+        clock.mockRestore();
+        db.close();
+      }
+    },
+  );
+});
 
 describe('AskService', () => {
   it.each(['text', 'secret', 'code'] as const)(

@@ -20,6 +20,55 @@ export interface Station {
   /** Человеческое имя: из VOICE_STATION_NAMES, иначе платформа. */
   label: string;
   room?: string;
+  provider?: VoiceProvider;
+  transports?: ('bridge' | 'local' | 'cloud')[];
+}
+
+export type VoiceProvider = 'alice' | 'salute';
+
+export function stationProvider(station: Station): VoiceProvider {
+  return station.provider ?? 'alice';
+}
+
+export function voiceProvider(value: unknown): VoiceProvider | undefined {
+  if (value === 'alice' || value === 'salute') return value;
+}
+
+export function providerEnabled(provider: VoiceProvider): boolean {
+  const configured = process.env.VOICE_PROVIDERS;
+  return configured === undefined || configured.split(',').map((value) => value.trim()).includes(provider);
+}
+
+export function resolveVoiceTarget<T extends Station>(
+  list: T[], target?: string | null, main?: string | null, provider?: VoiceProvider,
+): T | undefined {
+  const candidates = provider ? list.filter((station) => stationProvider(station) === provider) : list;
+  const wanted = target?.trim().toLowerCase();
+  if (!wanted) {
+    const defaultId = main?.trim().toLowerCase();
+    const preferred = defaultId && (
+      candidates.find((station) => station.deviceId.toLowerCase() === defaultId)
+      || candidates.find((station) => station.label.toLowerCase() === defaultId)
+      || (/^\d+$/.test(defaultId) && candidates.find((station) => station === list[Number(defaultId) - 1]))
+    );
+    if (preferred) return preferred;
+    if (!provider && defaultId) return;
+    if (candidates.length <= 1) return candidates[0];
+    throw new Error('Укажите колонку явно. Доступно несколько колонок.');
+  }
+  const id = candidates.find((station) => station.deviceId.toLowerCase() === wanted);
+  if (id) return id;
+  if (/^\d+$/.test(wanted)) return candidates[Number(wanted) - 1];
+  const assistant = wanted === 'алиса' ? 'alice' : wanted === 'салют' ? 'salute' : undefined;
+  const names = candidates.filter((station) => station.label.toLowerCase() === wanted);
+  const rooms = candidates.filter((station) => station.room?.toLowerCase() === wanted);
+  const matches = assistant
+    ? candidates.filter((station) => stationProvider(station) === assistant)
+    : rooms.length > 1 ? rooms : names.length ? names : rooms;
+  if (matches.length > 1) {
+    throw new Error(`Название «${target}» неоднозначно. Выберите колонку: ${matches.map((station) => station.label + ' (' + station.deviceId + ')').join(', ')}`);
+  }
+  return matches[0];
 }
 
 const CACHE_TTL_MS = 60_000;
@@ -29,10 +78,13 @@ let cache: { stations: Station[]; at: number } | null = null;
 function names(): Map<string, string> {
   const out = new Map<string, string>();
   for (const pair of config.voice.stationNames.split(',')) {
-    const separator = pair.indexOf(':');
+    const entry = pair.trim();
+    const firstSeparator = entry.indexOf(':');
+    const providerSeparator = entry.startsWith('salute:') ? entry.indexOf(':', 'salute:'.length) : -1;
+    const separator = providerSeparator >= 0 ? providerSeparator : firstSeparator;
     if (separator < 0) continue;
-    const id = pair.slice(0, separator).trim();
-    const name = pair.slice(separator + 1).trim();
+    const id = entry.slice(0, separator).trim();
+    const name = entry.slice(separator + 1).trim();
     if (id && name) out.set(id, name);
   }
   return out;
@@ -55,8 +107,16 @@ function rooms(): Map<string, string> {
 export function withStationMetadata<T extends Station>(list: T[]): T[] {
   const labels = names();
   const configuredRooms = rooms();
+  let overrides: Record<string, unknown> = {};
+  try {
+    const value: unknown = JSON.parse(process.env.VOICE_STATION_ROOM_OVERRIDES || '{}');
+    if (value && typeof value === 'object' && !Array.isArray(value)) overrides = value as typeof overrides;
+  } catch {
+    // Старые конфигурации продолжают работать без ручных комнат.
+  }
   return list.map((station) => {
-    const room = configuredRooms.get(station.deviceId)
+    const override = Object.hasOwn(overrides, station.deviceId) ? overrides[station.deviceId] : undefined;
+    const room = override === null ? '' : typeof override === 'string' ? override.trim() : configuredRooms.get(station.deviceId)
       ?? (typeof station.room === 'string' ? station.room.trim() : '');
     return {
       ...station,
@@ -72,19 +132,7 @@ export function exactStation<T extends Station>(list: T[], wanted: string): T | 
   const exact = list.find((station) => station.deviceId === wanted);
   if (exact || /^\d+$/.test(wanted)) return exact;
 
-  const label = list.find((station) => station.label.toLowerCase() === lower);
-  if (label) return label;
-
-  const matches = new Map<string, T>();
-  for (const station of list) {
-    if (station.room?.toLowerCase() === lower && !matches.has(station.deviceId)) {
-      matches.set(station.deviceId, station);
-    }
-  }
-  const preferred = matches.get(config.voice.station.trim());
-  if (preferred || matches.size < 2) return preferred ?? matches.values().next().value;
-
-  throw new Error(`Название комнаты «${wanted}» неоднозначно. Укажите имя колонки или device_id: ${[...matches.keys()].join(', ')}`);
+  return resolveVoiceTarget([...new Map(list.map((station) => [station.deviceId, station])).values()], wanted);
 }
 
 /** «device_id:host:port:platform:имя, …» — если прокси не умеет /_stations. */

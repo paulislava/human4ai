@@ -86,6 +86,22 @@ class AliceSayTests(unittest.TestCase):
                 self.assertEqual(post.call_args.kwargs['json']['params']['arguments']['text'], 'Привет')
                 self.assertNotIn('station', post.call_args.kwargs['json']['params']['arguments'])
 
+    def test_remote_voice_cli_forwards_session_thread(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = load_script(directory)
+            for token, mcp in [('HUMAN4AI_TOKEN', False), ('HUMAN4AI_MCP_TOKEN', True)]:
+                with self.subTest(token=token), \
+                     patch.object(app, token, 'test-token'), \
+                     patch.dict(os.environ, {'HUMAN4AI_THREAD_ID': 'conversation-1'}), \
+                     patch.object(app._S, 'post') as post:
+                    post.return_value.json.return_value = (
+                        {'result': {'structuredContent': {'ok': True}}} if mcp else {'ok': True}
+                    )
+                    self.assertTrue(app.notify_human4ai('Привет'))
+                    payload = post.call_args.kwargs['json']
+                    args = payload['params']['arguments'] if mcp else payload
+                    self.assertEqual(args.get('thread_id'), 'conversation-1')
+
     def test_mcp_token_stays_paired_with_configured_endpoint(self):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, 'config').write_text(
@@ -152,12 +168,13 @@ class AliceSayTests(unittest.TestCase):
             with patch.object(app, '_discover_all', return_value={}), \
                  patch.object(app, 'notify_station', return_value=True) as local:
                 self.assertTrue(app.say_with_target('Привет'))
-                self.assertTrue(app.say_with_target('Привет', 'КУХНЯ'))
+                with self.assertRaisesRegex(SystemExit, 'неоднозначно'):
+                    app.say_with_target('Привет', 'КУХНЯ')
                 self.assertTrue(app.say_with_target('Привет', 'Моя колонка'))
                 self.assertTrue(app.say_with_target('Привет', 'Старый алиас'))
                 self.assertEqual(
                     [call.kwargs['device_id'] for call in local.call_args_list],
-                    ['office-speaker', 'office-speaker', 'kitchen-speaker', 'third-speaker'],
+                    ['office-speaker', 'kitchen-speaker', 'third-speaker'],
                 )
 
     def write_station_profile(self, directory, contents):
@@ -243,9 +260,9 @@ class AliceSayTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as result:
                     runpy.run_path(str(SCRIPT), run_name='__main__')
                 self.assertEqual(result.exception.code, 0)
-                self.assertIn('Моя колонка device_id=office · комната Кабинет', stdout.getvalue())
-                self.assertIn('Гостиная device_id=hall', stdout.getvalue())
-                self.assertIn('yandexmini device_id=lan', stdout.getvalue())
+                self.assertIn('Кабинет\n  3) Моя колонка · Алиса office', stdout.getvalue())
+                self.assertIn('Гостиная · Алиса hall', stdout.getvalue())
+                self.assertIn('yandexmini · Алиса lan', stdout.getvalue())
                 self.assertNotIn('fixture-token', stdout.getvalue())
                 session.return_value.post.assert_not_called()
 
@@ -299,10 +316,10 @@ class AliceSayTests(unittest.TestCase):
                     [call.kwargs['station'] for call in remote.call_args_list], ['kitchen-speaker', 'hall-speaker'],
                 )
 
-    def test_ambiguous_room_without_preferred_station_never_sends(self):
+    def test_ambiguous_room_even_with_preferred_station_never_sends(self):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, 'config').write_text(
-                'VOICE_STATION_ROOMS={"a":"Кухня","b":"Кухня"}\n', encoding='utf-8',
+                'VOICE_STATION=a\nVOICE_STATION_ROOMS={"a":"Кухня","b":"Кухня"}\n', encoding='utf-8',
             )
             app = load_script(directory)
             with patch.object(app, '_discover_all', return_value={}), \

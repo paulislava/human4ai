@@ -13,7 +13,7 @@ function client(env, cwd) {
   const child = spawn(process.execPath, [bin], { env, cwd, stdio: 'pipe' });
   let buffer = ''; const replies = new Map();
   child.stdout.on('data', data => { buffer += data; let i; while ((i = buffer.indexOf('\n')) >= 0) { const line = buffer.slice(0, i); buffer = buffer.slice(i + 1); const msg = JSON.parse(line); replies.get(msg.id)?.(msg); } });
-  return { child, request(id, method) { return new Promise((resolve, reject) => { const timer = setTimeout(() => reject(new Error(`no ${method} response`)), 8000); replies.set(id, msg => { clearTimeout(timer); resolve(msg); }); child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, ...(method === 'initialize' ? { params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } } } : {}) }) + '\n'); }); } };
+  return { child, request(id, method, params) { return new Promise((resolve, reject) => { const timer = setTimeout(() => reject(new Error(`no ${method} response`)), 8000); replies.set(id, msg => { clearTimeout(timer); resolve(msg); }); child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, ...(method === 'initialize' ? { params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } } } : { params }) }) + '\n'); }); } };
 }
 test('два клиента используют один daemon; EOF и перезапуск daemon', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'human4ai-test-')); const port = await freePort(); const env = environment(home, port);
@@ -29,6 +29,41 @@ test('два клиента используют один daemon; EOF и пер�
     const c = client(env);
     try { expect((await c.request(4, 'initialize')).result).toBeDefined(); expect(JSON.parse(run(env, '--status').stdout).pid).not.toBe(first.pid); } finally { c.child.stdin.end(); }
   } finally { a.child.kill(); b.child.kill(); run(env, '--stop'); fs.rmSync(home, { recursive: true, force: true }); }
+});
+test('локальный MCP передаёт контекст сессии для прогресса без thread_id', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'human4ai-session-'));
+  const env = environment(home, await freePort());
+  const c = client(env);
+  try {
+    const { result } = await c.request(1, 'tools/call', {
+      name: 'notify_progress',
+      arguments: { text: 'Сборка завершена', kind: 'result', event_id: 'build' },
+    });
+    expect(result.isError).toBeUndefined();
+    expect(['disabled', 'muted']).toContain(result.structuredContent.status);
+  } finally {
+    c.child.kill();
+    run(env, '--stop');
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('CLI использует подписанный однократный вызов той же локальной службы', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'human4ai-voice-cli-'));
+  const env = environment(home, await freePort());
+  try {
+    const invoked = spawnSync(process.execPath, [bin, '--call-tool', 'queue_status'], {
+      env, input: '{}', encoding: 'utf8', timeout: 12_000,
+    });
+    expect(invoked.status).toBe(0);
+    expect(JSON.parse(invoked.stdout).result.structuredContent).toEqual({
+      pending: [], stations: [], station_details: [],
+    });
+    expect(JSON.parse(run(env, '--status').stdout).pid).toBeGreaterThan(0);
+  } finally {
+    run(env, '--stop');
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 test('чужой процесс на порту не запускает SQLite', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'human4ai-test-')); const headers = []; const server = http.createServer((req, res) => { headers.push(req.headers.authorization); res.end('foreign'); });

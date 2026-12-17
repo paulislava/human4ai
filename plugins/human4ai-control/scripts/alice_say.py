@@ -27,6 +27,7 @@ import os
 import re
 import ssl
 import stat
+import subprocess
 from pathlib import Path
 import threading
 import time
@@ -129,7 +130,7 @@ def _load_station_profile():
     bindings = {"HUMAN4AI_VOICE_ENV_FILE", "HUMAN4AI_VOICE_MCP_URL"}
     profile = _read_private_settings(
         config_home / "human4ai" / "stations.env",
-        {"VOICE_STATION", "VOICE_STATION_NAMES", "VOICE_STATION_ROOMS"} | bindings,
+        {"VOICE_STATION", "VOICE_STATION_NAMES", "VOICE_STATION_ROOMS", "VOICE_STATION_ROOM_OVERRIDES"} | bindings,
         literal_keys=bindings,
     )
     if HUMAN4AI_TOKEN or HUMAN4AI_MCP_TOKEN:
@@ -174,6 +175,16 @@ YANDEX_TOKEN = _yandex_token()
 STATION_ID = _get("STATION_ID", "")
 STATION_DEFAULT = _station_setting("VOICE_STATION").strip()
 STATION_ROOMS = _read_rooms(_station_setting("VOICE_STATION_ROOMS"))
+try:
+    _overrides = json.loads(_station_setting("VOICE_STATION_ROOM_OVERRIDES") or "{}")
+    if isinstance(_overrides, dict):
+        for _device_id, _room in _overrides.items():
+            if _room is None:
+                STATION_ROOMS.pop(_device_id, None)
+            elif isinstance(_room, str) and _room.strip():
+                STATION_ROOMS[_device_id] = _room.strip()
+except ValueError:
+    pass
 DISCOVER_TIMEOUT = float(_get("STATION_DISCOVER_TIMEOUT", "4"))
 # Человеческие имена колонок: "device_id:имя, device_id:имя". Используются в
 # выводе `--devices` и как алиасы для `--device кухня`.
@@ -389,7 +400,42 @@ def notify_station(text, device_id=None):
     return bool(token and _local_say(station, token, text))
 
 
+def _npm_runtime():
+    runtime = os.environ.get("HUMAN4AI_VOICE_ENV_FILE") or STATION_PROFILE.get("HUMAN4AI_VOICE_ENV_FILE")
+    if not runtime or HUMAN4AI_TOKEN or HUMAN4AI_MCP_TOKEN:
+        return None
+    config = Path(runtime)
+    if not config.is_absolute() or config.name != ".env":
+        return None
+    settings = _read_private_settings(config, {"HUMAN4AI_VOICE_NPM_PORT"})
+    port = settings.get("HUMAN4AI_VOICE_NPM_PORT", "")
+    if not port.isascii() or not port.isdigit() or not 1 <= int(port) <= 65535:
+        return None
+    npm_runtime = config.parent / "npm-runtime"
+    try:
+        binary = Path((npm_runtime / "current").read_text(encoding="utf-8").strip()).resolve(strict=True)
+        binary.relative_to(npm_runtime.resolve())
+        if binary.name != "bin.js" or not os.access(binary, os.X_OK):
+            return None
+    except (ValueError, OSError):
+        return None
+    return binary, config.parent, port
+
+
 def _mcp_call(name, arguments):
+    local = _npm_runtime()
+    if local:
+        binary, state, port = local
+        response = subprocess.run(
+            [str(binary), "--call-tool", name], input=json.dumps(arguments),
+            capture_output=True, text=True, timeout=45, check=True,
+            env={**os.environ, "HUMAN4AI_HOME": str(state), "HUMAN4AI_PORT": port},
+        )
+        result = json.loads(response.stdout)["result"]
+        if result.get("isError"):
+            raise ValueError("Human4AI не выполнил команду")
+        return result["structuredContent"]
+
     response = _S.post(
         _mcp_endpoint(),
         headers={"Authorization": f"Bearer {HUMAN4AI_MCP_TOKEN}"},
@@ -405,17 +451,24 @@ def _mcp_call(name, arguments):
     return result["structuredContent"]
 
 
-def notify_human4ai(text, station=None):
-    if not text or not (HUMAN4AI_TOKEN or HUMAN4AI_MCP_TOKEN):
+def notify_human4ai(text, station=None, command="alice-say", also_telegram=None):
+    if not text or not (HUMAN4AI_TOKEN or HUMAN4AI_MCP_TOKEN or _npm_runtime()):
         return False
     args = {"text": text}
+    thread_id = os.environ.get("HUMAN4AI_THREAD_ID", "").strip()
+    if thread_id:
+        args["thread_id"] = thread_id
     if _get("HUMAN4AI_ALSO_TELEGRAM") in ("0", "1"):
         args["also_telegram"] = _get("HUMAN4AI_ALSO_TELEGRAM") == "1"
+    if also_telegram is not None:
+        args["also_telegram"] = also_telegram
     if station:
         args["station"] = station
     try:
-        if use_mcp():
-            return _mcp_call("alice_say", args).get("ok") is True
+        if use_mcp() or _npm_runtime():
+            return _mcp_call(command.replace("-", "_"), args).get("ok") is True
+        if command != "voice-say":
+            args["provider"] = command.split("-")[0]
         response = _S.post(
             f"{HUMAN4AI_URL}/api/voice/say",
             headers={"x-token": HUMAN4AI_TOKEN},
@@ -425,7 +478,7 @@ def notify_human4ai(text, station=None):
         )
         response.raise_for_status()
         return response.json().get("ok") is True
-    except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError):
+    except (requests.RequestException, subprocess.SubprocessError, AttributeError, KeyError, TypeError, ValueError):
         return False
 
 
@@ -515,10 +568,10 @@ def list_stations(timeout=DISCOVER_TIMEOUT):
 
 def remote_stations():
     """Список маршрута human4ai; источник и доступность колонки API не раскрывает."""
-    if not HUMAN4AI_TOKEN and not HUMAN4AI_MCP_TOKEN:
+    if not (HUMAN4AI_TOKEN or HUMAN4AI_MCP_TOKEN or _npm_runtime()):
         raise SystemExit("Для списка human4ai нужен HUMAN4AI_TOKEN или HUMAN4AI_MCP_TOKEN")
     try:
-        if use_mcp():
+        if use_mcp() or _npm_runtime():
             status = _mcp_call("queue_status", {})
             stations = status.get("station_details")
             if stations is None:
@@ -606,10 +659,6 @@ def resolve_device_arg(arg, timeout=DISCOVER_TIMEOUT):
     if len(room_ids) == 1:
         return next(iter(room_ids))
     if room_ids:
-        preferred = next((s.get("deviceId") for s in stations if s.get("preferred") is True), None)
-        default = STATION_DEFAULT or preferred or STATION_ID
-        if default in room_ids:
-            return default
         raise SystemExit("Название комнаты неоднозначно; укажите имя колонки или device_id: "
                          + ", ".join(sorted(room_ids)))
     raise SystemExit("Колонка не найдена; укажите device_id из списка alice-say --devices-online")
@@ -632,25 +681,37 @@ def say_with_target(phrase, device=None):
 
 if __name__ == "__main__":
     import sys
+    command = os.environ.get("HUMAN4AI_SAY_COMMAND", "alice-say")
+    if command not in {"alice-say", "salute-say", "voice-say"}:
+        command = "alice-say"
+    remote = bool(HUMAN4AI_TOKEN or HUMAN4AI_MCP_TOKEN or _npm_runtime())
+    provider = command.split("-")[0]
     if sys.argv[1:] in (["--help"], ["-h"]):
-        print('alice-say [--device <номер|имя|комната|device_id>] "текст"')
-        print("alice-say --devices-online | --devices")
+        print(f'{command} [--device <номер|имя|комната|device_id>] [--also-telegram | --no-telegram] "текст"')
+        print(f"{command} --devices-online | --devices")
         sys.exit(0)
-    if sys.argv[1:] == ["--devices-online"]:
-        if HUMAN4AI_TOKEN or HUMAN4AI_MCP_TOKEN:
-            stations = remote_stations()
-        else:
-            stations = [
+    if sys.argv[1:] == ["--devices-online"] or (sys.argv[1:] == ["--devices"] and (remote or command != "alice-say")):
+        if remote:
+            rows = remote_stations()
+            rows = [row for row in rows if provider == "voice" or row.get("provider", "alice") == provider]
+        elif provider != "salute":
+            rows = [
                 {"deviceId": station["device_id"], "label": station["label"], "room": station.get("room")}
                 for station in list_stations()
             ]
-        print(f"=== Станции human4ai ({len(stations)}) ===")
-        for i, station in enumerate(stations, 1):
-            device_id = f" device_id={station['deviceId']}" if station.get("deviceId") else ""
-            room = STATION_ROOMS.get(station.get("deviceId")) or station.get("room")
-            room_label = f" · комната {room}" if isinstance(room, str) and room else ""
-            print(f"  {i}) {station['label']}{device_id}{room_label}")
-        print("Доступность колонок не подтверждена; список может включать настройки.")
+        else:
+            raise SystemExit("Для Салюта требуется настроенное подключение Human4AI")
+        rooms = {}
+        for index, station in enumerate(rows, 1):
+            room = station.get("room") or "Без комнаты"
+            rooms.setdefault(room, []).append((index, station))
+        for room in sorted(rooms, key=str.casefold):
+            print(room)
+            for index, station in rooms[room]:
+                label = "Салют" if station.get("provider") == "salute" else "Алиса"
+                preferred = "✓ " if station.get("preferred") else ""
+                device_id = station.get("deviceId", "")
+                print(f"  {index}) {preferred}{station['label']} · {label} {device_id}")
         sys.exit(0)
     if sys.argv[1:] == ["--devices"]:
         if not YANDEX_TOKEN:
@@ -674,6 +735,7 @@ if __name__ == "__main__":
     # alice-say [--device <номер|device_id|имя>] "текст"
     args = sys.argv[1:]
     device = None
+    also_telegram = None
     rest = []
     i = 0
     while i < len(args):
@@ -690,6 +752,10 @@ if __name__ == "__main__":
                 raise SystemExit("Укажите колонку после --device")
             i += 1
             continue
+        if a in ("--also-telegram", "--no-telegram"):
+            also_telegram = a == "--also-telegram"
+            i += 1
+            continue
         if a == "--":
             rest.extend(args[i + 1:])
             break
@@ -699,6 +765,12 @@ if __name__ == "__main__":
         i += 1
 
     phrase = rest[0] if rest else "проверка связи"
-    ok = say_with_target(phrase, device)
+    selector = device or _get("HUMAN4AI_STATION").strip() or None
+    if remote:
+        ok = notify_human4ai(phrase, selector, command, also_telegram)
+    elif command == "salute-say":
+        raise SystemExit("Для Салюта требуется настроенное подключение Human4AI")
+    else:
+        ok = say_with_target(phrase, selector)
     print("notify_station:", ok)
     sys.exit(0 if ok else 1)

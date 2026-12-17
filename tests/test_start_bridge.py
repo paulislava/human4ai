@@ -46,17 +46,22 @@ case "$*" in *setup-credentials.py*) exit 1 ;; esac''',
                 'TRACE_FILE': str(trace),
                 'EXISTING_SERVICE': '1' if existing_service else '0',
             }, timeout=15)
-            return result, trace.read_text().splitlines() if trace.exists() else []
+            reads = trace.read_text().splitlines() if trace.exists() else []
+            config = root / '.env'
+            if config.exists():
+                reads.extend(line for line in config.read_text().splitlines()
+                             if line.startswith('VOICE_BRIDGE_ENABLED='))
+            return result, reads
 
-    def test_current_machine_prepares_before_docker_then_starts_bridge(self):
-        result, trace = self.run_setup('local')
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        prepare = next(line for line in trace if line.startswith('prepare '))
-        self.assertIn('--server-url http://127.0.0.1:44020', prepare)
-        self.assertIn('--same-host', prepare)
-        self.assertLess(trace.index(prepare), trace.index('docker compose up -d --build'))
-        self.assertTrue(trace[-1].startswith('install '))
-        self.assertLess(trace.index('health'), len(trace) - 1)
+    def test_current_machine_uses_direct_connection_even_with_legacy_local_flag(self):
+        for mode in ('local', 'off'):
+            with self.subTest(mode=mode):
+                result, trace = self.run_setup(mode)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('docker compose up -d --build', trace)
+                self.assertIn('health', trace)
+                self.assertIn('VOICE_BRIDGE_ENABLED=false', trace)
+                self.assertFalse(any(line.startswith(('prepare ', 'install ')) for line in trace))
 
     def test_remote_prepares_private_config_without_starting_local_service(self):
         result, trace = self.run_setup('remote', 'https://human4ai.example')
@@ -64,6 +69,7 @@ case "$*" in *setup-credentials.py*) exit 1 ;; esac''',
         prepare = next(line for line in trace if line.startswith('prepare '))
         self.assertIn('--server-url https://human4ai.example', prepare)
         self.assertNotIn('--same-host', prepare)
+        self.assertIn('VOICE_BRIDGE_ENABLED=true', trace)
         self.assertFalse(any(line.startswith('install ') for line in trace))
 
     def test_cancelled_yandex_form_keeps_existing_docker_service_running(self):

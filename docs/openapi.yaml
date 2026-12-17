@@ -719,6 +719,18 @@ paths:
                           type: string
                         label:
                           type: string
+                        provider:
+                          type: string
+                          enum: [alice, salute]
+                        room:
+                          type: string
+                        preferred:
+                          type: boolean
+                        transports:
+                          type: array
+                          items:
+                            type: string
+                            enum: [bridge, local, cloud]
         '401':
           description: Неверный X-Token.
           content:
@@ -745,7 +757,16 @@ paths:
                   type: string
                 also_telegram:
                   type: boolean
-                  description: Переопределяет настройку дублирования уведомления в Telegram.
+                  description: false отключает копию в Telegram. Когда дублирование включено, сообщение может прийти при ошибке озвучки.
+                thread_id:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+                  description: Стабильный ID разговора для общей темы Telegram с вопросами того же клиента.
+                provider:
+                  type: string
+                  enum: [alice, salute]
+                  description: Ограничивает выбор колонками одной голосовой системы.
       description: 'Поле station принимает номер, имя или device_id. При ошибке озвучки ответ содержит ok: false.'
       responses:
         '200':
@@ -766,6 +787,12 @@ paths:
                   telegram:
                     type: string
                     enum: [sent, failed, disabled, unavailable]
+        '400':
+          description: Неверный thread_id или provider.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '401':
           description: Неверный X-Token.
           content:
@@ -827,7 +854,7 @@ paths:
       tags:
         - Голос
       operationId: answerVoice
-      summary: Ответить на первый вопрос
+      summary: Ответить на текущий вопрос
       requestBody:
         required: true
         content:
@@ -889,7 +916,7 @@ paths:
       tags:
         - Голос
       operationId: skipVoice
-      summary: Пропустить первый вопрос
+      summary: Пропустить текущий вопрос
       responses:
         '200':
           description: Запрос обработан.

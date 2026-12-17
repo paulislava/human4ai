@@ -24,6 +24,7 @@ RUNTIME = Path("/opt/human4ai-voice-bridge")
 RUNTIME_FILES = (
     "config.js", "bridge/protocol.js",
     "voice/client.js", "voice/glagol.js", "voice/stations.js",
+    "salute/local.js", "salute/cloud.js", "salute/discovery.js", "salute/http.js",
 )
 
 
@@ -34,7 +35,9 @@ def read_bridge_config(path):
         raise ValueError("Ограничьте права файла настроек голосового моста до 0600")
     values = parse_env(path.read_text(encoding="utf-8"))
     config = {key: values[key] for key in CONFIG_KEYS if values.get(key)}
-    required = ("HUMAN4AI_URL", "HUMAN4AI_VOICE_CLIENT_TOKEN", "HUMAN4AI_CLIENT_ID", "VOICE_YANDEX_TOKEN")
+    required = ("HUMAN4AI_URL", "HUMAN4AI_VOICE_CLIENT_TOKEN", "HUMAN4AI_CLIENT_ID")
+    if "alice" in config.get("VOICE_PROVIDERS", "alice").split(","):
+        required += ("VOICE_YANDEX_TOKEN",)
     missing = [key for key in required if key not in config]
     if missing:
         raise ValueError("В конфигурации моста отсутствуют: " + ", ".join(missing))
@@ -63,7 +66,8 @@ def build_runtime(stage, node, npm, config):
     subprocess.run([npm, "install", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
                    cwd=release, env=environment, check=True)
 
-    if "VOICE_STATIONS" not in config:
+    subprocess.run([node, "-e", "require('./dist/voice/client')"], cwd=release, env=environment, check=True)
+    if "alice" in config.get("VOICE_PROVIDERS", "alice").split(",") and "VOICE_STATIONS" not in config:
         discovered = subprocess.run([node, str(ROOT / "scripts/find-stations.mjs"), "--env"],
                                     capture_output=True, text=True, timeout=20)
         stations = parse_env(discovered.stdout) if discovered.returncode == 0 else {}

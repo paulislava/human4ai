@@ -132,7 +132,11 @@ if ($YandexToken) { Set-EnvValue 'VOICE_YANDEX_TOKEN' $YandexToken }
 
 # Токен Яндекса выдаёт только OAuth в браузере — открываем страницу и просим
 # вставить значение из адресной строки.
-if (-not (Get-EnvValue 'VOICE_YANDEX_TOKEN') -and -not $NonInteractive) {
+$providerLine = Select-String -Path $EnvFile -Pattern '^VOICE_PROVIDERS=' -ErrorAction SilentlyContinue | Select-Object -First 1
+$providers = if ($providerLine) { (Get-EnvValue 'VOICE_PROVIDERS') -split ',' } else { @('alice') }
+$aliceEnabled = $providers -contains 'alice'
+if ($providers -contains 'salute') { Info 'Настройте Салют по docs/SALUTE.md; для Docker подключите docker-compose.salute.yml.' }
+if ($aliceEnabled -and -not (Get-EnvValue 'VOICE_YANDEX_TOKEN') -and -not $NonInteractive) {
   Say 'Токен Яндекса для озвучки на колонке'
   Info 'нужен OAuth-токен со скоупами «Умный дом» (iot:view, iot:control)'
 
@@ -155,7 +159,7 @@ if (-not (Get-EnvValue 'VOICE_YANDEX_TOKEN') -and -not $NonInteractive) {
 
 # ── 3. Колонки ────────────────────────────────────────────────────
 
-if (-not $SkipStations -and (Get-EnvValue 'VOICE_YANDEX_TOKEN')) {
+if ($aliceEnabled -and -not $SkipStations -and (Get-EnvValue 'VOICE_YANDEX_TOKEN')) {
   Say 'Ищу колонки в локальной сети'
   if (Get-Command node -ErrorAction SilentlyContinue) {
     $found = & node (Join-Path $Root 'scripts\find-stations.mjs') --env 2>$null
