@@ -45,12 +45,26 @@ theme: /
                     message: { original_text: utterance, asr_normalized_message: message.asr_normalized_message }
                 }
             };
-            var result = $http.post('https://human4ai.example.org/salute/skill', {
-                dataType: 'json',
-                timeout: 3500,
-                headers: { 'Content-Type': 'application/json' },
-                body: { graph_payload: encodeURIComponent(JSON.stringify(event)) }
-            });
+            var primaryWebhook = 'https://human4ai.example.org/salute/skill';
+            var secondaryWebhook = '';
+            function settings() {
+                return {
+                    authService: {
+                        service: 'external',
+                        name: 'Authorization',
+                        value: '$human4aiAuth',
+                        settingType: 'HEADER'
+                    },
+                    dataType: 'json',
+                    timeout: secondaryWebhook ? 2500 : 3500,
+                    headers: { 'Content-Type': 'application/json' },
+                    body: { graph_payload: encodeURIComponent(JSON.stringify(event)) }
+                };
+            }
+            var result = $http.post(primaryWebhook, settings());
+            if (secondaryWebhook && !result.isOk && !(Number(result.status) >= 100)) {
+                result = $http.post(secondaryWebhook, settings());
+            }
             var answer = result.isOk && result.data && result.data.payload;
             var text = answer && answer.pronounceText || 'Не удалось связаться с агентом.';
             $response.replies = $response.replies || [];
