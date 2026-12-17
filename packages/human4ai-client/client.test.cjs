@@ -8,6 +8,7 @@ const token = 'test-token';
 
 test('ask передаёт параметры разговора и возвращает ответ сервера', async () => {
   const expected = { id: 'ask-1', status: 'answered', answer: 'Да' };
+  let requestBody;
   const client = new Human4aiClient({
     token,
     baseUrl: 'https://questions.example.test/api/',
@@ -18,17 +19,7 @@ test('ask передаёт параметры разговора и возвра
       assert.equal(new Headers(headers).get('content-type'), 'application/json');
       assert.equal(redirect, 'error');
       assert.ok(signal instanceof AbortSignal);
-      assert.deepEqual(JSON.parse(body), {
-        question: 'Одобрить перенос встречи?',
-        kind: 'text',
-        channel: 'voice',
-        thread_id: 'schedule-thread',
-        context: 'Команда обсуждает новую дату',
-        link: 'https://calendar.example.test/event',
-        options: ['Да', 'Нет'],
-        station: 'гостиная',
-        timeout_ms: 4_000,
-      });
+      requestBody = JSON.parse(body);
       return new Response(JSON.stringify(expected));
     },
   });
@@ -39,12 +30,25 @@ test('ask передаёт параметры разговора и возвра
     kind: 'text',
     channel: 'voice',
     threadId: 'schedule-thread',
+    threadTitle: 'Перенос встречи',
     context: 'Команда обсуждает новую дату',
     link: 'https://calendar.example.test/event',
     options: ['Да', 'Нет'],
     station: 'гостиная',
     timeoutMs: 4_000,
   }), expected);
+  assert.deepEqual(requestBody, {
+    question: 'Одобрить перенос встречи?',
+    kind: 'text',
+    channel: 'voice',
+    thread_id: 'schedule-thread',
+    thread_title: 'Перенос встречи',
+    context: 'Команда обсуждает новую дату',
+    link: 'https://calendar.example.test/event',
+    options: ['Да', 'Нет'],
+    station: 'гостиная',
+    timeout_ms: 4_000,
+  });
 });
 
 test('ocr отправляет обычное изображение в формате data URL или двоичных данных', async () => {

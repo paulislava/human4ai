@@ -763,6 +763,11 @@ paths:
                   minLength: 1
                   maxLength: 128
                   description: Стабильный ID разговора для общей темы Telegram с вопросами того же клиента.
+                thread_title:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+                  description: Название разговора или краткая тема исходного запроса. Используется при создании темы Telegram.
                 provider:
                   type: string
                   enum: [alice, salute]
@@ -1244,6 +1249,11 @@ components:
           minLength: 1
           maxLength: 128
           description: Стабильный идентификатор разговора, по которому клиент повторно использует тему Telegram.
+        thread_title:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Название разговора или краткая тема исходного запроса. Используется при создании темы Telegram.
         station:
           type: string
         context:

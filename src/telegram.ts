@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { SocksProxyAgent } from 'socks-proxy-agent';
+import { truncateTelegramThreadTitle } from './ask-thread';
 import { config } from './config';
 
 /**
@@ -440,7 +441,7 @@ export class TelegramClient {
       const response = await axios.post(
         `${this.apiUrl()}/createForumTopic`,
         // Лимит Telegram — 128 символов.
-        { chat_id: config.telegram.chatId, name: name.slice(0, 128) },
+        { chat_id: config.telegram.chatId, name: truncateTelegramThreadTitle(name) },
         requestOptions({ timeout: 15_000 }),
       );
 

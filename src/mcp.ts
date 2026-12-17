@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { NextFunction, Request, Response, Router } from 'express';
 import { Ask, AskChannel, AskService, AskStore } from './asks';
 import { config } from './config';
-import { mcpConversationThread, parseAskThreadId } from './ask-thread';
+import { mcpConversationThread, parseAskThreadId, parseAskThreadTitle } from './ask-thread';
 import { GitHubWaiter, isGitHubActionsUrl } from './github';
 import { GITLAB_WAIT_MAX_MS, GitLabWaiter } from './gitlab';
 import { hasOwnerMcpBearer } from './owner-mcp-auth';
@@ -34,6 +34,10 @@ const telegramConversationFields = {
   thread_id: {
     type: 'string', minLength: 1, maxLength: 128,
     description: 'Стабильный ID разговора для общей темы Telegram.',
+  },
+  thread_title: {
+    type: 'string', minLength: 1, maxLength: 128,
+    description: 'Название разговора в клиенте или краткая тема исходного запроса для создания темы Telegram.',
   },
   client: {
     type: 'string', maxLength: 64,
@@ -362,11 +366,12 @@ export function createMcpRouter(
     switch (name) {
       case 'notify_progress': {
         if (!progress) throw new Error('Уведомления об этапах недоступны');
+        const threadTitle = parseAskThreadTitle(args.thread_title);
         return progress.submit(args, {
           sessionThreadId: fallbackThreadId,
           conversation: () => {
             const { client, threadId } = conversation(args, fallbackThreadId);
-            return { client, threadId, sendTelegram: (text) => asks.service.sendTelegramNotice(text, client, threadId) };
+            return { client, threadId, sendTelegram: (text) => asks.service.sendTelegramNotice(text, client, threadId, threadTitle) };
           },
         });
       }
@@ -391,6 +396,7 @@ export function createMcpRouter(
           );
         }
 
+        const threadTitle = parseAskThreadTitle(args.thread_title);
         const source = conversation(args, fallbackThreadId);
         const context = typeof args.context === 'string' ? args.context : null;
         const requestedStation = typeof args.station === 'string' ? args.station : undefined;
@@ -399,6 +405,7 @@ export function createMcpRouter(
         const silent = args.afk === true && (args.silent === true || localNotificationsMuted() || (strict && !station));
         const ask = asks.service.create({
           ...source,
+          threadTitle,
           alsoTelegram: afkVoice ? true : typeof args.also_telegram === 'boolean' ? args.also_telegram : undefined,
           channel,
           kind,
@@ -441,13 +448,14 @@ export function createMcpRouter(
 
         const station = typeof args.station === 'string' ? args.station : null;
         const alsoTelegram = typeof args.also_telegram === 'boolean' ? args.also_telegram : undefined;
+        const threadTitle = parseAskThreadTitle(args.thread_title);
         const { client, threadId } = conversation(args, fallbackThreadId);
         const provider: VoiceProvider | undefined = name === 'alice_say' ? 'alice' : name === 'salute_say' ? 'salute' : undefined;
         const { ok, detail, telegram } = await sendVoiceNotice(voice, text, station, {
           alsoTelegram,
           telegramOnVoiceFailure: true,
           provider,
-          sendTelegram: (message) => asks.service.sendTelegramNotice(message, client, threadId),
+          sendTelegram: (message) => asks.service.sendTelegramNotice(message, client, threadId, threadTitle),
         });
         if (!ok && telegram !== 'sent') throw new Error(`колонка не произнесла: ${detail}. Telegram: ${telegram}`);
 
@@ -457,8 +465,9 @@ export function createMcpRouter(
       case 'telegram_send': {
         const text = typeof args.text === 'string' ? args.text.trim() : '';
         if (!text || text.length > 4000) throw new Error('text должен быть непустой строкой длиной до 4000 символов');
+        const threadTitle = parseAskThreadTitle(args.thread_title);
         const { client, threadId } = conversation(args, fallbackThreadId);
-        const telegram = await asks.service.sendTelegramNotice(text, client, threadId);
+        const telegram = await asks.service.sendTelegramNotice(text, client, threadId, threadTitle);
         if (telegram !== 'sent') {
           throw new Error(telegram === 'unavailable' ? 'Telegram не настроен' : 'Не удалось подтвердить отправку сообщения в Telegram');
         }

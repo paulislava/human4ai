@@ -769,7 +769,7 @@ describe('AskService: вопрос опросом', () => {
 
     expect(polls).toHaveLength(1);
     expect(polls[0].question).toBe('Куда деплоить?');
-    expect(createTopic).toHaveBeenCalledWith('❓ Codex — проверка: Куда деплоить?');
+    expect(createTopic).toHaveBeenCalledWith('Куда деплоить?');
     expect(service.handlePollAnswer('poll-1', [1])).toBe(true);
 
     const finished = await running;
@@ -1068,21 +1068,20 @@ describe('темы Telegram', () => {
     void setup.service.run(ask.id);
     await flush();
 
-    // Имя ветки: сразу видно, кто спрашивает и о чём.
-    expect(setup.threads).toEqual(['❓ test — NoSmoke: Мержить MR 42?']);
+    expect(setup.threads).toEqual(['Мержить MR 42?']);
     // И заголовок, и приглашение ответить — внутри этой ветки.
     expect(setup.sent.map((m) => m.threadId)).toEqual([470739, 470739]);
     expect(setup.store.get(ask.id)!.telegramThreadId).toBe(470739);
   });
 
-  it('секретный вопрос помечает ветку замком', async () => {
+  it('называет тему секретного вопроса по тексту вопроса', async () => {
     const setup = withTopics();
     const ask = setup.service.create({ client: 'test', kind: 'secret', question: 'Токен?' });
 
     void setup.service.run(ask.id);
     await flush();
 
-    expect(setup.threads[0]).toBe('🔒 test: Токен?');
+    expect(setup.threads[0]).toBe('Токен?');
   });
 
   it('два вопроса — две разные ветки', async () => {

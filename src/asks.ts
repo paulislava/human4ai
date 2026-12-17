@@ -1,5 +1,5 @@
 import { localNotificationsMuted } from './voice/progress';
-import { isMcpConversationThread, threadClient } from './ask-thread';
+import { isMcpConversationThread, telegramThreadTitle, threadClient } from './ask-thread';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { config } from './config';
@@ -47,6 +47,7 @@ export interface Ask {
   client: string;
   /** Непрозрачный идентификатор сессии клиента. */
   threadId?: string | null;
+  threadTitle?: string | null;
   alsoTelegram?: boolean | null;
   silent?: boolean;
   strictStation?: boolean;
@@ -90,6 +91,7 @@ interface AskRow {
   attempt: number;
   client: string;
   thread_id: string | null;
+  thread_title: string | null;
   also_telegram: 0 | 1 | null;
   silent: 0 | 1 | null;
   strict_station: 0 | 1 | null;
@@ -182,6 +184,7 @@ export class AskStore {
     for (const [column, definition] of [
       ['channel', 'TEXT'],
       ['thread_id', 'TEXT'],
+      ['thread_title', 'TEXT'],
       ['also_telegram', 'INTEGER'],
       ['silent', 'INTEGER'],
       ['strict_station', 'INTEGER'],
@@ -335,13 +338,13 @@ export class AskStore {
   create(ask: Ask): void {
     const insert = () => this.db
       .prepare(
-        `INSERT INTO asks (id, client, thread_id, also_telegram, silent, strict_station, channel, kind, question, context, link, options,
+        `INSERT INTO asks (id, client, thread_id, thread_title, also_telegram, silent, strict_station, channel, kind, question, context, link, options,
                            status, answer, telegram_message_id, telegram_poll_id,
                            telegram_reply_message_id, telegram_anchor_message_id,
                            telegram_thread_id,
                            finalized_at, station, spoken_at,
                            created_at, expires_at)
-         VALUES (@id, @client, @threadId, @alsoTelegram, @silent, @strictStation, @channel, @kind, @question, @context, @link, @options,
+         VALUES (@id, @client, @threadId, @threadTitle, @alsoTelegram, @silent, @strictStation, @channel, @kind, @question, @context, @link, @options,
                  @status, @answer, @telegramMessageId, @telegramPollId,
                  @telegramReplyMessageId, @telegramAnchorMessageId,
                  @telegramThreadId,
@@ -351,6 +354,7 @@ export class AskStore {
       .run({
         ...ask,
         threadId: ask.threadId ?? null,
+        threadTitle: ask.threadTitle ?? null,
         alsoTelegram: ask.alsoTelegram == null ? null : Number(ask.alsoTelegram),
         silent: Number(ask.silent === true),
         strictStation: Number(ask.strictStation === true),
@@ -672,6 +676,7 @@ function toAsk(row: AskRow): Ask {
     attempt: row.attempt,
     client: row.client,
     threadId: row.thread_id,
+    ...(row.thread_title ? { threadTitle: row.thread_title } : {}),
     alsoTelegram: row.also_telegram === null ? null : row.also_telegram === 1,
     ...(row.silent ? { silent: true } : {}),
     ...(row.strict_station ? { strictStation: true } : {}),
@@ -701,6 +706,7 @@ function toAsk(row: AskRow): Ask {
 export interface CreateAskInput {
   client: string;
   threadId?: string;
+  threadTitle?: string;
   alsoTelegram?: boolean;
   silent?: boolean;
   strictStation?: boolean;
@@ -778,11 +784,11 @@ export class AskService {
     void moved.catch(() => {});
   }
 
-  async sendTelegramNotice(text: string, client: string, threadId?: string): Promise<TelegramDelivery> {
+  async sendTelegramNotice(text: string, client: string, threadId?: string, threadTitle?: string): Promise<TelegramDelivery> {
     if (!this.telegram.isConfigured()) return 'unavailable';
 
     try {
-      const name = `💬 ${client}: ${text}`.replace(/\s+/g, ' ').slice(0, 128);
+      const name = telegramThreadTitle(text, threadTitle);
       const topic = threadId ? await this.telegramTopic(client, threadId, name) : null;
       try {
         await this.telegram.sendMessage(text.slice(0, 4000), topic ?? undefined);
@@ -805,6 +811,7 @@ export class AskService {
       id: `ask_${randomUUID().replace(/-/g, '').slice(0, 20)}`,
       client: input.client,
       threadId: input.threadId || null,
+      ...(input.threadTitle ? { threadTitle: input.threadTitle } : {}),
       alsoTelegram: input.alsoTelegram ?? null,
       ...(input.silent ? { silent: true } : {}),
       ...(input.strictStation ? { strictStation: true } : {}),
@@ -939,7 +946,7 @@ export class AskService {
    *      опрос с вариантами. Реплай принимается на заголовок и приглашение.
    */
   private async sendToTelegram(ask: Ask): Promise<void> {
-    const name = this.buildTopicName(ask);
+    const name = telegramThreadTitle(ask.question, ask.threadTitle);
     let threadId = ask.threadId
       ? await this.telegramTopic(ask.client, ask.threadId, name)
       : (await this.telegram.createTopic(name)) ?? null;
@@ -1325,13 +1332,6 @@ export class AskService {
     if (ask.telegramThreadId && !ask.threadId) {
       await this.telegram.closeTopic(ask.telegramThreadId);
     }
-  }
-
-  /** Заголовок ветки: сразу видно, кто спрашивает и о чём. */
-  private buildTopicName(ask: Ask): string {
-    const who = [ask.client, ask.context?.trim()].filter(Boolean).join(' — ');
-    const mark = ask.kind === 'text' ? '❓' : '🔒';
-    return `${mark} ${who}: ${ask.question}`.replace(/\s+/g, ' ').slice(0, 128);
   }
 
   /** Во что превращается вопрос после выдачи ответа клиенту. */
