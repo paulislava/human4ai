@@ -1,6 +1,6 @@
 {
   "name": "@paulislava/human4ai-client",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Клиент Human4AI для вопросов человеку и распознавания текста на изображениях",
   "type": "commonjs",
   "main": "./index.js",

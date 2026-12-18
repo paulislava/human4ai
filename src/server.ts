@@ -164,6 +164,22 @@ export function createServer(
   if (localMcpAuth) app.post('/mcp', localMcpAuth);
   app.use(createMcpRouter(asks, voice, gitlab, new GitHubWaitService(config.github), ownerMcpToken, progress));
 
+  app.post('/api/telegram/send', authenticate, async (req, res) => {
+    const { text, destination } = req.body ?? {};
+    if (typeof text !== 'string' || !text.trim() || text.trim().length > 4000 ||
+        (destination !== undefined && destination !== 'chat' && destination !== 'topic')) {
+      res.status(400).json({ error: 'Некорректный текст или направление' }); return;
+    }
+    try {
+      const threadId = parseAskThreadId(req.body.thread_id);
+      const threadTitle = parseAskThreadTitle(req.body.thread_title);
+      if (destination === 'topic' && !threadId) { res.status(400).json({ error: 'Нужен thread_id' }); return; }
+      const telegram = await asks.service.sendTelegramNotice(text.trim(), req.clientName!, destination === 'chat' ? undefined : threadId, threadTitle, destination === 'topic');
+      if (telegram !== 'sent') { res.status(telegram === 'unavailable' ? 503 : 502).json({ error: 'Ошибка отправки в Telegram' }); return; }
+      res.json({ ok: true, telegram });
+    } catch { res.status(400).json({ error: 'Некорректная тема' }); }
+  });
+
   /** Колонки, которые видно из домашней локалки — для диагностики. */
   app.get('/api/voice/stations', authenticate, async (_req, res) => {
     const stations = await describeStations(voice);

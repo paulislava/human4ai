@@ -680,11 +680,29 @@ describe('MCP', () => {
       'salute_say',
       'voice_say',
       'telegram_send',
+      'ocr',
+      'stations_list',
       'wait_ci',
       'queue_status',
     ]);
     const askUser = res.body.result.tools.find((tool: { name: string }) => tool.name === 'ask_user');
     expect(askUser.description).not.toMatch(/ответь коду|запусти навык/i);
+  });
+
+  it('OCR MCP возвращает ошибку настройки, если сервис OCR не настроен', async () => {
+    const res = await callJson(makeApp(makeSetup()), 'POST', '/mcp', rpc('tools/call', { name: 'ocr', arguments: { image: 'invalid' } }), auth);
+    expect(res.body.result.isError).toBe(true);
+    expect(JSON.stringify(res.body.result)).toContain('Распознавание текста не настроено');
+  });
+
+  it('возвращает список колонок отдельным MCP инструментом', async () => {
+    const setup = makeSetup();
+    jest.spyOn(setup.voice, 'stations').mockResolvedValue([{ deviceId: 'd1', label: 'Кабинет', host: '192.168.1.2', port: 1234, platform: 'speaker' }]);
+    const res = await callJson(makeApp(setup), 'POST', '/mcp', rpc('tools/call', { name: 'stations_list' }), auth);
+    expect(res.body.result.isError).toBeUndefined();
+    expect(res.body.result.structuredContent.stations).toBeInstanceOf(Array);
+    expect(JSON.stringify(res.body.result.structuredContent)).not.toContain('192.168.');
+    expect(JSON.stringify(res.body.result.structuredContent)).not.toContain('station.local');
   });
 
   it('wait_ci остаётся одним долгим MCP-вызовом', async () => {

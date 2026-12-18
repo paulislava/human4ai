@@ -682,6 +682,37 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/telegram/send:
+    post:
+      operationId: sendTelegram
+      summary: Отправить текст от бота в тему или общий чат
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: {type: string, minLength: 1, maxLength: 4000}
+                destination: {type: string, enum: [chat, topic]}
+                thread_id: {type: string, minLength: 1, maxLength: 128, description: Обязателен для topic}
+                thread_title: {type: string, minLength: 1, maxLength: 128}
+      responses:
+        '200':
+          description: Telegram принял сообщение
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, telegram]
+                properties:
+                  ok: {type: boolean, enum: [true]}
+                  telegram: {type: string, enum: [sent]}
+        '400': {description: Проверьте текст и параметры темы}
+        '401': {description: Неверный токен}
+        '502': {description: Не удалось отправить сообщение в выбранный чат или тему}
+        '503': {description: Telegram не настроен}
   /api/voice/stations:
     get:
       tags:

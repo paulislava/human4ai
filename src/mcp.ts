@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { handleOcr } from './ocr';
 import { NextFunction, Request, Response, Router } from 'express';
 import { Ask, AskChannel, AskService, AskStore } from './asks';
 import { config } from './config';
@@ -200,10 +201,12 @@ const TOOLS = [
     description: 'Отправить сообщение от бота в Telegram. Используй те же client и thread_id, что для остальных сообщений разговора.',
     inputSchema: {
       type: 'object',
-      properties: { ...telegramConversationFields, text: { type: 'string', minLength: 1, maxLength: 4000 } },
+      properties: { ...telegramConversationFields, text: { type: 'string', minLength: 1, maxLength: 4000 }, destination: { type: 'string', enum: ['chat', 'topic'] } },
       required: ['text'],
     },
   },
+  { name: 'ocr', title: 'Распознать текст изображения', description: 'Распознать текст PNG, JPEG или WebP.', inputSchema: { type: 'object', properties: { image: { type: 'string' } }, required: ['image'] } },
+  { name: 'stations_list', title: 'Список колонок', description: 'Получить доступные колонки.', inputSchema: { type: 'object', properties: {} } },
   {
     name: 'wait_ci',
     title: 'Дождаться GitLab CI или GitHub Actions',
@@ -466,8 +469,11 @@ export function createMcpRouter(
         const text = typeof args.text === 'string' ? args.text.trim() : '';
         if (!text || text.length > 4000) throw new Error('text должен быть непустой строкой длиной до 4000 символов');
         const threadTitle = parseAskThreadTitle(args.thread_title);
-        const { client, threadId } = conversation(args, fallbackThreadId);
-        const telegram = await asks.service.sendTelegramNotice(text, client, threadId, threadTitle);
+        const destination = args.destination;
+        if (destination !== undefined && destination !== 'chat' && destination !== 'topic') throw new Error('destination: chat | topic');
+        if (destination === 'topic' && !parseAskThreadId(args.thread_id)) throw new Error('Нужен thread_id');
+        const { client, threadId } = destination === 'chat' ? conversation(args) : conversation(args, fallbackThreadId);
+        const telegram = await asks.service.sendTelegramNotice(text, client, destination === 'chat' ? undefined : threadId, threadTitle, destination === 'topic');
         if (telegram !== 'sent') {
           throw new Error(telegram === 'unavailable' ? 'Telegram не настроен' : 'Не удалось подтвердить отправку сообщения в Telegram');
         }
@@ -501,6 +507,18 @@ export function createMcpRouter(
           signal,
         );
       }
+
+      case 'ocr': {
+        let status = 200;
+        let payload: { text?: string; error?: string } = {};
+        const response = { status(code: number) { status = code; return this; }, json(value: typeof payload) { payload = value; return this; } };
+        await handleOcr({ body: { image: args.image } }, response as unknown as Pick<Response, 'status' | 'json'>);
+        if (status !== 200) throw new Error(payload.error || 'Ошибка распознавания');
+        return { text: payload.text };
+      }
+
+      case 'stations_list':
+        return { stations: (await describeStations(voice)).map(({ deviceId, label, room, provider, preferred, transports }) => ({ deviceId, label, room, provider, preferred, transports })) };
 
       case 'queue_status': {
         const now = Date.now();

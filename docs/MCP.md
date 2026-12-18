@@ -110,7 +110,7 @@ curl -s "$MCP_URL" -H "Authorization: Bearer $TOKEN" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | head -c 200
 ```
 
-Ждём список из `ask_user`, `wait_answer`, `cancel_ask`, `alice_say`, `wait_ci`, `queue_status`.
+Проверьте наличие нужного инструмента в ответе `tools/list`.
 `401` → не тот токен; пусто/таймаут → служба не поднята или адрес недоступен
 (проверь `curl $URL/api/health`).
 
@@ -282,3 +282,25 @@ GitHub CLI. Войдите в нужную учётную запись чере�
 чат Telegram. Вызов принимает `text`, `thread_id` и `client` и возвращает
 `{"ok":true,"telegram":"sent"}` после ответа Telegram. Для вопроса, ответ на
 который должен вернуться агенту, используйте `ask_user`.
+
+## Вопросы, сообщения и колонки
+
+| Действие | MCP | REST с X-Token | NPM-клиент |
+| --- | --- | --- | --- |
+| Задать вопрос через Telegram или колонку | `ask_user` | `POST /api/ask/solve` | `client.ask()` |
+| Создать вопрос | `ask_user` | `POST /api/ask` | `client.createAsk()` |
+| Проверить ответ | `wait_answer` | `GET /api/ask/:id` | `client.getAsk(id)` |
+| Проверить голосовую очередь | `queue_status` | `GET /api/voice/queue` | `client.getVoiceQueue()` |
+| Отправить текст от бота | `telegram_send` | `POST /api/telegram/send` | `client.sendTelegram()` |
+| Получить список колонок | `stations_list` | `GET /api/voice/stations` | `client.listStations()` |
+| Озвучить текст | `voice_say` | `POST /api/voice/say` | `client.say()` |
+| Распознать текст на изображении | `ocr` | `POST /api/ocr` | `client.ocr()` |
+
+Для вопроса укажите `channel` со значением `telegram` или `voice`. Для выбранной колонки передайте `station`.
+Если `ask_user` вернул `pending`, передайте тот же ID в `wait_answer`.
+
+Для общего чата передайте `{"text":"Сборка готова","destination":"chat"}`.
+Для темы используйте `{"text":"Сборка готова","destination":"topic","thread_id":"build-42"}`.
+В NPM-клиенте поле называется `threadId`. Если при явном выборе `topic` тему создать нельзя,
+служба возвращает ошибку и не отправляет текст в общий чат. Без `destination` действует прежний выбор темы.
+Выдавайте токены только доверенным клиентам одного владельца. Голосовая очередь общая для всей службы.

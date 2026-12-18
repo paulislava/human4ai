@@ -45,7 +45,13 @@ export declare class Human4aiError extends Error {
 export declare class Human4aiClient {
   constructor(options: Human4aiOptions);
   ask(input: AskInput): Promise<AskResult>;
+  createAsk(input: AskInput): Promise<{ id: string; status: AskStatus }>;
+  getAsk(id: string): Promise<AskResult>;
+  getVoiceQueue(): Promise<{ pending: Array<{ id: string; position: number; client: string; context: string | null; question: string; waitingSec: number; spoken: boolean }> }>;
   ocr(input: OcrInput): Promise<OcrResult>;
+  listStations(): Promise<{ stations: Array<{ deviceId: string; label: string; provider: 'alice' | 'salute'; preferred: boolean; [key: string]: unknown }> }>;
+  say(input: { text: string; station?: string; provider?: 'alice' | 'salute'; alsoTelegram?: boolean; threadId?: string }): Promise<{ ok: boolean; station?: string | null; telegram?: string; detail?: string }>;
+  sendTelegram(input: { text: string; destination?: 'topic' | 'chat'; threadId?: string; threadTitle?: string }): Promise<{ ok: true; telegram: 'sent' }>;
 }
 
 export { Human4aiClient as Human4ai };

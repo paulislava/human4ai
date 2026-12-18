@@ -52,6 +52,15 @@ test('CLI использует подписанный однократный в�
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'human4ai-voice-cli-'));
   const env = environment(home, await freePort());
   try {
+    for (const name of ['stations_list', 'ocr']) {
+      const call = spawnSync(process.execPath, [bin, '--call-tool', name], {
+        env, input: '{}', encoding: 'utf8', timeout: 12_000,
+      });
+      expect(call.status).toBe(0);
+      const result = JSON.parse(call.stdout).result;
+      if (name === 'stations_list') expect(result.structuredContent).toEqual({ stations: [] });
+      else expect(result.isError).toBe(true);
+    }
     const invoked = spawnSync(process.execPath, [bin, '--call-tool', 'queue_status'], {
       env, input: '{}', encoding: 'utf8', timeout: 12_000,
     });

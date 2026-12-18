@@ -1,6 +1,6 @@
 {
   "name": "@paulislava/human4ai-mcp",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Автономный MCP-сервер с stdio и общей локальной службой",
   "bin": {
     "human4ai-mcp": "bin.js"

@@ -51,3 +51,25 @@ console.log(text);
 сетевой сбой или истечение времени ожидания. При ошибке HTTP `body` содержит
 JSON, если сервер его вернул. После потери ответа на `ask` вопрос уже мог
 уйти получателю. Повторный вызов создаёт новый вопрос.
+
+### Колонки и Telegram
+
+```js
+const { stations } = await client.listStations();
+await client.say({ text: 'Сборка завершена', station: stations[0].deviceId });
+await client.sendTelegram({ text: 'Сборка завершена', destination: 'topic', threadId: 'build-42' });
+await client.sendTelegram({ text: 'Объявление', destination: 'chat' });
+```
+
+Для вопроса на колонке используйте `client.ask({ question: 'Продолжить?', channel: 'voice', station: 'Кухня' })`.
+При `destination: 'topic'` укажите стабильный `threadId`. Значение `chat` отправляет в общий чат.
+
+Асинхронный вопрос и очередь можно получить отдельно:
+
+```js
+const { id } = await client.createAsk({ question: 'Продолжить?', channel: 'voice' });
+const result = await client.getAsk(id);
+const { pending } = await client.getVoiceQueue();
+```
+
+Ответы типов `secret` и `code` выдаются однократно при чтении результата.

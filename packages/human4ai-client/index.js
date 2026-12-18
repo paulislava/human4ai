@@ -40,18 +40,7 @@ class Human4aiClient {
       throw new TypeError('human4ai: нужен question');
     }
 
-    const body = {
-      question: input.question.trim(),
-      kind: input.kind,
-      channel: input.channel,
-      thread_id: input.threadId,
-      thread_title: input.threadTitle,
-      context: input.context,
-      link: input.link,
-      options: input.options,
-      station: input.station,
-      timeout_ms: input.timeoutMs,
-    };
+    const body = this.#askBody(input);
     const timeoutMs = input.timeoutMs > 0 ? input.timeoutMs + 30_000 : this.#requestTimeoutMs;
     const { payload, status } = await this.#post('/ask/solve', body, timeoutMs);
     if (
@@ -64,6 +53,43 @@ class Human4aiClient {
     return payload;
   }
 
+  #askBody(input) {
+    if (typeof input?.question !== 'string' || !input.question.trim()) throw new TypeError('human4ai: нужен question');
+    return {
+      question: input.question.trim(),
+      kind: input.kind,
+      channel: input.channel,
+      thread_id: input.threadId,
+      thread_title: input.threadTitle,
+      context: input.context,
+      link: input.link,
+      options: input.options,
+      station: input.station,
+      timeout_ms: input.timeoutMs,
+    };
+  }
+
+  async createAsk(input) {
+    const { payload, status } = await this.#post('/ask', this.#askBody(input), this.#requestTimeoutMs);
+    if (typeof payload.id !== 'string' || !ASK_STATUSES.has(payload.status)) throw new Human4aiError('human4ai: некорректный ответ /ask', status);
+    return payload;
+  }
+
+  async getAsk(id) {
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(id)) {
+      throw new TypeError('human4ai: некорректный id вопроса');
+    }
+    const { payload, status } = await this.#request('/ask/' + encodeURIComponent(id), 'GET', undefined, this.#requestTimeoutMs);
+    if (typeof payload.id !== 'string' || !ASK_STATUSES.has(payload.status) || (payload.answer !== null && typeof payload.answer !== 'string')) throw new Human4aiError('human4ai: некорректный ответ /ask/:id', status);
+    return payload;
+  }
+
+  async getVoiceQueue() {
+    const { payload, status } = await this.#request('/voice/queue', 'GET', undefined, this.#requestTimeoutMs);
+    if (!Array.isArray(payload.pending)) throw new Human4aiError('human4ai: некорректный ответ /voice/queue', status);
+    return payload;
+  }
+
   async ocr(input) {
     const image = encodeImage(input?.image);
     const { payload, status } = await this.#post('/ocr', { image }, this.#requestTimeoutMs);
@@ -73,16 +99,45 @@ class Human4aiClient {
     return payload;
   }
 
+  async listStations() {
+    const { payload, status } = await this.#request('/voice/stations', 'GET', undefined, this.#requestTimeoutMs);
+    if (!Array.isArray(payload.stations)) throw new Human4aiError('human4ai: некорректный ответ /voice/stations', status);
+    return payload;
+  }
+
+  async say(input) {
+    if (typeof input?.text !== 'string' || !input.text.trim()) throw new TypeError('human4ai: нужен text');
+    const { payload, status } = await this.#post('/voice/say', {
+      text: input.text, station: input.station, provider: input.provider,
+      also_telegram: input.alsoTelegram, thread_id: input.threadId,
+    }, this.#requestTimeoutMs);
+    if (typeof payload.ok !== 'boolean') throw new Human4aiError('human4ai: некорректный ответ /voice/say', status);
+    return payload;
+  }
+
+  async sendTelegram(input) {
+    const { payload, status } = await this.#post('/telegram/send', {
+      text: input.text, destination: input.destination,
+      thread_id: input.threadId, thread_title: input.threadTitle,
+    }, this.#requestTimeoutMs);
+    if (payload.ok !== true || payload.telegram !== 'sent') throw new Human4aiError('human4ai: некорректный ответ /telegram/send', status);
+    return payload;
+  }
+
   async #post(path, body, timeoutMs) {
+    return this.#request(path, 'POST', body, timeoutMs);
+  }
+
+  async #request(path, method, body, timeoutMs) {
     const signal = AbortSignal.timeout(timeoutMs);
     let response;
     try {
       response = await this.#fetch(this.#baseUrl + path, {
-        method: 'POST',
+        method,
         headers: { 'X-Token': this.#token, 'Content-Type': 'application/json' },
         redirect: 'error',
         cache: 'no-store',
-        body: JSON.stringify(body),
+        body: body === undefined ? undefined : JSON.stringify(body),
         signal,
       });
     } catch {
@@ -101,6 +156,9 @@ class Human4aiClient {
 
     if (!response.ok) {
       throw new Human4aiError('human4ai: ' + path + ' — HTTP ' + response.status, response.status, payload);
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new Human4aiError('human4ai: некорректный ответ ' + path, response.status);
     }
     return { payload, status: response.status };
   }

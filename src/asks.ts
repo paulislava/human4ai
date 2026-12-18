@@ -793,17 +793,19 @@ export class AskService {
     void moved.catch(() => {});
   }
 
-  async sendTelegramNotice(text: string, client: string, threadId?: string, threadTitle?: string): Promise<TelegramDelivery> {
+  async sendTelegramNotice(text: string, client: string, threadId?: string, threadTitle?: string, requireTopic = false): Promise<TelegramDelivery> {
     if (!this.telegram.isConfigured()) return 'unavailable';
 
     try {
       const name = telegramThreadTitle(text, threadTitle);
       const topic = threadId ? await this.telegramTopic(client, threadId, name) : null;
+      if (requireTopic && topic === null) return 'failed';
       try {
         await this.telegram.sendMessage(text.slice(0, 4000), topic ?? undefined);
       } catch (error) {
         if (!threadId || topic === null || !isUnavailableTelegramTopic(error)) throw error;
         const replacement = await this.telegramTopic(client, threadId, name, topic);
+        if (requireTopic && replacement === null) return 'failed';
         await this.telegram.sendMessage(text.slice(0, 4000), replacement ?? undefined);
       }
       return 'sent';

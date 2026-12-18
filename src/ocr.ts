@@ -1,4 +1,4 @@
-import { json, Router, type ErrorRequestHandler } from 'express';
+import { json, Router, type ErrorRequestHandler, type Request, type Response } from 'express';
 import { config } from './config';
 
 const OPENAI_RESPONSES_URL = 'https://api.openai.com/v1/responses';
@@ -83,7 +83,12 @@ export function createOcrRouter(): Router {
 
   router.use(json({ limit: '6mb' }));
   router.use(parseJsonError);
-  router.post('/', async (req, res) => {
+  router.post('/', handleOcr);
+  return router;
+}
+
+
+export async function handleOcr(req: Pick<Request, 'body'>, res: Pick<Response, 'status' | 'json'>): Promise<void> {
     const { apiKey, model, timeoutMs } = config.ocr;
     if (!apiKey || !model) {
       res.status(503).json({ error: 'Распознавание текста не настроено' });
@@ -156,6 +161,4 @@ export function createOcrRouter(): Router {
       }
       res.status(502).json({ error: 'Сервис распознавания текста недоступен' });
     }
-  });
-  return router;
 }

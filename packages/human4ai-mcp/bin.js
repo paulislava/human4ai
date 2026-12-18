@@ -81,9 +81,9 @@ async function main() {
   const token = await tokenForHome();
   if (process.argv[2] === '--call-tool') {
     const name = process.argv[3];
-    if (!['queue_status', 'alice_say', 'salute_say', 'voice_say', 'telegram_send'].includes(name)) throw new Error('Недопустимая команда');
+    if (!['stations_list', 'ocr', 'queue_status', 'alice_say', 'salute_say', 'voice_say', 'telegram_send'].includes(name)) throw new Error('Недопустимая команда');
     const args = JSON.parse(fs.readFileSync(0, 'utf8'));
-    const signal = AbortSignal.timeout(40_000);
+    const signal = AbortSignal.timeout(name === 'ocr' ? 130_000 : 40_000);
     const daemon = await connect(token, true, signal);
     const response = await forward({
       jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args },

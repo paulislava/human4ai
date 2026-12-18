@@ -92,6 +92,29 @@ describe('доставка уведомлений на колонку и в Tele
     return (await response.json()).result;
   }
 
+  it('отправляет в общий чат и заданную тему через REST и MCP', async () => {
+    const a = await call('/api/telegram/send', { text: 'Тема', destination: 'topic', thread_id: 'rest-topic' });
+    expect(a.status).toBe(200);
+    expect(send).toHaveBeenCalledWith('Тема', 101);
+    const b = await call('/api/telegram/send', { text: 'Общий', destination: 'chat' });
+    expect(b.status).toBe(200);
+    expect(send).toHaveBeenCalledWith('Общий', undefined);
+    const m = await mcp('telegram_send', { ...session, destination: 'chat', text: 'MCP общий' }, '12345678-1234-1234-1234-123456789012');
+    expect(m.isError).toBeUndefined();
+    expect(send).toHaveBeenCalledWith('MCP общий', undefined);
+    expect((await call('/api/telegram/send', { text: 'x', destination: 'topic' })).status).toBe(400);
+  });
+
+  it('явная тема не переходит в общий чат при отказе создания темы', async () => {
+    topic.mockResolvedValue(null);
+    const response = await call('/api/telegram/send', { text: 'Секретный контекст', destination: 'topic', thread_id: 'missing' });
+    expect(response.status).toBe(502);
+    expect(send).not.toHaveBeenCalled();
+    const result = await mcp('telegram_send', { text: 'В теме', destination: 'topic', thread_id: 'other' });
+    expect(result.isError).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['ask_user', { question: 'Продолжить?', channel: 'telegram', wait: 0 }],
     ['notify_progress', { event_id: 'start', kind: 'stage', text: 'Начинаю работу' }],
