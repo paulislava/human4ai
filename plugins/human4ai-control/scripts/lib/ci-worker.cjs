@@ -126,7 +126,7 @@ async function main() {
    if (result.status === 'success' && options.callback) {
     await update({ callbackClaimed: true, message: 'Running success action' });
     if (interrupted()) return;
-    try { await run(options.callback[0], options.callback.slice(1), { cwd: options.cwd, timeout: 30000, maxBuffer: 1024 * 1024 }); }
+    try { await run(options.callback[0], options.callback.slice(1), { cwd: options.cwd, maxBuffer: 1024 * 1024 }); }
     catch (error) { await update({ status: 'failed', message: `Success action failed${typeof error.code === 'number' ? ` (exit ${error.code})` : error.signal ? ` (signal ${error.signal})` : ''}` }); return; }
     if (fs.existsSync(`${file}.cancel`)) { await update({status:'canceled',message:'Tracker canceled after action started'}); return; }
     if (Date.now() - state.startedAt >= options.timeoutMs) { await update({status:'timeout',message:'Tracker timed out after action started'}); return; }

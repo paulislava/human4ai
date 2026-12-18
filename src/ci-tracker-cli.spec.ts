@@ -167,3 +167,13 @@ test('failed nested optional downstream does not block target in its optional pa
   'projects/33/pipelines/12/jobs':[], 'projects/33/pipelines/12/bridges':[] });
  expect(wait(start(['--job-name','deploy']).id).status).toBe('success');
 });
+
+test('a successful callback can run for more than 30 seconds', () => {
+  set(base('success'));
+  const callback = [process.execPath, '-e', 'setTimeout(() => process.exit(0), 31000)'];
+  const task = start(['--on-success', JSON.stringify(callback)]);
+  const result = execFileSync(process.execPath, [status, task.id, '--wait-ms', '45000'], {
+    env, encoding: 'utf8', timeout: 50000,
+  });
+  expect(JSON.parse(result).status).toBe('success');
+}, 55000);
