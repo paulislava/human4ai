@@ -8,8 +8,27 @@ export function createSaluteVoice(
 ): SaluteVoice {
   const connectedBridge = () => bridgeClientId && bridge.clients().some((client) =>
     client.clientId === bridgeClientId && client.capabilities.includes('salute'));
+  const openQuestionSkill = runtime.openQuestionSkill;
   return {
     canAnswer,
+    ...(canAnswer && openQuestionSkill && {
+      async openQuestionSkill(station, isCurrent, reserve) {
+        let release: (() => void) | undefined;
+        try {
+          await openQuestionSkill(station.deviceId, (skillDeviceId) => {
+            if (isCurrent()) release = reserve(station.deviceId, skillDeviceId);
+            if (!release) throw new SaluteSendError('not_sent', 'Запуск навыка Салюта отменён');
+          });
+          return 'accepted';
+        } catch (error) {
+          if (error instanceof SaluteSendError && error.delivery === 'not_sent') {
+            release?.();
+            return 'not_sent';
+          }
+          return 'unknown';
+        }
+      },
+    }),
     async stations() {
       return (await runtime.listSpeakers()).map((speaker) => ({
         deviceId: `salute:${speaker.id}`,

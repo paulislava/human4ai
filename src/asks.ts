@@ -7,7 +7,7 @@ import { isUnavailableTelegramTopic, REACTIONS, TelegramClient } from './telegra
 import type { TelegramDelivery } from './telegram';
 import { voiceFollowupPrefix } from './voice/followup';
 import type { VoiceProvider } from './voice/stations';
-import { SPEECH_TEXT_LIMIT, VoiceService } from './voice/voice.service';
+import { ReserveSkillLaunch, SPEECH_TEXT_LIMIT, VoiceService } from './voice/voice.service';
 
 /**
  * `secret` и `code` — значения, которые нельзя оставлять на диске:
@@ -737,6 +737,15 @@ export class AskService {
   private readonly deletingReplies = new Map<number, Promise<boolean>>();
   private readonly running = new Map<string, Promise<Ask>>();
   private readonly speaking = new Map<string, { attempt: number; acknowledgment?: string }>();
+  private saluteSkillLaunch?: {
+    question: VoiceQuestionRef;
+    deviceId: string;
+    skillDeviceId: string;
+    expiresAt: number;
+    claimed: boolean;
+    fallback: boolean;
+    onClaim?: () => void;
+  };
 
   constructor(
     private readonly store: AskStore,
@@ -890,7 +899,7 @@ export class AskService {
    * пропуска или истечения предыдущего).
    */
   private async runVoice(ask: Ask): Promise<Ask> {
-    this.speakHead();
+    this.speakHead(undefined, undefined, ask.id);
 
     // Дубль в Telegram: колонку можно не услышать, телефон почти всегда рядом.
     // Кто ответит первым — тот и закрывает вопрос (см. deliver): второй ответ
@@ -1025,7 +1034,8 @@ export class AskService {
   }
 
   /** Озвучить текущий вопрос. После ответа или пропуска добавить подтверждение и число оставшихся вопросов. */
-  speakHead(acknowledgment?: string, replyTarget?: { station?: string | null; provider?: VoiceProvider }): void {
+  speakHead(acknowledgment?: string, replyTarget?: { station?: string | null; provider?: VoiceProvider },
+    newQuestionId?: string): void {
     const voice = this.voice;
     if (!voice) return;
     const head = this.scheduledVoiceQuestion();
@@ -1080,9 +1090,48 @@ export class AskService {
       try {
         if (separateTarget) await sayAcknowledgment();
         const announcement = isCurrent() ? this.beginVoiceAnnouncement(question) : null;
-        const result = announcement
-          ? await voice.speak(phrase, station, strict, provider, () => isCurrent() && announcement.isPending())
+        let waitForSkillRead: (() => Promise<boolean>) | undefined;
+        const reserveSkillLaunch: ReserveSkillLaunch | undefined = voice.canOpenQuestionSkill?.() &&
+          newQuestionId === head.id && head.spokenAt === null
+          ? (deviceId, skillDeviceId) => {
+              if (localNotificationsMuted() || (this.saluteSkillLaunch?.expiresAt ?? 0) > Date.now()) return;
+              const launch: NonNullable<AskService['saluteSkillLaunch']> = {
+                question, deviceId, skillDeviceId, expiresAt: Date.now() + 20_000, claimed: false, fallback: false,
+              };
+              this.saluteSkillLaunch = launch;
+              waitForSkillRead = () => {
+                if (launch.claimed) return Promise.resolve(true);
+                return new Promise<boolean>((resolve) => {
+                  const timer = setTimeout(() => {
+                    launch.fallback = true;
+                    launch.onClaim = undefined;
+                    resolve(false);
+                  }, 5_000);
+                  timer.unref();
+                  launch.onClaim = () => {
+                    clearTimeout(timer);
+                    resolve(true);
+                  };
+                });
+              };
+              return () => {
+                if (this.saluteSkillLaunch === launch) this.saluteSkillLaunch = undefined;
+              };
+            }
+          : undefined;
+        const canSend = () => isCurrent() && Boolean(announcement?.isPending());
+        let result = announcement
+          ? await voice.speak(phrase, station, strict, provider, canSend,
+            ...(reserveSkillLaunch ? [reserveSkillLaunch] : []))
           : { ok: false, detail: 'Изменился текущий вопрос' };
+        if (result.awaitingSkill) {
+          console.log(`[ask] ${head.id}: ${result.detail}`);
+          if (await waitForSkillRead?.()) return;
+          const canFallback = () => canSend() && !localNotificationsMuted();
+          result = result.deviceId && canFallback()
+            ? await voice.speak(phrase, result.deviceId, true, 'salute', canFallback)
+            : { ok: false, detail: 'Озвучка отменена' };
+        }
         console.log(`[ask] ${head.id}: озвучен=${result.ok} (${result.detail})`);
         if (result.ok && announcement?.confirm(result)) return;
         if (!stillReserved()) return;
@@ -1098,6 +1147,28 @@ export class AskService {
       }
       if (reconsider) this.speakHead();
     })();
+  }
+
+  claimSaluteSkillLaunch(deviceIds: readonly unknown[]): { ask: Ask; deviceId: string; alreadyRead: boolean } | null | undefined {
+    const launch = this.saluteSkillLaunch;
+    if (!launch || launch.expiresAt <= Date.now() || !deviceIds.includes(launch.skillDeviceId)) return;
+    this.saluteSkillLaunch = undefined;
+    launch.claimed = true;
+    launch.onClaim?.();
+    const ask = this.scheduledVoiceQuestion(launch.question);
+    if (!ask || ask.silent || localNotificationsMuted()) return null;
+    const alreadyRead = launch.fallback && this.store.hasSaluteDelivery(launch.question, launch.deviceId, Date.now() + 1);
+    // Запоздавший запуск не читает вопрос поверх начавшейся резервной озвучки.
+    if (launch.fallback && !alreadyRead) return null;
+    return { ask, deviceId: launch.deviceId, alreadyRead };
+  }
+
+  saluteFallbackQuestionForReply(deviceIds: readonly unknown[]): VoiceQuestionRef | undefined {
+    const launch = this.saluteSkillLaunch;
+    const now = Date.now();
+    if (!launch?.fallback || launch.expiresAt <= now || !deviceIds.includes(launch.skillDeviceId)) return;
+    const ask = this.saluteQuestionForEvent(launch.deviceId, now + 1);
+    if (ask?.id === launch.question.id && ask.attempt === launch.question.attempt) return launch.question;
   }
 
   saluteQuestionForEvent(deviceId: string, occurredAt: number): Ask | null {

@@ -253,6 +253,35 @@ export class SaluteCloud {
     return { accepted: true, scenarioId: id };
   }
 
+  async openQuestionSkill(scenarioId: string, speakerId: string, beforeSend: () => void): Promise<void> {
+    const path = `${SCENARIOS}/${encodeURIComponent(scenarioId)}`;
+    let dispatched = false;
+    try {
+      const [speaker, response] = await Promise.all([this.speakerIdentity(speakerId), this.gateway(path)]);
+      const scenario = object(unwrap(response));
+      const tasks = Array.isArray(scenario.steps) && scenario.steps.length === 1 ? object(scenario.steps[0]).tasks : undefined;
+      const task = Array.isArray(tasks) && tasks.length === 1 ? object(tasks[0]) : {};
+      const data = object(task.head_dialog_command_task_data);
+      if (!speaker || scenario.id !== scenarioId || scenario.home_id !== speaker.speaker.homeId || scenario.is_active !== true ||
+        task.type !== 'HEAD_DIALOG_COMMAND' || data.device_id !== speakerId || data.text !== 'Запусти моего агента' ||
+        data.content !== '' || data.content_id !== '') {
+        throw new SaluteSendError('not_sent', 'Сценарий запуска навыка Салюта не соответствует выбранной колонке');
+      }
+      const request = jsonRequest('POST', { is_active: true });
+      request.beforeSend = () => {
+        beforeSend();
+        dispatched = true;
+      };
+      await this.gateway(`${path}/run`, request);
+    } catch (error) {
+      if (error instanceof SaluteSendError) throw error;
+      if (!dispatched || (error instanceof SaluteHttpError && [400, 401, 403, 404, 422].includes(error.status))) {
+        throw new SaluteSendError('not_sent', 'Не удалось отправить запуск навыка Салюта');
+      }
+      throw new SaluteSendError('unknown', 'Салют не подтвердил запуск навыка');
+    }
+  }
+
   async listVoiceEvents(homeId: string): Promise<SaluteVoiceEvent[]> {
     const query = new URLSearchParams({ home_id: homeId, 'pagination.offset': '0', 'pagination.limit': '100' });
     return list(await this.gateway(`/scenario/v2/event?${query}`), 'events').flatMap(event => voiceEvent(event, homeId));

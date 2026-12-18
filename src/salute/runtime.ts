@@ -18,6 +18,7 @@ export interface SaluteRuntime {
   localCommand(speakerId: string): Promise<SaluteLocalCommand | undefined>;
   speakLocal(speakerId: string, text: string, isCurrent?: () => boolean): Promise<void>;
   speakCloud(speakerId: string, text: string, isCurrent?: () => boolean): Promise<void>;
+  openQuestionSkill?(speakerId: string, beforeSend: (skillDeviceId: string) => void): Promise<void>;
   listVoiceEvents(homeId: string): Promise<SaluteVoiceEvent[]>;
   provisionVoiceScenario(homeId: string, name: string, phrase: string, aliases?: readonly string[], deviceId?: string): Promise<SaluteVoiceScenario>;
   subscribeVoiceEvents(homeId: string, callback: (event: SaluteVoiceEvent) => void | Promise<void>): () => void;
@@ -130,9 +131,15 @@ export function createSaluteRuntime(env: NodeJS.ProcessEnv = process.env, inject
     if (matches.length === 1) return { ...matches[0] };
   };
 
+  const autoOpenScenarioId = env.SALUTE_AUTO_OPEN_SCENARIO_ID?.trim();
   return {
     smartHome: cloud,
     listSpeakers: () => cloud.speakers(),
+    ...(autoOpenScenarioId && {
+      openQuestionSkill: (speakerId: string, beforeSend: (skillDeviceId: string) => void) =>
+        cloud.openQuestionSkill(autoOpenScenarioId, cloudId(speakerId),
+          () => beforeSend(env.SALUTE_AUTO_OPEN_SKILL_DEVICE_ID?.trim() || cloudId(speakerId))),
+    }),
     localCommand,
     speakLocal: async (speakerId, text, isCurrent) => {
       checkCurrent(isCurrent);

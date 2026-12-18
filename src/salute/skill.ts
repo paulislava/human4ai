@@ -17,6 +17,7 @@ export interface SaluteSkillOptions {
 const DIALOGUE_TTL_MS = 10 * 60 * 1000;
 const INVOCATION = /^\s*(?:(?:салют|джой|сбер|афина)[\s,]+)?(?:(?:запусти|открой|включи)\s+(?:навык\s+)?)?(?:(?:ответь|скажи|передай)\s+(?:моему\s+)?агенту|(?:запусти|открой|включи)\s+моего\s+агента)(?=[\s,.:!?…—–-]|$)[\s,.:!?…—–-]*/iu;
 const WAKE_WORD = /^\s*(?:салют|джой|сбер|афина)[\s,.:!?…—–-]+/iu;
+const PUNCTUATED_WAKE_WORD = /^\s*(?:салют|джой|сбер|афина)\s*[,.:!?…—–-]+\s*/iu;
 const STUDIO_ALIAS = /^(?:(?:запусти|открой|включи)\s+(?:навык\s+)?)?(?:агента?|моего\s+агента|мой\s+агент)$/iu;
 const ENROLLMENT_PHRASE = /^привяз(?:ать|и)\s+владельца\s+(.+)$/iu;
 const DIGIT_WORDS = ['ноль', 'один', 'два', 'три', 'четыре', 'пять', 'шесть', 'семь', 'восемь', 'девять'];
@@ -208,14 +209,31 @@ export function createSaluteSkillRouter(
     }
 
     const text = /^\/?start$/i.test(utterance) ? '' : utterance;
+    const opensAgent = fresh && (messageName === 'RUN_APP' ||
+      (payload.intent === 'run_app' && /^запусти моего агента$/iu.test(normalizeUtterance(raw.replace(WAKE_WORD, '')))));
+    const skillLaunch = dialogueKey && opensAgent
+      ? asks.service.claimSaluteSkillLaunch([deviceId, devicesId])
+      : undefined;
+    if (skillLaunch === null) {
+      states.delete(dialogueKey!);
+      speak('Вопрос уже прочитан или изменился.', true);
+      return;
+    }
     const direct = messageName === 'MESSAGE_TO_SKILL' && Boolean(text) && !previous.question && !previous.offer
       && (INVOCATION.test(raw) || (fresh && payload.intent === 'run_app'));
-    const result = voiceDialogue(asks, text, previous, {
+    const fallbackQuestion = dialogueKey && messageName === 'MESSAGE_TO_SKILL' && text &&
+      !previous.question && !previous.offer
+      ? asks.service.saluteFallbackQuestionForReply([deviceId, devicesId])
+      : undefined;
+    const answerText = fallbackQuestion ? normalizeUtterance(text.replace(PUNCTUATED_WAKE_WORD, '')) : text;
+    const answerState = fallbackQuestion && answerText ? { question: fallbackQuestion } : previous;
+    const result = voiceDialogue(asks, answerText, answerState, {
       fresh,
       requireRead: !direct,
       inlineNext: Boolean(dialogueKey),
       canContinue: Boolean(dialogueKey),
       optionConfirmation: 'Ответ принят.',
+      skillLaunch,
     });
     const finished = !dialogueKey || (direct && !result.state.question);
     if (dialogueKey) {

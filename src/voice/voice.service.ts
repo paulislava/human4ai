@@ -18,11 +18,16 @@ export interface VoiceDelivery {
   provider?: VoiceProvider;
   deviceId?: string;
   outcomeUnknown?: boolean;
+  awaitingSkill?: boolean;
 }
+
+export type ReserveSkillLaunch = (deviceId: string, skillDeviceId: string) => (() => void) | undefined;
 
 export interface SaluteVoice {
   stations(): Promise<Station[]>;
   speak(station: Station, text: string, isCurrent?: () => boolean): Promise<VoiceDelivery>;
+  openQuestionSkill?(station: Station, isCurrent: () => boolean, reserve: ReserveSkillLaunch):
+    Promise<'accepted' | 'not_sent' | 'unknown'>;
   canAnswer?: boolean;
 }
 
@@ -52,6 +57,10 @@ export class VoiceService {
   isAvailable(): boolean {
     return Boolean(this.salute?.canAnswer
       || (providerEnabled('alice') && config.voice.aliceSecret && (config.voice.yandexToken || this.bridge?.hasCapability('voice'))));
+  }
+
+  canOpenQuestionSkill(): boolean {
+    return Boolean(this.salute?.openQuestionSkill);
   }
 
   async stations(): Promise<Station[]> {
@@ -128,17 +137,17 @@ export class VoiceService {
    * очереди, его всегда можно перечитать голосом («что там»).
    */
   speak(text: string, target?: string | null, strict = false, provider?: VoiceProvider,
-    isCurrent?: () => boolean): Promise<VoiceDelivery> {
+    isCurrent?: () => boolean, reserveSkillLaunch?: ReserveSkillLaunch): Promise<VoiceDelivery> {
     if (!isCurrent) return this.dispatchSpeech(text, target, strict, provider);
     // Задержка при подключении не должна менять порядок голосовых вопросов.
-    const dispatch = () => this.dispatchSpeech(text, target, strict, provider, isCurrent);
+    const dispatch = () => this.dispatchSpeech(text, target, strict, provider, isCurrent, reserveSkillLaunch);
     const result = this.questionDispatch.then(dispatch, dispatch);
     this.questionDispatch = result;
     return result;
   }
 
   private async dispatchSpeech(text: string, target: string | null | undefined, strict: boolean, provider?: VoiceProvider,
-    isCurrent?: () => boolean): Promise<VoiceDelivery> {
+    isCurrent?: () => boolean, reserveSkillLaunch?: ReserveSkillLaunch): Promise<VoiceDelivery> {
     const cleaned = clean(text);
     if (isCurrent && !isCurrent()) return { ok: false, detail: 'Вопрос закрыт' };
     const configured = config.voice.station.trim();
@@ -152,6 +161,14 @@ export class VoiceService {
         if (!station) return { ok: false, detail: 'Выбранная колонка недоступна' };
         if (isCurrent && !isCurrent()) return { ok: false, detail: 'Вопрос закрыт' };
         if (stationProvider(station) === 'salute' && this.salute) {
+          if (isCurrent && reserveSkillLaunch && this.salute.openQuestionSkill) {
+            const result = await this.salute.openQuestionSkill(station, isCurrent, reserveSkillLaunch);
+            if (result === 'accepted') return {
+              ok: true, detail: 'Салют принял запуск навыка', awaitingSkill: true, deviceId: station.deviceId, provider: 'salute',
+            };
+            if (result === 'unknown') return { ok: false, detail: 'Салют не подтвердил запуск навыка', outcomeUnknown: true };
+            if (!isCurrent()) return { ok: false, detail: 'Вопрос закрыт' };
+          }
           const delivery = await (isCurrent
             ? this.salute.speak(station, cleaned, isCurrent)
             : this.salute.speak(station, cleaned));

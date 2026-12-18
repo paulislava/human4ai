@@ -40,6 +40,45 @@ function fakeGateway() {
   return { gateway, changes };
 }
 
+it('запускает только активный сценарий с одной командой для выбранной колонки', async () => {
+  const { gateway: inventory } = fakeGateway();
+  const task = {
+    type: 'HEAD_DIALOG_COMMAND',
+    head_dialog_command_task_data: {
+      device_id: 'speaker-a', text: 'Запусти моего агента', content_id: '', content: '',
+    },
+  };
+  const scenario = { id: 'launch', home_id: 'home-a', is_active: true, steps: [{ tasks: [task] }] };
+  let saved: unknown = scenario;
+  const gateway = jest.fn<ReturnType<Gateway>, Parameters<Gateway>>(async (path, request) => {
+    if (path === '/scenario/v2/scenario/launch') return { result: saved };
+    if (path.endsWith('/run')) {
+      request?.beforeSend?.();
+      return {};
+    }
+    return inventory(path, request);
+  });
+  const cloud = new SaluteCloud(gateway);
+  const beforeSend = jest.fn();
+  await cloud.openQuestionSkill('launch', 'speaker-a', beforeSend);
+  expect(beforeSend).toHaveBeenCalledTimes(1);
+  expect(gateway).toHaveBeenCalledWith('/scenario/v2/scenario/launch/run', expect.objectContaining({ method: 'POST' }));
+  gateway.mockClear();
+
+  for (const edited of [
+    { ...scenario, home_id: 'home-b' },
+    { ...scenario, is_active: false },
+    { ...scenario, steps: [{ tasks: [task, task] }] },
+    { ...scenario, steps: [{ tasks: [{ ...task, head_dialog_command_task_data: { ...task.head_dialog_command_task_data, text: 'Другая команда' } }] }] },
+  ]) {
+    saved = edited;
+    await expect(cloud.openQuestionSkill('launch', 'speaker-a', beforeSend)).rejects.toMatchObject({ delivery: 'not_sent' });
+  }
+  saved = scenario;
+  await expect(cloud.openQuestionSkill('launch', 'speaker-b', beforeSend)).rejects.toMatchObject({ delivery: 'not_sent' });
+  expect(gateway.mock.calls.some(([path]) => path.endsWith('/run'))).toBe(false);
+});
+
 describe('Salute transports', () => {
   it('serializes a single OAuth refresh across local/cloud callers and persists the rotated credential privately', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'salute-test-'));
