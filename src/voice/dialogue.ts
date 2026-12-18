@@ -42,6 +42,7 @@ interface VoiceDialogueOptions {
   inlineNext?: boolean;
   canContinue?: boolean;
   optionConfirmation?: string;
+  skillLaunch?: { ask: Ask; deviceId: string; alreadyRead: boolean };
 }
 
 const voice = new VoiceService();
@@ -142,6 +143,14 @@ export function voiceDialogue(
   const queue = (afterQuestionId?: string, now = Date.now()) =>
     store.voicePending(now, afterQuestionId).filter((ask) => ask.kind === 'text');
   const canContinue = options.canContinue ?? true;
+
+  if (options.skillLaunch) {
+    const { ask, deviceId, alreadyRead } = options.skillLaunch;
+    const question = questionRef(ask);
+    if (alreadyRead) return reply('Слушаю.', { question });
+    service.beginVoiceAnnouncement(question)?.confirm({ provider: 'salute', deviceId });
+    return reply(voice.phrase({ ...ask, includeQuestionWithOptions: true, maxLength: VOICE_REPLY_LIMIT }), { question });
+  }
 
   function announce(result: VoiceDialogueReply): VoiceDialogueReply {
     if (result.state.question) service.beginVoiceAnnouncement(result.state.question)?.confirm();

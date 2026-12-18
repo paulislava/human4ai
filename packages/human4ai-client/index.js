@@ -45,6 +45,7 @@ class Human4aiClient {
       kind: input.kind,
       channel: input.channel,
       thread_id: input.threadId,
+      thread_title: input.threadTitle,
       context: input.context,
       link: input.link,
       options: input.options,

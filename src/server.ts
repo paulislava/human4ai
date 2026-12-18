@@ -3,7 +3,7 @@ import { config } from './config';
 import { codexStatusOptions, createCodexStatus } from './codex-status';
 import { createManagedSmartHomeRegistry, createSmartHomeRouter, smartHomeConfigFromEnv } from './smart-home';
 import { TaskStore } from './db';
-import { parseAskThreadId } from './ask-thread';
+import { parseAskThreadId, parseAskThreadTitle } from './ask-thread';
 import { AskChannel, AskService, AskStore } from './asks';
 import { CaptchaOrchestrator } from './orchestrator';
 import { createAliceRouter } from './alice';
@@ -172,14 +172,16 @@ export function createServer(
 
   /** Проверка озвучки: произнести фразу на колонке. */
   app.post('/api/voice/say', authenticate, async (req: Request, res: Response) => {
-    const { text, station, also_telegram: alsoTelegram, provider, thread_id: rawThreadId } = req.body ?? {};
+    const { text, station, also_telegram: alsoTelegram, provider, thread_id: rawThreadId, thread_title: rawThreadTitle } = req.body ?? {};
     if (provider !== undefined && !voiceProvider(provider)) {
       res.status(400).json({ error: 'provider: alice | salute' });
       return;
     }
     let threadId: string | undefined;
+    let threadTitle: string | undefined;
     try {
       threadId = parseAskThreadId(rawThreadId);
+      threadTitle = parseAskThreadTitle(rawThreadTitle);
     } catch (error) {
       res.status(400).json({ error: (error as Error).message });
       return;
@@ -192,7 +194,7 @@ export function createServer(
         alsoTelegram: typeof alsoTelegram === 'boolean' ? alsoTelegram : undefined,
         telegramOnVoiceFailure: true,
         provider: voiceProvider(provider),
-        sendTelegram: (message) => asks.service.sendTelegramNotice(message, req.clientName!, threadId),
+        sendTelegram: (message) => asks.service.sendTelegramNotice(message, req.clientName!, threadId, threadTitle),
       },
     );
     res.json(result);
@@ -459,6 +461,7 @@ function parseAskInput(req: Request, res: Response) {
     options,
     timeout_ms: timeoutMs,
     thread_id: rawThreadId,
+    thread_title: rawThreadTitle,
   } = req.body ?? {};
 
   if (typeof question !== 'string' || question.trim().length === 0) {
@@ -494,8 +497,10 @@ function parseAskInput(req: Request, res: Response) {
   }
 
   let threadId: string | undefined;
+  let threadTitle: string | undefined;
   try {
     threadId = parseAskThreadId(rawThreadId);
+    threadTitle = parseAskThreadTitle(rawThreadTitle);
   } catch (error) {
     res.status(400).json({ error: (error as Error).message });
     return null;
@@ -504,6 +509,7 @@ function parseAskInput(req: Request, res: Response) {
   return {
     question: question.trim(),
     threadId,
+    threadTitle,
     kind: kind as 'secret' | 'code' | 'text' | undefined,
     channel: channel as AskChannel | undefined,
     station: typeof station === 'string' ? station : null,

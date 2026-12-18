@@ -4,6 +4,7 @@ import { AskService, AskStore } from '../asks';
 import { createServer } from '../server';
 import type { TelegramClient } from '../telegram';
 import { createSaluteSkillRouter, SaluteSkillOptions } from './skill';
+import { SaluteVoice, VoiceService } from '../voice/voice.service';
 
 const baseOptions = { secret: 'secret', projectId: 'project', allowedUsers: ['owner'] };
 
@@ -36,6 +37,14 @@ function utterance(messageId: number, text: string, options: { newSession?: bool
   };
 }
 
+function cloudLaunch(messageId: number) {
+  const body = utterance(messageId, 'запусти моего агента', { newSession: true });
+  return {
+    ...body,
+    payload: { ...body.payload, intent: 'run_app', device: { surface: 'SBERBOOM_MINI', deviceId: 'speaker' } },
+  };
+}
+
 async function call(app: express.Express, payload: unknown, secret = baseOptions.secret, authorization?: string) {
   const server = app.listen(0, '127.0.0.1');
   try {
@@ -51,6 +60,124 @@ async function call(app: express.Express, payload: unknown, secret = baseOptions
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }
+
+function autoOpenFixture() {
+  const db = new Database(':memory:');
+  const store = new AskStore(db);
+  const station = { deviceId: 'salute:cloud-speaker', host: '', port: 20000, platform: 'salute', provider: 'salute' as const, label: 'Джой' };
+  const speak = jest.fn(async () => ({ ok: true, detail: 'Джой' }));
+  const openQuestionSkill = jest.fn(async (_station: unknown, _isCurrent: () => boolean,
+    reserve: (deviceId: string, skillDeviceId: string) => (() => void) | undefined) => {
+    expect(reserve(station.deviceId, 'speaker')).toEqual(expect.any(Function));
+    return 'accepted' as const;
+  });
+  const salute = { stations: async () => [station], speak, openQuestionSkill, canAnswer: true } as SaluteVoice;
+  const service = new AskService(store, {} as TelegramClient, 10_000, new VoiceService(undefined, salute));
+  const app = express();
+  app.use(express.json(), createSaluteSkillRouter({ store, service }, baseOptions, db));
+  return { db, store, service, station, speak, openQuestionSkill, app };
+}
+
+it('читает новый вопрос после автозапуска на указанной колонке один раз и принимает короткий ответ', async () => {
+  const { db, store, service, station, speak, openQuestionSkill, app } = autoOpenFixture();
+  const providers = process.env.VOICE_PROVIDERS;
+  process.env.VOICE_PROVIDERS = 'salute';
+  try {
+    const previous = service.create({ client: 'test', channel: 'voice', question: 'Прежний вопрос?' });
+    service.beginVoiceAnnouncement({ id: previous.id, attempt: 0 })?.confirm();
+    const question = service.create({ client: 'test', channel: 'voice', question: 'Какой фрукт?', options: ['Яблоко', 'Виноград'], station: station.deviceId });
+    service.speakHead(undefined, undefined, question.id);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(openQuestionSkill).toHaveBeenCalledTimes(1);
+    expect(speak).not.toHaveBeenCalled();
+    expect(store.confirmedVoiceQuestion()?.id).toBe(previous.id);
+
+    const other = await call(app, utterance(20, 'Запусти моего агента', { newSession: true }));
+    expect(other.json.payload.pronounceText).toContain('Прежний вопрос?');
+    const launch = await call(app, cloudLaunch(21));
+    expect(launch.json.payload).toMatchObject({ pronounceText: expect.stringMatching(/Какой фрукт\?.*Виноград/), auto_listening: true });
+    expect(service.saluteQuestionForEvent(station.deviceId, Date.now() + 1)?.id).toBe(question.id);
+    const response = utterance(22, 'виноград');
+    await call(app, { ...response, payload: { ...response.payload, device: cloudLaunch(21).payload.device } });
+    expect(store.get(question.id)?.answer).toBe('виноград');
+    expect(store.get(previous.id)?.status).toBe('pending');
+  } finally {
+    if (providers === undefined) delete process.env.VOICE_PROVIDERS;
+    else process.env.VOICE_PROVIDERS = providers;
+    db.close();
+  }
+});
+
+it('озвучивает вопрос при пропавшем вебхуке и не читает его повторно при позднем запуске', async () => {
+  const { db, store, service, station, speak, openQuestionSkill, app } = autoOpenFixture();
+  const providers = process.env.VOICE_PROVIDERS;
+  process.env.VOICE_PROVIDERS = 'salute';
+  jest.useFakeTimers({ doNotFake: ['Date'] });
+  try {
+    const question = service.create({ client: 'test', channel: 'voice', question: 'Какой фрукт?', station: station.deviceId });
+    service.speakHead(undefined, undefined, question.id);
+    await jest.advanceTimersByTimeAsync(4_999);
+    expect(openQuestionSkill).toHaveBeenCalledTimes(1);
+    expect(speak).not.toHaveBeenCalled();
+    expect(store.confirmedVoiceQuestion()).toBeNull();
+    await jest.advanceTimersByTimeAsync(1);
+    expect(speak).toHaveBeenCalledTimes(1);
+    expect(store.confirmedVoiceQuestion()?.id).toBe(question.id);
+    jest.useRealTimers();
+
+    const launch = await call(app, cloudLaunch(31));
+    expect(launch.json.payload).toMatchObject({ pronounceText: 'Слушаю.', auto_listening: true });
+    const response = utterance(32, 'виноград');
+    await call(app, { ...response, payload: { ...response.payload, device: cloudLaunch(31).payload.device } });
+    expect(store.get(question.id)?.answer).toBe('виноград');
+  } finally {
+    jest.useRealTimers();
+    if (providers === undefined) delete process.env.VOICE_PROVIDERS;
+    else process.env.VOICE_PROVIDERS = providers;
+    db.close();
+  }
+});
+
+it.each([
+  { text: 'виноград', newSession: true, expected: 'виноград' },
+  { text: 'Джой, виноград', newSession: false, expected: 'виноград' },
+  { text: 'Джой любит виноград', newSession: true, expected: 'Джой любит виноград' },
+])('принимает первую реплику «$text» после резервной озвучки', async ({ text, newSession, expected }) => {
+  const { db, store, service, station, speak, app } = autoOpenFixture();
+  const providers = process.env.VOICE_PROVIDERS;
+  process.env.VOICE_PROVIDERS = 'salute';
+  jest.useFakeTimers({ doNotFake: ['Date'] });
+  try {
+    const older = service.create({ client: 'test', channel: 'voice', question: 'Другой вопрос?' });
+    const question = service.create({ client: 'test', channel: 'voice', question: 'Какой фрукт?', station: station.deviceId });
+    service.speakHead(undefined, undefined, question.id);
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(speak).toHaveBeenCalledTimes(1);
+    expect(service.saluteQuestionForEvent(station.deviceId, Date.now() + 1)?.id).toBe(question.id);
+    jest.useRealTimers();
+
+    const response = utterance(41, text, { newSession });
+    const other = { ...response, payload: { ...response.payload, device: { surface: 'SBERBOOM_MINI', deviceId: 'other' } } };
+    await call(app, other);
+    expect(store.get(question.id)?.status).toBe('pending');
+
+    const launch = cloudLaunch(42);
+    const answer = await call(app, { ...response, messageId: 42, payload: { ...response.payload, device: launch.payload.device } });
+    expect(answer.json.payload.pronounceText).toMatch(/^Ответ принят\./);
+    expect(answer.json.payload.pronounceText).not.toContain('Какой фрукт?');
+    expect(store.get(question.id)?.answer).toBe(expected);
+    expect(store.get(older.id)?.status).toBe('pending');
+
+    const delayed = await call(app, cloudLaunch(43));
+    expect(delayed.json.payload.pronounceText).not.toContain('Другой вопрос?');
+    expect(store.get(older.id)?.status).toBe('pending');
+  } finally {
+    jest.useRealTimers();
+    if (providers === undefined) delete process.env.VOICE_PROVIDERS;
+    else process.env.VOICE_PROVIDERS = providers;
+    db.close();
+  }
+});
 
 it('читает первый вопрос, принимает вариант и не закрывает следующий при повторе сообщения', async () => {
   const { db, app, store, service } = fixture();

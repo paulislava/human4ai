@@ -14,6 +14,7 @@ export interface AskInput {
   kind?: AskKind;
   channel?: AskChannel;
   threadId?: string;
+  threadTitle?: string;
   context?: string;
   link?: string;
   options?: string[];

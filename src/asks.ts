@@ -1,5 +1,5 @@
 import { localNotificationsMuted } from './voice/progress';
-import { isMcpConversationThread, threadClient } from './ask-thread';
+import { isMcpConversationThread, telegramThreadTitle, threadClient } from './ask-thread';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { config } from './config';
@@ -7,7 +7,7 @@ import { isUnavailableTelegramTopic, REACTIONS, TelegramClient } from './telegra
 import type { TelegramDelivery } from './telegram';
 import { voiceFollowupPrefix } from './voice/followup';
 import type { VoiceProvider } from './voice/stations';
-import { SPEECH_TEXT_LIMIT, VoiceService } from './voice/voice.service';
+import { ReserveSkillLaunch, SPEECH_TEXT_LIMIT, VoiceService } from './voice/voice.service';
 
 /**
  * `secret` и `code` — значения, которые нельзя оставлять на диске:
@@ -47,6 +47,7 @@ export interface Ask {
   client: string;
   /** Непрозрачный идентификатор сессии клиента. */
   threadId?: string | null;
+  threadTitle?: string | null;
   alsoTelegram?: boolean | null;
   silent?: boolean;
   strictStation?: boolean;
@@ -90,6 +91,7 @@ interface AskRow {
   attempt: number;
   client: string;
   thread_id: string | null;
+  thread_title: string | null;
   also_telegram: 0 | 1 | null;
   silent: 0 | 1 | null;
   strict_station: 0 | 1 | null;
@@ -182,6 +184,7 @@ export class AskStore {
     for (const [column, definition] of [
       ['channel', 'TEXT'],
       ['thread_id', 'TEXT'],
+      ['thread_title', 'TEXT'],
       ['also_telegram', 'INTEGER'],
       ['silent', 'INTEGER'],
       ['strict_station', 'INTEGER'],
@@ -335,13 +338,13 @@ export class AskStore {
   create(ask: Ask): void {
     const insert = () => this.db
       .prepare(
-        `INSERT INTO asks (id, client, thread_id, also_telegram, silent, strict_station, channel, kind, question, context, link, options,
+        `INSERT INTO asks (id, client, thread_id, thread_title, also_telegram, silent, strict_station, channel, kind, question, context, link, options,
                            status, answer, telegram_message_id, telegram_poll_id,
                            telegram_reply_message_id, telegram_anchor_message_id,
                            telegram_thread_id,
                            finalized_at, station, spoken_at,
                            created_at, expires_at)
-         VALUES (@id, @client, @threadId, @alsoTelegram, @silent, @strictStation, @channel, @kind, @question, @context, @link, @options,
+         VALUES (@id, @client, @threadId, @threadTitle, @alsoTelegram, @silent, @strictStation, @channel, @kind, @question, @context, @link, @options,
                  @status, @answer, @telegramMessageId, @telegramPollId,
                  @telegramReplyMessageId, @telegramAnchorMessageId,
                  @telegramThreadId,
@@ -351,6 +354,7 @@ export class AskStore {
       .run({
         ...ask,
         threadId: ask.threadId ?? null,
+        threadTitle: ask.threadTitle ?? null,
         alsoTelegram: ask.alsoTelegram == null ? null : Number(ask.alsoTelegram),
         silent: Number(ask.silent === true),
         strictStation: Number(ask.strictStation === true),
@@ -672,6 +676,7 @@ function toAsk(row: AskRow): Ask {
     attempt: row.attempt,
     client: row.client,
     threadId: row.thread_id,
+    ...(row.thread_title ? { threadTitle: row.thread_title } : {}),
     alsoTelegram: row.also_telegram === null ? null : row.also_telegram === 1,
     ...(row.silent ? { silent: true } : {}),
     ...(row.strict_station ? { strictStation: true } : {}),
@@ -701,6 +706,7 @@ function toAsk(row: AskRow): Ask {
 export interface CreateAskInput {
   client: string;
   threadId?: string;
+  threadTitle?: string;
   alsoTelegram?: boolean;
   silent?: boolean;
   strictStation?: boolean;
@@ -731,6 +737,15 @@ export class AskService {
   private readonly deletingReplies = new Map<number, Promise<boolean>>();
   private readonly running = new Map<string, Promise<Ask>>();
   private readonly speaking = new Map<string, { attempt: number; acknowledgment?: string }>();
+  private saluteSkillLaunch?: {
+    question: VoiceQuestionRef;
+    deviceId: string;
+    skillDeviceId: string;
+    expiresAt: number;
+    claimed: boolean;
+    fallback: boolean;
+    onClaim?: () => void;
+  };
 
   constructor(
     private readonly store: AskStore,
@@ -778,11 +793,11 @@ export class AskService {
     void moved.catch(() => {});
   }
 
-  async sendTelegramNotice(text: string, client: string, threadId?: string): Promise<TelegramDelivery> {
+  async sendTelegramNotice(text: string, client: string, threadId?: string, threadTitle?: string): Promise<TelegramDelivery> {
     if (!this.telegram.isConfigured()) return 'unavailable';
 
     try {
-      const name = `💬 ${client}: ${text}`.replace(/\s+/g, ' ').slice(0, 128);
+      const name = telegramThreadTitle(text, threadTitle);
       const topic = threadId ? await this.telegramTopic(client, threadId, name) : null;
       try {
         await this.telegram.sendMessage(text.slice(0, 4000), topic ?? undefined);
@@ -805,6 +820,7 @@ export class AskService {
       id: `ask_${randomUUID().replace(/-/g, '').slice(0, 20)}`,
       client: input.client,
       threadId: input.threadId || null,
+      ...(input.threadTitle ? { threadTitle: input.threadTitle } : {}),
       alsoTelegram: input.alsoTelegram ?? null,
       ...(input.silent ? { silent: true } : {}),
       ...(input.strictStation ? { strictStation: true } : {}),
@@ -883,7 +899,7 @@ export class AskService {
    * пропуска или истечения предыдущего).
    */
   private async runVoice(ask: Ask): Promise<Ask> {
-    this.speakHead();
+    this.speakHead(undefined, undefined, ask.id);
 
     // Дубль в Telegram: колонку можно не услышать, телефон почти всегда рядом.
     // Кто ответит первым — тот и закрывает вопрос (см. deliver): второй ответ
@@ -939,7 +955,7 @@ export class AskService {
    *      опрос с вариантами. Реплай принимается на заголовок и приглашение.
    */
   private async sendToTelegram(ask: Ask): Promise<void> {
-    const name = this.buildTopicName(ask);
+    const name = telegramThreadTitle(ask.question, ask.threadTitle);
     let threadId = ask.threadId
       ? await this.telegramTopic(ask.client, ask.threadId, name)
       : (await this.telegram.createTopic(name)) ?? null;
@@ -1018,7 +1034,8 @@ export class AskService {
   }
 
   /** Озвучить текущий вопрос. После ответа или пропуска добавить подтверждение и число оставшихся вопросов. */
-  speakHead(acknowledgment?: string, replyTarget?: { station?: string | null; provider?: VoiceProvider }): void {
+  speakHead(acknowledgment?: string, replyTarget?: { station?: string | null; provider?: VoiceProvider },
+    newQuestionId?: string): void {
     const voice = this.voice;
     if (!voice) return;
     const head = this.scheduledVoiceQuestion();
@@ -1073,9 +1090,48 @@ export class AskService {
       try {
         if (separateTarget) await sayAcknowledgment();
         const announcement = isCurrent() ? this.beginVoiceAnnouncement(question) : null;
-        const result = announcement
-          ? await voice.speak(phrase, station, strict, provider, () => isCurrent() && announcement.isPending())
+        let waitForSkillRead: (() => Promise<boolean>) | undefined;
+        const reserveSkillLaunch: ReserveSkillLaunch | undefined = voice.canOpenQuestionSkill?.() &&
+          newQuestionId === head.id && head.spokenAt === null
+          ? (deviceId, skillDeviceId) => {
+              if (localNotificationsMuted() || (this.saluteSkillLaunch?.expiresAt ?? 0) > Date.now()) return;
+              const launch: NonNullable<AskService['saluteSkillLaunch']> = {
+                question, deviceId, skillDeviceId, expiresAt: Date.now() + 20_000, claimed: false, fallback: false,
+              };
+              this.saluteSkillLaunch = launch;
+              waitForSkillRead = () => {
+                if (launch.claimed) return Promise.resolve(true);
+                return new Promise<boolean>((resolve) => {
+                  const timer = setTimeout(() => {
+                    launch.fallback = true;
+                    launch.onClaim = undefined;
+                    resolve(false);
+                  }, 5_000);
+                  timer.unref();
+                  launch.onClaim = () => {
+                    clearTimeout(timer);
+                    resolve(true);
+                  };
+                });
+              };
+              return () => {
+                if (this.saluteSkillLaunch === launch) this.saluteSkillLaunch = undefined;
+              };
+            }
+          : undefined;
+        const canSend = () => isCurrent() && Boolean(announcement?.isPending());
+        let result = announcement
+          ? await voice.speak(phrase, station, strict, provider, canSend,
+            ...(reserveSkillLaunch ? [reserveSkillLaunch] : []))
           : { ok: false, detail: 'Изменился текущий вопрос' };
+        if (result.awaitingSkill) {
+          console.log(`[ask] ${head.id}: ${result.detail}`);
+          if (await waitForSkillRead?.()) return;
+          const canFallback = () => canSend() && !localNotificationsMuted();
+          result = result.deviceId && canFallback()
+            ? await voice.speak(phrase, result.deviceId, true, 'salute', canFallback)
+            : { ok: false, detail: 'Озвучка отменена' };
+        }
         console.log(`[ask] ${head.id}: озвучен=${result.ok} (${result.detail})`);
         if (result.ok && announcement?.confirm(result)) return;
         if (!stillReserved()) return;
@@ -1091,6 +1147,28 @@ export class AskService {
       }
       if (reconsider) this.speakHead();
     })();
+  }
+
+  claimSaluteSkillLaunch(deviceIds: readonly unknown[]): { ask: Ask; deviceId: string; alreadyRead: boolean } | null | undefined {
+    const launch = this.saluteSkillLaunch;
+    if (!launch || launch.expiresAt <= Date.now() || !deviceIds.includes(launch.skillDeviceId)) return;
+    this.saluteSkillLaunch = undefined;
+    launch.claimed = true;
+    launch.onClaim?.();
+    const ask = this.scheduledVoiceQuestion(launch.question);
+    if (!ask || ask.silent || localNotificationsMuted()) return null;
+    const alreadyRead = launch.fallback && this.store.hasSaluteDelivery(launch.question, launch.deviceId, Date.now() + 1);
+    // Запоздавший запуск не читает вопрос поверх начавшейся резервной озвучки.
+    if (launch.fallback && !alreadyRead) return null;
+    return { ask, deviceId: launch.deviceId, alreadyRead };
+  }
+
+  saluteFallbackQuestionForReply(deviceIds: readonly unknown[]): VoiceQuestionRef | undefined {
+    const launch = this.saluteSkillLaunch;
+    const now = Date.now();
+    if (!launch?.fallback || launch.expiresAt <= now || !deviceIds.includes(launch.skillDeviceId)) return;
+    const ask = this.saluteQuestionForEvent(launch.deviceId, now + 1);
+    if (ask?.id === launch.question.id && ask.attempt === launch.question.attempt) return launch.question;
   }
 
   saluteQuestionForEvent(deviceId: string, occurredAt: number): Ask | null {
@@ -1307,17 +1385,18 @@ export class AskService {
     }
 
     // Правим заголовок треда: он обычный, поэтому редактируется. Приглашение
-    // «ответьте реплаем» после ответа только мешает — убираем его, а опрос
-    // оставляем: в нём виден сделанный выбор.
+    // «ответьте реплаем» и опрос после ответа больше не нужны.
+    let edited = false;
     if (ask.telegramAnchorMessageId) {
-      await this.telegram.editMessageText(
+      edited = await this.telegram.editMessageText(
         ask.telegramAnchorMessageId,
         this.buildTakenText(ask, secretReplyDeleted),
       );
       // Отметка на сообщении бота видна в списке тем после закрытия вопроса.
       await this.telegram.setReaction(ask.telegramAnchorMessageId, REACTIONS.done);
     }
-    if (ask.telegramMessageId && !ask.telegramPollId) {
+    if (ask.telegramMessageId && ask.telegramMessageId !== ask.telegramAnchorMessageId
+      && (!ask.telegramPollId || edited)) {
       await this.telegram.deleteMessage(ask.telegramMessageId);
     }
     // Общая тема остаётся открытой для следующих вопросов сессии.
@@ -1326,23 +1405,25 @@ export class AskService {
     }
   }
 
-  /** Заголовок ветки: сразу видно, кто спрашивает и о чём. */
-  private buildTopicName(ask: Ask): string {
-    const who = [ask.client, ask.context?.trim()].filter(Boolean).join(' — ');
-    const mark = ask.kind === 'text' ? '❓' : '🔒';
-    return `${mark} ${who}: ${ask.question}`.replace(/\s+/g, ' ').slice(0, 128);
-  }
-
   /** Во что превращается вопрос после выдачи ответа клиенту. */
   private buildTakenText(ask: Ask, secretReplyDeleted?: boolean): string {
     const lines = ['✅ Ответ принят', '', ask.question];
 
+    if (ask.kind === 'text' && ask.answer !== null) lines.push('', `Ответ: ${ask.answer}`);
     if (ask.context) lines.push('', `Кто просил: ${ask.context}`);
     if (secretReplyDeleted === true) lines.push('', 'Ваш ответ удалён из чата — это был секрет.');
     if (secretReplyDeleted === false) lines.push('', 'Telegram не подтвердил удаление ответа.');
     if (ask.channel === 'voice') lines.push('', 'Вопрос закрыт.');
 
-    return lines.join('\n');
+    const full = lines.join('\n');
+    if (full.length <= 4096) return full;
+    // При ограничении Telegram сначала сохраняем заголовок и ответ.
+    const prioritized = ask.kind === 'text' && ask.answer !== null
+      ? [lines[0], '', `Ответ: ${ask.answer}`, '', ask.question, ...(ask.context ? ['', `Кто просил: ${ask.context}`] : [])].join('\n')
+      : full;
+    let truncated = prioritized.slice(0, 4095);
+    if (/[\uD800-\uDBFF]$/.test(truncated)) truncated = truncated.slice(0, -1);
+    return `${truncated}…`;
   }
 
   /** Клиент сообщил, что значение не подошло: спрашиваем заново. */

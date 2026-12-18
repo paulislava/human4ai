@@ -92,6 +92,54 @@ describe('доставка уведомлений на колонку и в Tele
     return (await response.json()).result;
   }
 
+  it.each([
+    ['ask_user', { question: 'Продолжить?', channel: 'telegram', wait: 0 }],
+    ['notify_progress', { event_id: 'start', kind: 'stage', text: 'Начинаю работу' }],
+    ['voice_say', { text: 'Голосовое сообщение' }],
+    ['telegram_send', { text: 'Текстовое сообщение' }],
+  ])('использует заголовок разговора при первом вызове %s', async (name, args) => {
+    const first = await mcp(name, { ...session, ...args, thread_title: 'Настройка Telegram в Human4AI' });
+    expect(first.isError).toBeUndefined();
+    if (name === 'ask_user') askId = first.structuredContent.id;
+    await mcp('telegram_send', { ...session, text: 'Готово', thread_title: 'Другое название' });
+    expect(topic.mock.calls).toEqual([['Настройка Telegram в Human4AI']]);
+    expect(send).toHaveBeenCalledWith('Готово', 101);
+  });
+
+  it.each(['\n', '\r\n', '\r'])('берёт первую строку запроса при отсутствии заголовка разговора (%j)', async (lineBreak) => {
+    const first = await mcp('ask_user', {
+      ...session, question: `Проверить доставку в Telegram?${lineBreak}Подробности о проверке.`, channel: 'telegram', wait: 0,
+    });
+    askId = first.structuredContent.id;
+    await mcp('telegram_send', { ...session, text: 'Готово' });
+    expect(topic.mock.calls).toEqual([['Проверить доставку в Telegram?']]);
+    expect(send).toHaveBeenCalledWith('Готово', 101);
+  });
+
+  it('передаёт Telegram 128 символов заголовка, включая эмодзи', async () => {
+    topic.mockRestore();
+    const api = jest.spyOn(axios, 'post').mockResolvedValue({ data: { result: { message_thread_id: 101 } } });
+    const fullTitle = '🛠'.repeat(128);
+
+    const result = await mcp('telegram_send', { ...session, text: 'Готово', thread_title: fullTitle });
+    expect(result.structuredContent).toMatchObject({ telegram: 'sent' });
+    expect(api).toHaveBeenCalledWith(expect.stringMatching(/\/createForumTopic$/), expect.objectContaining({ name: fullTitle }), expect.any(Object));
+
+    const tooLong = await mcp('telegram_send', { ...session, text: 'Готово', thread_title: fullTitle + '!' });
+    expect(tooLong.isError).toBe(true);
+    expect(api).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['/api/ask', { question: 'Продолжить?', channel: 'telegram' }],
+    ['/api/voice/say', { text: 'Проверка' }],
+  ])('принимает заголовок разговора в %s', async (path, args) => {
+    const response = await call(path, { ...session, ...args, thread_title: 'Настройка интеграции' });
+    expect(response.ok).toBe(true);
+    if (path === '/api/ask') askId = (await response.json()).id;
+    expect(topic.mock.calls).toEqual([['Настройка интеграции']]);
+  });
+
   it('разделяет одну тему между первым параллельным вопросом, прогрессом, озвучкой и сообщением', async () => {
     let release!: (id: number) => void;
     const creation = new Promise<number>((resolve) => { release = resolve; });
@@ -148,6 +196,21 @@ describe('доставка уведомлений на колонку и в Tele
     expect((await mcp('notify_progress', { ...session, event_id: 'afk-disabled', afk: true, kind: 'result', text: 'Без копии', also_telegram: false })).structuredContent)
       .toMatchObject({ status: 'unavailable', telegram: 'disabled' });
     expect(send.mock.calls.map(([text]) => text)).toEqual(['Проверка', 'Проверка REST', 'АФК']);
+  });
+
+  it('проверяет заголовок при отключённом прогрессе и сохраняет активную тему сессии', async () => {
+    const initialize = await call('/mcp', { jsonrpc: '2.0', id: 1, method: 'initialize' });
+    const transportId = initialize.headers.get('Mcp-Session-Id')!;
+    await mcp('telegram_send', { ...session, text: 'Начали' }, transportId);
+    process.env.VOICE_PROGRESS_ENABLED = '0';
+
+    const progress = { ...session, thread_id: 'separate-task', event_id: 'disabled', kind: 'result', text: 'Готово' };
+    const invalid = await mcp('notify_progress', { ...progress, thread_title: {} }, transportId);
+    expect(invalid).toMatchObject({ isError: true, content: [{ text: expect.stringContaining('thread_title') }] });
+    const valid = await mcp('notify_progress', { ...progress, thread_title: 'Другая задача' }, transportId);
+    expect(valid.structuredContent).toEqual({ status: 'disabled' });
+    await mcp('telegram_send', { text: 'В активной теме' }, transportId);
+    expect(send.mock.calls).toEqual([['Начали', 101], ['В активной теме', 101]]);
   });
 
   it('изолирует разные MCP-сессии без явно переданного thread_id', async () => {

@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { SocksProxyAgent } from 'socks-proxy-agent';
+import { truncateTelegramThreadTitle } from './ask-thread';
 import { config } from './config';
 
 /**
@@ -377,11 +378,11 @@ export class TelegramClient {
    * Переписывает текст своего сообщения — так вопрос в переписке превращается в
    * отметку «ответ принят», а не остаётся висеть с полем для ответа.
    */
-  async editMessageText(messageId: number, text: string): Promise<void> {
-    if (!this.isConfigured()) return;
+  async editMessageText(messageId: number, text: string): Promise<boolean> {
+    if (!this.isConfigured()) return false;
 
     try {
-      await axios.post(
+      const response = await axios.post(
         `${this.apiUrl()}/editMessageText`,
         {
           chat_id: config.telegram.chatId,
@@ -391,8 +392,11 @@ export class TelegramClient {
         },
         requestOptions({ timeout: 15_000 }),
       );
+      return response.data?.ok === true;
     } catch (error) {
+      if (telegramBadRequest(error, /message is not modified/i)) return true;
       console.error('Telegram editMessageText:', (error as Error).message);
+      return false;
     }
   }
 
@@ -437,7 +441,7 @@ export class TelegramClient {
       const response = await axios.post(
         `${this.apiUrl()}/createForumTopic`,
         // Лимит Telegram — 128 символов.
-        { chat_id: config.telegram.chatId, name: name.slice(0, 128) },
+        { chat_id: config.telegram.chatId, name: truncateTelegramThreadTitle(name) },
         requestOptions({ timeout: 15_000 }),
       );
 
